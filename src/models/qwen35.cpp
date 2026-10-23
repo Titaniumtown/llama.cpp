@@ -677,7 +677,14 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
     if (model.d2t) {
         GGML_ASSERT(head_w->ne[1] == model.d2t->ne[0] && "QWEN MTP: selected LM head output dimension must match d2t draft vocabulary size");
     }
-    cur = build_lora_mm(head_w, cur);
+    if (model.mtp_head_trim) {
+        // logits for the kept token ids only; the rest of the vocabulary is -inf
+        cur = build_lora_mm(model.mtp_head_trim, cur);
+        cur = ggml_pad(ctx0, cur, (int) (model.mtp_head_trim_mask->ne[0] - cur->ne[0]), 0, 0, 0);
+        cur = ggml_add(ctx0, cur, model.mtp_head_trim_mask);
+    } else {
+        cur = build_lora_mm(head_w, cur);
+    }
     cb(cur, "result_output", -1);
 
     if (model.d2t) {

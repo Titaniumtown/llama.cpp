@@ -945,7 +945,7 @@ static char * norm_q8_emit_target(ggml_backend_sycl_context & ctx, const ggml_te
     const size_t  rstride = (size_t) padded * sizeof(block_q8_1) / QK8_1;
     const size_t  bytes   = rstride * (size_t) ne01;
     const size_t  src_ne  = (size_t) ggml_nelements(out);
-    char * p = ggml_sycl_src1_q8_store_ext(ctx, (const void *) out->data, strm, bytes, src_ne, /*SoA=*/1, out);
+    char * p = ggml_sycl_src1_q8_store_ext(ctx, (const void *) out->data, strm, bytes, src_ne, (size_t) ne00, /*SoA=*/1, out);
     // the kernel re-reads its f32 dst and writes a padded q8_1 side buffer the profiler's
     // span_bytes cannot see; charged after the decline so a refused shape costs nothing
     ggml_sycl_q8_emit_record(out, (uint64_t) bytes + 4 * (uint64_t) src_ne);

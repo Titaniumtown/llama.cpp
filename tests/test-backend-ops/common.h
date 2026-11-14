@@ -27,6 +27,23 @@ unsigned test_hardware_concurrency();
 
 int test_parallel_workers(int default_workers);
 
+// -1 means "draw at random", which is the behaviour this file has always had
+// and the default, so a suite run without --seed is byte-for-byte the run that
+// produced every measurement recorded in this series. Set by --seed only.
+extern int64_t g_test_seed;
+
+// splitmix64: the mixer. The point of using one and not `seed + slice` is that
+// adjacent integers make std::default_random_engine's first outputs correlated --
+// consecutive slices got consecutive seeds, consecutive seeds got similar first
+// draws, and the slices stopped being independent samples. The first seed-by-slice
+// attempt failed on that, and blamed the seed itself.
+static inline uint64_t mix64(uint64_t x) {
+    x += 0x9E3779B97F4A7C15ULL;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+    return x ^ (x >> 31);
+}
+
 void init_tensor_uniform(ggml_tensor * tensor, float min = -1.0f, float max = 1.0f);
 void init_tensor_kq_mask(ggml_tensor * tensor, float min = -1.0f, float max = 1.0f);
 void init_tensor_kq_mask_sparse(ggml_tensor * tensor, int64_t n_kv_max);

@@ -722,6 +722,18 @@ int main(int argc, char ** argv) {
                 usage(argv);
                 return 1;
             }
+        } else if (strcmp(argv[i], "--seed") == 0) {
+            if (i + 1 < argc) {
+                g_test_seed = strtoll(argv[++i], NULL, 10);
+                if (g_test_seed < 0) {
+                    fprintf(stderr, "%s: --seed takes a non-negative integer\n", __func__);
+                    usage(argv);
+                    return 1;
+                }
+            } else {
+                usage(argv);
+                return 1;
+            }
         } else if (strcmp(argv[i], "--output") == 0) {
             if (i + 1 < argc) {
                 if (!output_format_from_str(argv[++i], output_format)) {

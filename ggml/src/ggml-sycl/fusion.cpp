@@ -3,6 +3,75 @@
 
 #include <algorithm>
 
+// Reject any external input equal to, or a (possibly nested) view of, an elided node:
+// ggml_can_fuse_subgraph() permits an elided node to feed several nodes of the subgraph.
+static bool ggml_sycl_inputs_disjoint_from_elided(std::initializer_list<const ggml_tensor *> inputs,
+                                                  std::initializer_list<const ggml_tensor *> elided) {
+    for (const ggml_tensor * in : inputs) {
+        for (const ggml_tensor * p = in; p != nullptr; p = p->view_src) {
+            for (const ggml_tensor * e : elided) {
+                if (p == e) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+static bool ggml_sycl_should_fuse_rope_set_rows(const ggml_tensor * rope,
+                                                const ggml_tensor * view,
+                                                const ggml_tensor * set_rows) {
+    if (rope->op != GGML_OP_ROPE || view->op != GGML_OP_VIEW || set_rows->op != GGML_OP_SET_ROWS) {
+        return false;
+    }
+    if (view->src[0] != rope || set_rows->src[0] != view ||
+        !ggml_sycl_inputs_disjoint_from_elided({ set_rows->src[2] }, { rope, view })) {
+        return false;
+    }
+    // ne3 is not handled by the fused write path
+    if (rope->src[0]->ne[3] != 1) {
+        return false;
+    }
+    if (set_rows->type != GGML_TYPE_F32 && set_rows->type != GGML_TYPE_F16) {
+        return false;
+    }
+    if (set_rows->src[1]->type != GGML_TYPE_I64) {
+        return false;
+    }
+    // the view must flatten two rope dims into one contiguous dim
+    if (!ggml_is_contiguous(view) || view->ne[0] != rope->ne[0] * rope->ne[1]) {
+        return false;
+    }
+    // the fused write takes one row index per token
+    if (view->ne[1] != rope->ne[2] || ggml_nelements(view) != ggml_nelements(rope)) {
+        return false;
+    }
+    // the kernel takes the rows from the rope itself, so the view must start where the rope does
+    if (view->view_src != rope || view->view_offs != 0) {
+        return false;
+    }
+    // one kernel reads the inputs while it scatters the rows
+    const char * d0 = (const char *) set_rows->data;
+    const char * d1 = d0 + ggml_nbytes(set_rows);
+    for (const ggml_tensor * in : { rope->src[0], rope->src[1], rope->src[2], set_rows->src[1] }) {
+        if (in != nullptr && d0 < (const char *) in->data + ggml_nbytes(in) && (const char *) in->data < d1) {
+            return false;
+        }
+    }
+    // Which rope kernels carry the fused set_rows write. VISION is the one that still
+    // does not: rope_vision() has no row_indices/set_rows_stride plumbing, and unlike
+    // rope_multi() it is not otherwise identical to rope_neox(), so adding it there is
+    // a separate change. Keep this an allowlist rather than "not VISION" so a new mode
+    // is excluded until someone has looked at its kernel.
+    const int mode = ((const int32_t *) rope->op_params)[2];
+    if (mode != GGML_ROPE_TYPE_NORMAL && mode != GGML_ROPE_TYPE_NEOX &&
+        mode != GGML_ROPE_TYPE_MROPE && mode != GGML_ROPE_TYPE_IMROPE) {
+        return false;
+    }
+    return true;
+}
+
 // mul_mat(gate) + mul_mat(up) + GLU: graph shape and tensor properties only. Backend state
 // (weight layout, split buffers, DMMV) is checked by ggml_sycl_op_mul_mat_glu_fused().
 static bool ggml_sycl_should_fuse_mul_mat_glu(const ggml_tensor * gate, const ggml_tensor * up,
@@ -147,6 +216,17 @@ bool ggml_sycl_can_fuse(const ggml_cgraph * cgraph, int node_idx, std::initializ
         }
 
         return ggml_sycl_can_fuse(cgraph, node_idx + 1, { GGML_OP_RMS_NORM, GGML_OP_MUL }, {});
+    }
+
+    // rope + view + set_rows: the view feeds set_rows at node_idx + 2, so use the
+    // subgraph check (plain ggml_can_fuse only matches a linear chain)
+    if (ops.size() == 3 && ops.begin()[0] == GGML_OP_ROPE && ops.begin()[1] == GGML_OP_VIEW &&
+        ops.begin()[2] == GGML_OP_SET_ROWS) {
+        if (!ggml_can_fuse_subgraph(cgraph, node_idx, ops, { node_idx + 2 })) {
+            return false;
+        }
+        return ggml_sycl_should_fuse_rope_set_rows(cgraph->nodes[node_idx], cgraph->nodes[node_idx + 1],
+                                                   cgraph->nodes[node_idx + 2]);
     }
 
     if (!ggml_can_fuse(cgraph, node_idx, ops)) {

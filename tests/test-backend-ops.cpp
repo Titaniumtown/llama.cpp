@@ -17434,6 +17434,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 4096, 1024, 64, n_slices, type_KV, false, false, false, true));
         }
     }
+    // and narrow slices of several lists, which take TILE
+    for (int64_t nb : {1, 3}) {
+        test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 4096, 1024, nb, 2, GGML_TYPE_Q8_0, false, false, false, true));
+    }
 
     // flash attention with an indexed bias (Inkling 2 relative-position bias)
     for (bool kv_rows : {false, true}) {

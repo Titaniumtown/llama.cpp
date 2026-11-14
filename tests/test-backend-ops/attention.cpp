@@ -622,11 +622,13 @@ struct test_flash_attn_ext_kv_rows : public test_case {
     const bool empty_slice;
     const bool v_is_view_of_k;
     const bool widening;    // query j of a slice sees only the first (j+1)/nb of its list
+    const bool set_rows;    // the graph writes the cache with SET_ROWS, so a backend may keep it in its own layout
 
     std::vector<int32_t> rows;
 
     std::string vars() override {
-        return VARS_TO_STR11(hs, nh, gqa, n_cells, kv, nb, n_slices, type_KV, empty_slice, v_is_view_of_k, widening);
+        return VARS_TO_STR11(hs, nh, gqa, n_cells, kv, nb, n_slices, type_KV, empty_slice, v_is_view_of_k, widening) +
+               (set_rows ? "," + VAR_TO_STR(set_rows) : std::string());
     }
 
     double max_nmse_err() override {
@@ -641,27 +643,52 @@ struct test_flash_attn_ext_kv_rows : public test_case {
         return max_nmse_err();
     }
 
+    // the cache layout is chosen per graph, so the writer and the reader must run in one
+    bool run_whole_graph() override { return set_rows; }
+
+    // the set_rows cases build a graph with a writer; all of them live in attention.cpp
+    test_group group(ggml_tensor *) override { return TEST_GROUP_ATTENTION; }
+
     test_flash_attn_ext_kv_rows(int64_t hs = 256, int64_t nh = 2, int64_t gqa = 8, int64_t n_cells = 2048, int64_t kv = 512,
                                 int64_t nb = 8, int64_t n_slices = 4, ggml_type type_KV = GGML_TYPE_F16, bool empty_slice = false, bool v_is_view_of_k = false,
-                                bool widening = false)
+                                bool widening = false, bool set_rows = false)
         : hs(hs), nh(nh), gqa(gqa), n_cells(n_cells), kv(kv), nb(nb), n_slices(n_slices), type_KV(type_KV), empty_slice(empty_slice), v_is_view_of_k(v_is_view_of_k),
-          widening(widening) {}
+          widening(widening), set_rows(set_rows) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hs, nb, nh*gqa, n_slices);
         ggml_set_name(q, "q");
 
-        // cache layout [hs, nh, n_cells], shared by all slices
-        ggml_tensor * k0 = ggml_new_tensor_3d(ctx, type_KV, hs, nh, n_cells);
-        ggml_set_name(k0, "k0");
+        ggml_tensor * k;
+        ggml_tensor * v;
+        if (set_rows) {
+            GGML_ASSERT(!v_is_view_of_k);
+            ggml_tensor * idx = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_cells);
+            ggml_set_name(idx, "idx");
+            // [hs*nh, n_cells] written by SET_ROWS and read as [hs, n_cells, nh, 1] with llama's stream stride
+            auto cache_view = [&](const char * name) {
+                ggml_tensor * c   = ggml_new_tensor_2d(ctx, type_KV, hs*nh, n_cells);
+                ggml_tensor * src = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hs*nh, n_cells);
+                ggml_set_name(c, name);
+                ggml_set_name(src, (std::string(name) + "_src").c_str());
+                c = ggml_set_rows(ctx, c, src, idx);
+                return ggml_view_4d(ctx, c, hs, n_cells, nh, 1, c->nb[1], ggml_row_size(type_KV, hs), c->nb[1]*n_cells, 0);
+            };
+            k = cache_view("k0");
+            v = cache_view("v0");
+        } else {
+            // cache layout [hs, nh, n_cells], shared by all slices
+            ggml_tensor * k0 = ggml_new_tensor_3d(ctx, type_KV, hs, nh, n_cells);
+            ggml_set_name(k0, "k0");
 
-        ggml_tensor * v0 = v_is_view_of_k ? k0 : ggml_new_tensor_3d(ctx, type_KV, hs, nh, n_cells);
-        if (!v_is_view_of_k) {
-            ggml_set_name(v0, "v0");
+            ggml_tensor * v0 = v_is_view_of_k ? k0 : ggml_new_tensor_3d(ctx, type_KV, hs, nh, n_cells);
+            if (!v_is_view_of_k) {
+                ggml_set_name(v0, "v0");
+            }
+
+            k = ggml_permute(ctx, k0, 0, 2, 1, 3);
+            v = ggml_permute(ctx, v0, 0, 2, 1, 3);
         }
-
-        ggml_tensor * k = ggml_permute(ctx, k0, 0, 2, 1, 3);
-        ggml_tensor * v = ggml_permute(ctx, v0, 0, 2, 1, 3);
 
         ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, n_slices);
         ggml_set_name(m, "m");
@@ -699,6 +726,10 @@ struct test_flash_attn_ext_kv_rows : public test_case {
             }
             if (strcmp(t->name, "r") == 0) {
                 ggml_backend_tensor_set(t, rows.data(), 0, rows.size()*sizeof(int32_t));
+            } else if (strcmp(t->name, "idx") == 0) {
+                std::vector<int64_t> idx(n_cells);
+                for (int64_t i = 0; i < n_cells; ++i) { idx[i] = i; }
+                ggml_backend_tensor_set(t, idx.data(), 0, idx.size()*sizeof(int64_t));
             } else if (strcmp(t->name, "m") == 0) {
                 std::vector<float> f(ggml_nelements(t));
                 std::uniform_real_distribution<float> dis(-1.0f, 1.0f);
@@ -1804,6 +1835,12 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     for (ggml_type type_KV : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
         for (int64_t nb : {1, 8}) {
             test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 3000, 2304, nb, 16, type_KV));
+        }
+    }
+    // lists over a cache written by SET_ROWS, which SYCL keeps row-split: the gather in front of oneDNN and MKL
+    for (ggml_type type_KV : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
+        for (int64_t n_slices : {1, 2}) {
+            test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 4096, 1024, 64, n_slices, type_KV, false, false, false, true));
         }
     }
 

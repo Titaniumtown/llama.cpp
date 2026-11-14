@@ -20,12 +20,20 @@ struct test_rope_set_rows : public test_case {
     const bool yarn;
     const bool truncate;
     const ggml_type type_a; // type of the rope input
+    // graphs of the same three ops that must not fuse:
+    // "split_rows": the view splits the tokens over two slices, each with its own row indices
+    // "dst_is_rope": SET_ROWS overwrites the rope result with rows of a weight
+    // "dst_is_input": SET_ROWS scatters the rope result into the rope input
+    const std::string form;
     const int n_ctx{512};
 
     std::string vars() override {
         std::string s = VARS_TO_STR7(type, type_idx, ne_a, mode, n_dims, yarn, truncate);
         if (type_a != GGML_TYPE_F32) {
             s += "," + VAR_TO_STR(type_a);
+        }
+        if (!form.empty()) {
+            s += "," + VAR_TO_STR(form);
         }
         return s;
     }
@@ -51,10 +59,15 @@ struct test_rope_set_rows : public test_case {
             std::array<int64_t, 4> ne_a,
             int mode,
             int n_dims = 128, bool yarn = false, bool truncate = true,
-            ggml_type type_a = GGML_TYPE_F32)
-        : type(type), type_idx(type_idx), ne_a(ne_a), mode(mode), n_dims(n_dims), yarn(yarn), truncate(truncate), type_a(type_a) {}
+            ggml_type type_a = GGML_TYPE_F32, std::string form = "")
+        : type(type), type_idx(type_idx), ne_a(ne_a), mode(mode), n_dims(n_dims), yarn(yarn), truncate(truncate), type_a(type_a),
+          form(std::move(form)) {}
 
-    ggml_tensor * build_graph(ggml_context * ctx) override {
+    bool use_weight_context() override { return form == "dst_is_rope"; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override { return build_graph(ctx, nullptr); }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
         ggml_tensor * a = ggml_new_tensor_4d(ctx, type_a, ne_a[0], ne_a[1], ne_a[2], 1);
         ggml_set_name(a, "a");
 
@@ -94,6 +107,45 @@ struct test_rope_set_rows : public test_case {
             rope = ggml_rope(ctx, a, pos, n_dims, mode);
         }
         ggml_rope_set_truncate(rope, truncate);
+
+        if (form == "dst_is_rope") {
+            GGML_ASSERT(ne_a[1] == 1 && ne_a[2] == 1);
+            ggml_tensor * w = ggml_new_tensor_2d(ctx_weights, type, ne_a[0], 1);
+            ggml_set_name(w, "w");
+            ggml_tensor * row_idxs = ggml_new_tensor_1d(ctx, type_idx, 1);
+            ggml_set_name(row_idxs, "row_idxs");
+            if (test_case::mode == MODE_TEST) {
+                // the rope directly before the view, as the fusion expects
+                ggml_build_forward_expand(gf, rope);
+            }
+            ggml_tensor * out = ggml_set_rows(ctx, rope, ggml_view_2d(ctx, w, ne_a[0], 1, w->nb[1], 0), row_idxs);
+            ggml_set_name(out, "out");
+            return out;
+        }
+        if (form == "dst_is_input") {
+            ggml_tensor * dst = ggml_view_2d(ctx, a, ne_a[0] * ne_a[1], ne_a[2], a->nb[2], 0);
+            ggml_set_name(dst, "dst");
+            if (test_case::mode == MODE_TEST) {
+                // rope, view and set_rows in a row, as the fusion expects
+                ggml_build_forward_expand(gf, dst);
+            }
+            ggml_tensor * row_idxs = ggml_new_tensor_1d(ctx, type_idx, ne_a[2]);
+            ggml_set_name(row_idxs, "row_idxs");
+            ggml_tensor * out = ggml_set_rows(ctx, dst, ggml_view_2d(ctx, rope, ne_a[0] * ne_a[1], ne_a[2], rope->nb[2], 0), row_idxs);
+            ggml_set_name(out, "out");
+            return out;
+        }
+        if (form == "split_rows") {
+            const int64_t n_rows = ne_a[2] / 2;
+            ggml_tensor * view = ggml_view_3d(ctx, rope, ne_a[0] * ne_a[1], n_rows, 2, rope->nb[2], n_rows * rope->nb[2], 0);
+            ggml_tensor * dst = ggml_new_tensor_3d(ctx, type, ne_a[0] * ne_a[1], ne_a[2], 2);
+            ggml_set_name(dst, "dst");
+            ggml_tensor * row_idxs = ggml_new_tensor_2d(ctx, type_idx, n_rows, 2);
+            ggml_set_name(row_idxs, "row_idxs");
+            ggml_tensor * out = ggml_set_rows(ctx, dst, view, row_idxs);
+            ggml_set_name(out, "out");
+            return out;
+        }
 
         ggml_tensor * view = ggml_view_2d(ctx, rope, ne_a[0] * ne_a[1], ne_a[2], rope->nb[2], 0);
 
@@ -4445,6 +4497,9 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         }
     }
     test_cases.emplace_back(new test_rope_set_rows(GGML_TYPE_F32, GGML_TYPE_I32, { 128, 32, 8, 1 }, GGML_ROPE_TYPE_IMROPE));
+    test_cases.emplace_back(new test_rope_set_rows(GGML_TYPE_F32, GGML_TYPE_I64, { 128, 32, 8, 1 }, GGML_ROPE_TYPE_NEOX, 128, false, true, GGML_TYPE_F32, "split_rows"));
+    test_cases.emplace_back(new test_rope_set_rows(GGML_TYPE_F32, GGML_TYPE_I64, { 128, 1, 1, 1 }, GGML_ROPE_TYPE_NEOX, 128, false, true, GGML_TYPE_F32, "dst_is_rope"));
+    test_cases.emplace_back(new test_rope_set_rows(GGML_TYPE_F32, GGML_TYPE_I64, { 128, 32, 512, 1 }, GGML_ROPE_TYPE_NEOX, 128, false, true, GGML_TYPE_F32, "dst_is_input"));
     for (int mode : { GGML_ROPE_TYPE_NORMAL, GGML_ROPE_TYPE_NEOX, GGML_ROPE_TYPE_MROPE, GGML_ROPE_TYPE_VISION, GGML_ROPE_TYPE_IMROPE }) {
         for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_BF16}) {
             for (int ne2 : {1, 8, 512}) {

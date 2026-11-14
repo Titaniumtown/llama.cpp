@@ -51,6 +51,60 @@ struct test_mul_mat_reorder_then_big_batch : public test_case {
     }
 };
 
+// the GDN decay chain (q4_K one-column mat-vec, reshape, + bias, softplus, * scale) on a weight that already carries
+// the reorder: the backend folds the three ops into the mat-vec's store and never runs them, so only the kernel
+// that implements that store may take the mat-vec
+// reuse: the bias or the scale is an earlier node of the chain, which the fold never stores
+struct test_mul_mat_dsa_fused : public test_case {
+    // lives in gemm.cpp, also when its output op belongs to another group
+    test_group group(ggml_tensor *) override { return TEST_GROUP_GEMM; }
+
+    const int64_t m;
+    const int64_t k;
+    const std::string reuse;
+
+    std::string vars() override {
+        return VARS_TO_STR2(m, k) + (reuse.empty() ? "" : "," + VAR_TO_STR(reuse));
+    }
+
+    test_mul_mat_dsa_fused(int64_t m = 6144, int64_t k = 5120, std::string reuse = "") :
+        m(m), k(k), reuse(std::move(reuse)) {}
+
+    // softplus(y) * y doubles the relative error of the mat-vec
+    double max_nmse_err() override { return reuse.empty() ? 5e-4 : 5e-3; }
+
+    bool run_whole_graph() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, k, m);
+        ggml_set_name(w, "w");
+        ggml_tensor * x0 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 2);
+        ggml_set_name(x0, "x0");
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 1);
+        ggml_set_name(x, "x");
+        ggml_tensor * bias = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, m, 1);
+        ggml_set_name(bias, "bias");
+        ggml_tensor * scale = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, m, 1);
+        ggml_set_name(scale, "scale");
+
+        ggml_tensor * warm = ggml_mul_mat(ctx, w, x0);
+        ggml_set_name(warm, "warm");
+        ggml_tensor * mm = ggml_mul_mat(ctx, w, x);
+        ggml_set_name(mm, "mm");
+        ggml_tensor * rsh = ggml_reshape_2d(ctx, mm, m, 1);
+        ggml_tensor * add = ggml_add(ctx, rsh, reuse == "bias_is_mm" ? mm : reuse == "bias_is_reshape" ? rsh : bias);
+        ggml_tensor * sp  = ggml_softplus(ctx, add);
+        ggml_tensor * chain =
+            ggml_mul(ctx, sp, reuse == "scale_is_add" ? add : reuse == "scale_is_softplus" ? sp : scale);
+        ggml_set_name(chain, "chain");
+
+        // warm is the first source, so the reorder-installing mat-vec runs before the chain
+        ggml_tensor * out = ggml_add(ctx, ggml_view_2d(ctx, warm, m, 1, warm->nb[1], 0), chain);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // GGML_OP_MUL_MAT
 struct test_mul_mat : public test_case {
     // lives in gemm.cpp, its fused cases too
@@ -1167,6 +1221,11 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32,   48, n, 2048, {1, 1}, {1, 1}));
         // wide control: same kernel family, too many rows to split
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 5120, n, 5120, {1, 1}, {1, 1}));
+    }
+    // the GDN decay-chain fold, a one-column fused dispatch of decode
+    test_cases.emplace_back(new test_mul_mat_dsa_fused(6144, 5120));
+    for (const char * reuse : { "bias_is_mm", "bias_is_reshape", "scale_is_add", "scale_is_softplus" }) {
+        test_cases.emplace_back(new test_mul_mat_dsa_fused(6144, 5120, reuse));
     }
 
     for (ggml_type type_a : all_types) {

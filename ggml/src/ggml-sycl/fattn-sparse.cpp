@@ -257,7 +257,12 @@ bool ggml_sycl_flash_attn_ext_sparse(ggml_backend_sycl_context & ctx, ggml_tenso
     dst_g.src[3] = &M_g;
     dst_g.op_params[4] = 0;   // avoid re-entering this path
 
+    // the copied rows keep the source's row-split segments
+    ggml_sycl_kv_reorder_set(d_K, ggml_sycl_kv_reorder_seg(K));
+    ggml_sycl_kv_reorder_set(d_V, ggml_sycl_kv_reorder_seg(V));
     ggml_sycl_flash_attn_ext(ctx, &dst_g);
+    ggml_sycl_kv_reorder_set(d_K, 0);
+    ggml_sycl_kv_reorder_set(d_V, 0);
 
     return true;
 }

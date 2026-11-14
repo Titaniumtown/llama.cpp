@@ -324,6 +324,29 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
             }
         } else {
             if (Q->ne[1] <= 2) {
+                // Row-split ("KV reorder") q8_0 caches read 10x faster through the VEC
+                // kernel's streaming loads than through TILE's full-history dequant
+                // prepass (kvbench: 23 -> 240 GB/s on the same bytes; the prepass
+                // re-converts the ENTIRE cache every call). The gqa optimisation that
+                // normally makes TILE the better quantized kernel is exactly the dequant
+                // trade this layout removes, so prefer VEC whenever the reordered form
+                // is available at this head size.
+                // Measured crossover: reordered VEC wins at d8192 (+4.3%), d16384
+                // (+3.8%) and d24576 (+1.2%). Beyond that the two arms are
+                // state-dependent: one window measured VEC -15% at d32768, a later
+                // quiet-box interleaved A/B (12 paired reps, 32K/48K/64K) measured
+                // exact parity +-0.1%. The "occupancy cliff" explanation did not
+                // survive that rerun; there is no reproducible deep-VEC penalty,
+                // but no win either, so the bound conservatively keeps TILE (whose
+                // converter path is proven bit-exact) at depths where VEC has never
+                // won. The bound must sit ABOVE the n_kv of the deepest winning
+                // depth (24640 at d24576, hence not 24576).
+                static const int vec_nkv_max = ggml_sycl_get_env("GGML_SYCL_KV_REORDER_VEC_NKV_MAX", 24832);
+                if (K->ne[1] <= vec_nkv_max &&
+                    K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0 &&
+                    ggml_sycl_kv_reorder_seg(K) == K->ne[0] && ggml_sycl_kv_reorder_seg(V) == V->ne[0]) {
+                    return BEST_FATTN_KERNEL_VEC;
+                }
                 // TILE is faster for quantized KV decode on Xe2 (BMG); keep VEC on untested archs
                 const gpu_arch arch = ggml_sycl_info().devices[device].hw_info.arch;
                 if (arch == gpu_arch::intel_gpu_bmg_g21 || arch == gpu_arch::intel_gpu_bmg_g31) {
@@ -418,6 +441,10 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst
 
         ggml_tensor K_g = ggml_sycl_fattn_gathered_view(K, k_alloc.get(), n_kv, 1);
         ggml_tensor V_g = ggml_sycl_fattn_gathered_view(V, v_alloc.get(), n_kv, 1);
+        // the copied rows keep the source's row-split segments: register the copies for every reader of the call,
+        // the TILE fallback inside oneDNN's included
+        ggml_sycl_kv_reorder_set(k_alloc.get(), ggml_sycl_kv_reorder_seg(K));
+        ggml_sycl_kv_reorder_set(v_alloc.get(), ggml_sycl_kv_reorder_seg(V));
 
         ggml_tensor Q_s    = *Q;
         ggml_tensor mask_s = *mask;
@@ -448,6 +475,8 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst
                 ggml_sycl_flash_attn_ext_mkl(ctx, &dst_s);
             }
         }
+        ggml_sycl_kv_reorder_set(k_alloc.get(), 0);
+        ggml_sycl_kv_reorder_set(v_alloc.get(), 0);
     } else {
         switch (fk) {
             case BEST_FATTN_KERNEL_NONE:
@@ -486,7 +515,11 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst
                         dpct::queue_ptr stream = ctx.stream();
                         ggml_sycl_fattn_gather_rows(stream, K, (uint8_t *) k_ptr, rows, nullptr, n_kv, n_slices);
                         ggml_sycl_fattn_gather_rows(stream, V, (uint8_t *) v_ptr, rows, nullptr, n_kv, n_slices);
+                        ggml_sycl_kv_reorder_set((void *) k_ptr, ggml_sycl_kv_reorder_seg(K));
+                        ggml_sycl_kv_reorder_set((void *) v_ptr, ggml_sycl_kv_reorder_seg(V));
                         ggml_sycl_flash_attn_ext_tile(ctx, &dst_g);
+                        ggml_sycl_kv_reorder_set((void *) k_ptr, 0);
+                        ggml_sycl_kv_reorder_set((void *) v_ptr, 0);
                         break;
                     }
                 }

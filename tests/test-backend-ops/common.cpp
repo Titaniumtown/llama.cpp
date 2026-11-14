@@ -85,6 +85,8 @@ int test_parallel_workers(int default_workers) {
     return default_workers;
 }
 
+int64_t g_test_seed = -1;
+
 void init_tensor_uniform(ggml_tensor * tensor, float min, float max) {
     if (ggml_is_empty(tensor)) {
         return;
@@ -96,8 +98,25 @@ void init_tensor_uniform(ggml_tensor * tensor, float min, float max) {
         // parallel initialization
         static const size_t n_threads = std::max<size_t>(1, std::min<size_t>(nels/1024, std::min<size_t>(4, N_THREADS/2)));
 
+        // Seeded per SLICE, not per thread. The old line was
+        //   thread_local std::default_random_engine gen(std::random_device{}());
+        // which is two faults: a fresh stream every run, AND -- because the
+        // generators are thread_local while the slices are handed out by
+        // std::async -- a slice's data depending on WHICH THREAD ran it, which is
+        // a scheduling decision. Seeding by slice index removes the second fault
+        // outright: the same index gets the same values whatever the schedule.
+        // The tensor's name and shape join the seed: with the slice index alone, every tensor's first
+        // slice drew the same stream, so Q and K came out proportional and the FA cases saw a one-hot
+        // softmax (NMSE 10x below the unseeded runs) that no reader error could disturb.
+        const uint64_t tensor_key = std::hash<std::string>{}(std::string(tensor->name)) ^
+            mix64((uint64_t) tensor->ne[0] ^ ((uint64_t) tensor->ne[1] << 20) ^
+                  ((uint64_t) tensor->ne[2] << 40) ^ ((uint64_t) tensor->ne[3] << 52));
         auto init_thread = [&](size_t start, size_t end) {
-            thread_local std::default_random_engine gen(std::random_device{}());
+            std::default_random_engine gen =
+                g_test_seed < 0
+                    ? std::default_random_engine(std::random_device{}())
+                    : std::default_random_engine(mix64((uint64_t) g_test_seed * 0x100000001B3ULL
+                                                       + (uint64_t) (start / 1024 + 1)) ^ tensor_key);
             std::uniform_real_distribution<float> distribution(min, max);
             for (size_t i = start; i < end; i++) {
                 data[i] = distribution(gen);

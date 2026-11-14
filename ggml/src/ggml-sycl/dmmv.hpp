@@ -40,4 +40,15 @@ bool ggml_sycl_mul_mat_vec_q_id_reorder_esimd(
     int ncols, int nrows, int n_experts_used, size_t expert_weight_stride, size_t dst_row_stride,
     size_t src1_row_stride, dpct::queue_ptr stream);
 
+// Plain f32 mat-vec. Same op signature as the dequantise path so it plugs into
+// ggml_sycl_op_mul_mat unchanged. Requires ne00 % (WARP_SIZE*4) == 0; callers must
+// check the same condition before selecting it.
+void ggml_sycl_op_mul_mat_vec_f32(
+    ggml_backend_sycl_context & ctx,
+    const ggml_tensor *src0, const ggml_tensor *src1, ggml_tensor *dst,
+    const char *src0_dd_i, const float *src1_ddf_i, const char *src1_ddq_i,
+    float *dst_dd_i, const int64_t row_low, const int64_t row_high,
+    const int64_t src1_ncols, const int64_t src1_padded_row_size,
+    const dpct::queue_ptr &stream);
+
 #endif // GGML_SYCL_DMMV_HPP

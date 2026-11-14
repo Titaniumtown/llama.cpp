@@ -689,6 +689,8 @@ struct common_params {
     std::string cache_disk_path;             // directory of the disk prompt cache, empty = disabled
     int32_t cache_disk_max_size_mib = -1;       // -1 = no limit
     int32_t cache_disk_min_tokens = 1024;          // shorter prompts are not saved to disk
+    int32_t cache_ram_slots     = 0;     // size the RAM tier in slot-equivalents instead: N full
+                                         // contexts of one slot, 0 = off (--cache-ram is used)
     std::string cache_disk_dir = "";   // level-2 prompt cache directory (empty = disabled)
     int32_t cache_disk_mib = 131072;   // -1 = no limit, 0 = disable, 1 = 1 MiB, etc.
     int32_t cache_entry_checkpoints = 8; // max context checkpoints kept in a stored prompt state (0 = keep all)

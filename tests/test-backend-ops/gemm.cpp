@@ -1646,7 +1646,7 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     for (int n : { 1, 2, 3, 4, 5, 6, 7, 8, 10 }) {
         test_cases.emplace_back(new test_mul_mat_glu_mixed(GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, 17408, n, 5120));
     }
-    for (ggml_type t : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K }) {
+    for (ggml_type t : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_XS }) {
         for (int n : { 2, 3, 4, 5, 6, 7, 8, 10, 16 }) {
             test_cases.emplace_back(new test_mul_mat_glu_mixed(t, t, 17408, n, 5120));
         }
@@ -1684,7 +1684,8 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     // warm-reorder mat-vecs at every width the XMX mat-vec takes in decode and verify, on the
     // production row lengths, plus row lengths on both sides of its 2D block load threshold
     for (ggml_type type :
-         { GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0 }) {
+         { GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0,
+           GGML_TYPE_IQ4_XS }) {
         for (auto [m, k] : std::vector<std::pair<int64_t, int64_t>>{ { 17408, 5120 }, { 5120, 17408 } }) {
             for (int n = 1; n <= 16; ++n) {
                 test_cases.emplace_back(new test_mul_mat_warm(type, m, n, k));

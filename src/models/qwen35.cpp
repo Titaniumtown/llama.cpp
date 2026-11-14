@@ -713,6 +713,8 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
     }
     cb(cur, "result_output", -1);
 
+    set_mtp_draft_row_limit(cur);
+
     if (model.d2t) {
         const int64_t n_draft_vocab = cur->ne[0];
         const int64_t n_outputs     = cur->ne[1];

@@ -1244,6 +1244,9 @@ struct llm_graph_context {
               ggml_tensor * w,
               ggml_tensor * cur) const;
 
+    // set a prefix row-limit hint on an MTP draft LM head MUL_MAT (overridable via LLAMA_MTP_DRAFT_ROW_LIMIT)
+    static void set_mtp_draft_row_limit(ggml_tensor * logits);
+
     // do mat_mul_id, while optionally apply lora and the weight scale
     // if slots is set, the experts are selected by slots instead of ids, from the MoE cache of layer il if cached (see llama_moe_cache::build_lookup)
     ggml_tensor * build_lora_mm_id(

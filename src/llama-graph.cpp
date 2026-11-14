@@ -18,7 +18,9 @@
 #include "llama-memory-recurrent.h"
 
 #include <cassert>
+#include <cerrno>
 #include <cmath>
+#include <cstdlib>
 #include <algorithm>
 #include <array>
 #include <cstring>
@@ -1948,6 +1950,35 @@ ggml_tensor * llm_graph_context::build_lora_mm(
     }
 
     return res;
+}
+
+void llm_graph_context::set_mtp_draft_row_limit(ggml_tensor * logits) {
+    // Draft logits only propose tokens verified against the full target head, so restricting
+    // them to a prefix of the vocab trades acceptance for speed without changing emitted tokens.
+    // Descend through MUL/SCALE head-scale wraps; stop at ADD so LoRA heads stay unlimited.
+    ggml_tensor * mm = logits;
+    while (mm != nullptr && mm->op != GGML_OP_MUL_MAT) {
+        mm = (mm->op == GGML_OP_MUL || mm->op == GGML_OP_SCALE) ? mm->src[0] : nullptr;
+    }
+    if (mm == nullptr) {
+        return;
+    }
+
+    const int64_t n_vocab = mm->ne[0];
+
+    int64_t k = (n_vocab * 3) / 8;
+    if (const char * env = std::getenv("LLAMA_MTP_DRAFT_ROW_LIMIT")) {
+        errno = 0;
+        char * end = nullptr;
+        const long long parsed = std::strtoll(env, &end, 10);
+        k = (errno == 0 && end != env && *end == '\0') ? (int64_t) parsed : 0;
+    } else if (n_vocab < 32768) {
+        k = 0;
+    }
+
+    if (k > 0 && k < n_vocab) {
+        ggml_mul_mat_set_row_limit(mm, (int32_t) k);
+    }
 }
 
 llm_graph_amax_src1 llm_graph_context::build_amax_src1_f16(

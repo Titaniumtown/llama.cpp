@@ -10738,6 +10738,52 @@ struct test_epilogue_alias : public test_case {
     }
 };
 
+// the hyper-connection mix as qwen4exp's build_hc_mix builds it: the grouped norm feeds the down
+// mat-mul and DSV4_HC_PRE reads the norm through its own reshape, so the producer-side q8_1
+// emission has to see through both to fire
+struct test_rms_norm_mul_mat_grouped : public test_case {
+    const ggml_type type;
+    const int64_t   n_embd;
+    const int64_t   hc;
+    const int64_t   m;
+    const int64_t   n;
+
+    std::string vars() override { return VARS_TO_STR5(type, n_embd, hc, m, n); }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "RMS_NORM_MUL_MAT";
+    }
+
+    double max_nmse_err() override { return 5e-4; }
+
+    bool run_whole_graph() override { return true; }
+
+    test_rms_norm_mul_mat_grouped(ggml_type type, int64_t n_embd, int64_t hc, int64_t m, int64_t n) :
+        type(type), n_embd(n_embd), hc(hc), m(m), n(n) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n);
+        ggml_set_name(x, "x");
+        ggml_tensor * gamma = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, hc);
+        ggml_set_name(gamma, "gamma");
+        ggml_tensor * w_down = ggml_new_tensor_2d(ctx, type, n_embd * hc, m + hc);
+        ggml_set_name(w_down, "w_down");
+        ggml_tensor * w_up = ggml_new_tensor_2d(ctx, type, m, n_embd * hc);
+        ggml_set_name(w_up, "w_up");
+
+        ggml_tensor * xn = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), gamma);
+        xn = ggml_reshape_2d(ctx, xn, n_embd * hc, n);
+        ggml_tensor * lo = ggml_scale(ctx, ggml_mul_mat(ctx, w_down, xn), 1.0f / (float) hc);
+        lo = ggml_silu(ctx, ggml_view_2d(ctx, lo, m, n, lo->nb[1], 0));
+        ggml_tensor * gate = ggml_mul_mat(ctx, w_up, lo);
+        ggml_tensor * out = ggml_dsv4_hc_pre_gated(ctx, ggml_reshape_3d(ctx, xn, n_embd, hc, n),
+                                                   ggml_reshape_3d(ctx, gate, n_embd, hc, n), 1.0f / (float) hc);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 struct test_mul_mat_fusion : public test_case {
     const ggml_type type;
     const ggml_glu_op glu_op;
@@ -13905,6 +13951,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int64_t n_hc : {1, 2, 3, 5, 8, 65}) {
         test_cases.emplace_back(new test_dsv4_hc_pre(128, n_hc, 17));
         test_cases.emplace_back(new test_dsv4_hc_pre(128, n_hc, 17, true));
+    }
+    // qwen4exp's hyper-connection mix (q8_0 down_inject 8192x260, up 256x8192) at decode and verify
+    // widths and a prompt ubatch
+    for (int64_t n : { 1, 2, 3, 6, 512 }) {
+        test_cases.emplace_back(new test_rms_norm_mul_mat_grouped(GGML_TYPE_Q8_0, 2048, 4, 256, n));
     }
 
     for (int64_t n_tokens : { 1, 7, 257 }) {

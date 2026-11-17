@@ -757,6 +757,9 @@ struct test_flash_attn_ext_kv_rows : public test_case {
 // (SYCL's GGML_SYCL_KV_REORDER*) because both halves are in one graph; the AoS-only FA
 // tests never reach that reader. Only `out` is compared: the cache bytes are layout.
 struct test_fa_kv_cache : public test_case {
+    // the output is FLASH_ATTN_EXT over a SET_ROWS graph; run_whole_graph would otherwise file it under fusion
+    test_group group(ggml_tensor *) override { return TEST_GROUP_ATTENTION; }
+
     const int64_t   hs;
     const int64_t   nh;   // K/V heads
     const int64_t   gqa;

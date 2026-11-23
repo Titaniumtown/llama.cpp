@@ -1393,7 +1393,8 @@ mul_mat_q(const void *__restrict__ vx, const void *__restrict__ vy,
     const int blocks_per_row_x = ncols_x / qk;
     const int64_t total_blocks = (int64_t) nrows_x * blocks_per_row_x;
     const int blocks_per_col_y = nrows_y / QK8_1;
-    const int blocks_per_warp = warp_size / qi;
+    // QI can exceed WARP_SIZE on Intel (e.g. QI4_K=32 > 16), guard against div-by-zero step
+    const int blocks_per_warp = sycl::max(warp_size / qi, 1);
 
     const int & ncols_dst = ncols_y;
 
@@ -1514,6 +1515,15 @@ mul_mat_q(const void *__restrict__ vx, const void *__restrict__ vy,
 #define  MMQ_X_Q4_0_XE 64
 #define  MMQ_Y_Q4_0_XE 64
 #define NWARPS_Q4_0_XE 8
+#define  MMQ_X_Q4_0_RDNA2  64
+#define  MMQ_Y_Q4_0_RDNA2  128
+#define NWARPS_Q4_0_RDNA2  8
+#define  MMQ_X_Q4_0_RDNA1  64
+#define  MMQ_Y_Q4_0_RDNA1  64
+#define NWARPS_Q4_0_RDNA1  8
+#define  MMQ_X_Q4_0_PASCAL 64
+#define  MMQ_Y_Q4_0_PASCAL 64
+#define NWARPS_Q4_0_PASCAL 8
 
 template <bool need_check, bool reorder = false> static void
     mul_mat_q4_0(
@@ -1541,6 +1551,15 @@ template <bool need_check, bool reorder = false> static void
 #define  MMQ_X_Q4_1_XE 64
 #define  MMQ_Y_Q4_1_XE 64
 #define NWARPS_Q4_1_XE 8
+#define  MMQ_X_Q4_1_RDNA2  64
+#define  MMQ_Y_Q4_1_RDNA2  128
+#define NWARPS_Q4_1_RDNA2  8
+#define  MMQ_X_Q4_1_RDNA1  64
+#define  MMQ_Y_Q4_1_RDNA1  64
+#define NWARPS_Q4_1_RDNA1  8
+#define  MMQ_X_Q4_1_PASCAL 64
+#define  MMQ_Y_Q4_1_PASCAL 64
+#define NWARPS_Q4_1_PASCAL 8
 
 template <bool need_check> static void
     mul_mat_q4_1(
@@ -1568,6 +1587,15 @@ template <bool need_check> static void
 #define  MMQ_X_Q5_0_XE 64
 #define  MMQ_Y_Q5_0_XE 64
 #define NWARPS_Q5_0_XE 8
+#define  MMQ_X_Q5_0_RDNA2  64
+#define  MMQ_Y_Q5_0_RDNA2  128
+#define NWARPS_Q5_0_RDNA2  8
+#define  MMQ_X_Q5_0_RDNA1  64
+#define  MMQ_Y_Q5_0_RDNA1  64
+#define NWARPS_Q5_0_RDNA1  8
+#define  MMQ_X_Q5_0_PASCAL 64
+#define  MMQ_Y_Q5_0_PASCAL 64
+#define NWARPS_Q5_0_PASCAL 8
 
 template <bool need_check> static void
     mul_mat_q5_0(
@@ -1595,6 +1623,15 @@ template <bool need_check> static void
 #define  MMQ_X_Q5_1_XE 64
 #define  MMQ_Y_Q5_1_XE 64
 #define NWARPS_Q5_1_XE 8
+#define  MMQ_X_Q5_1_RDNA2  64
+#define  MMQ_Y_Q5_1_RDNA2  128
+#define NWARPS_Q5_1_RDNA2  8
+#define  MMQ_X_Q5_1_RDNA1  64
+#define  MMQ_Y_Q5_1_RDNA1  64
+#define NWARPS_Q5_1_RDNA1  8
+#define  MMQ_X_Q5_1_PASCAL 64
+#define  MMQ_Y_Q5_1_PASCAL 64
+#define NWARPS_Q5_1_PASCAL 8
 
 template <bool need_check> static void
 mul_mat_q5_1(
@@ -1622,6 +1659,15 @@ mul_mat_q5_1(
 #define  MMQ_X_Q8_0_XE 64
 #define  MMQ_Y_Q8_0_XE 64
 #define NWARPS_Q8_0_XE 8
+#define  MMQ_X_Q8_0_RDNA2  64
+#define  MMQ_Y_Q8_0_RDNA2  128
+#define NWARPS_Q8_0_RDNA2  8
+#define  MMQ_X_Q8_0_RDNA1  64
+#define  MMQ_Y_Q8_0_RDNA1  64
+#define NWARPS_Q8_0_RDNA1  8
+#define  MMQ_X_Q8_0_PASCAL 64
+#define  MMQ_Y_Q8_0_PASCAL 64
+#define NWARPS_Q8_0_PASCAL 8
 
 template <bool need_check, bool reorder = false> static void
     mul_mat_q8_0(

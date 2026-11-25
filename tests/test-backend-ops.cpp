@@ -1441,6 +1441,13 @@ struct test_case {
         return t1_data == t2_data;
     }
     virtual std::vector<ggml_tensor *> fusion_test_nodes() { return {}; }
+    // nodes a fold of this backend absorbs: never launched, they keep the value initialize_tensors gave them,
+    // unlaunched_value. One that was written means the fold did not engage.
+    static constexpr float unlaunched_value = 4.0f;
+    virtual std::vector<ggml_tensor *> unlaunched_nodes(ggml_backend_t backend) {
+        GGML_UNUSED(backend);
+        return {};
+    }
     virtual bool use_weight_context() { return false; }
 
     ggml_cgraph * gf = nullptr;
@@ -1736,6 +1743,14 @@ struct test_case {
         const bool cmp_ok = ggml_backend_compare_graph_backend(backend1, backend2, gf, callback, &ud,
                                                                run_whole_graph() ? fused_nodes_to_verify.data() : nullptr,
                                                                fused_nodes_to_verify.size());
+
+        for (ggml_tensor * t : unlaunched_nodes(backend1)) {
+            const std::vector<float> f = tensor_to_float(t);
+            if (std::any_of(f.begin(), f.end(), [](float v) { return v != unlaunched_value; })) {
+                printf("[%s] %s was launched: the fold did not engage ", ggml_op_desc(t), t->name);
+                ud.ok = false;
+            }
+        }
 
         // compare backend1 with itself: a second copy of the graph must give the same bytes
         if (deterministic(backend1)) {
@@ -6422,6 +6437,212 @@ struct test_ssm_conv_concat_fusion : public test_case {
         conv_out_node = ggml_rms_norm(ctx, out, 1e-5f);
         ggml_set_name(conv_out_node, "out");
         return conv_out_node;
+    }
+};
+
+// The rs_replay conv chain as build_rs and build_conv_state_replay build it since upstream #28841,
+// which reads the states in place: build_rs gathers the source rows and moves them into the ubatch's
+// cells (no rows when they are already in place), and the chain reads its histories from a view of
+// those cells: the window gather, the concat with the new tokens, the transposed cont into
+// ssm_conv + silu, and the CPY of the history tail back to the cells. Compares the conv output, the
+// written tail and the whole cache. On SYCL the window gather, the concat and the cont must never
+// launch: the replay fold absorbs them. exact builds the chain a second time on an equal cache, with
+// an extra reader of its CONT that no fold can absorb, and compares the two bit for bit.
+struct test_conv_replay_chain : public test_case {
+    static constexpr int64_t n_conv = 3;
+    static constexpr int64_t head   = 1;
+
+    const int64_t channels;
+    const int64_t n_pend;  // n_rs_seq + 1
+    const int64_t n_t;
+    const int64_t n_seqs;
+    const int64_t rep;     // kept pending tokens of seq 0, seq s keeps (rep + s) % (n_pend + 1)
+    const bool    moved;   // the cell of seq s is moved in from the cell of seq n_seqs - 1 - s, else in place
+    const int64_t x_pad;   // x is a view of a wider projection
+    const int64_t win_pad; // the window columns are a view of a wider rs_rep_cols (qwen4exp's n-gram conv)
+    const bool    exact;
+
+    ggml_tensor * out_node   = nullptr;
+    ggml_tensor * cpy_node   = nullptr;
+    ggml_tensor * cache_node = nullptr;
+    ggml_tensor * cache_a    = nullptr;
+    ggml_tensor * cache_b    = nullptr;
+    std::vector<ggml_tensor *> folded;  // chain a's window gather, concat and cont
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return exact ? "CONV_REPLAY_EXACT" : "CONV_REPLAY_CHAIN";
+    }
+
+    // exact: the nodes are the differences of the two chains, so any nonzero element fails
+    double max_err() override { return exact ? 0.0 : test_case::max_err(); }
+    double max_err(ggml_backend_t backend) override { return exact ? 0.0 : test_case::max_err(backend); }
+    double err(const float * a, const float * b, size_t n) override {
+        if (!exact) {
+            return test_case::err(a, b, n);
+        }
+        double d = 0.0;
+        for (size_t i = 0; i < n; i++) {
+            d = std::max(d, std::fabs((double) a[i] - (double) b[i]));
+        }
+        return d;
+    }
+
+    std::vector<ggml_tensor *> unlaunched_nodes(ggml_backend_t backend) override {
+        const char * name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)));
+        return strcmp(name, "SYCL") == 0 ? folded : std::vector<ggml_tensor *>{};
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR8(channels, n_pend, n_t, n_seqs, rep, moved, x_pad, win_pad);
+    }
+
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override {
+        return exact ? std::vector<ggml_tensor *>{ out_node, cache_node } :
+                       std::vector<ggml_tensor *>{ out_node, cpy_node, cache_node };
+    }
+
+    test_conv_replay_chain(int64_t channels, int64_t n_pend, int64_t n_t, int64_t n_seqs, int64_t rep, bool moved = false,
+            int64_t x_pad = 0, int64_t win_pad = 0, bool exact = false)
+        : channels(channels), n_pend(n_pend), n_t(n_t), n_seqs(n_seqs), rep(rep), moved(moved), x_pad(x_pad),
+          win_pad(win_pad), exact(exact) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t n_hist  = n_conv + n_pend;
+        const int64_t S       = channels * n_hist;
+        const int64_t n_cells = n_seqs + 2;
+
+        cache_a                = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, S, n_cells);
+        ggml_tensor * proj     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, channels + x_pad, n_t * n_seqs);
+        ggml_tensor * kernel   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_conv + 1, channels);
+        ggml_tensor * s_copy   = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_seqs);
+        ggml_tensor * rep_cols = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_conv + win_pad, n_seqs);
+        ggml_set_name(cache_a, "conv_states_all");
+        ggml_set_name(s_copy, "s_copy");
+        ggml_set_name(rep_cols, "rep_cols");
+
+        ggml_tensor * x        = ggml_view_3d(ctx, proj, channels, n_t, n_seqs, proj->nb[1], proj->nb[1] * n_t, 0);
+        ggml_tensor * win_cols = win_pad == 0 ? rep_cols : ggml_view_2d(ctx, rep_cols, n_conv, n_seqs, rep_cols->nb[1], 0);
+        // llm_graph_input_rs::s_copy_rows: no rows when the states are in place
+        ggml_tensor * s_copy_rows = ggml_view_1d(ctx, s_copy, moved ? n_seqs : 0, 0);
+
+        const int64_t n_dst = n_t >= 2 && n_t <= n_pend ? n_conv + n_t : n_conv;
+
+        struct chain_nodes {
+            ggml_tensor * fill, * move, * rows, * extra, * w, * cat, * cpy, * conv_input, * out;
+        };
+        const auto chain = [&](ggml_tensor * cache) {
+            chain_nodes c;
+
+            // build_rs with n_rs == n_seqs, no zeroed state and the states read from the cache
+            ggml_tensor * states     = ggml_reshape_2d(ctx, cache, S, n_cells);
+            c.fill                   = ggml_fill_inplace(ctx, ggml_view_1d(ctx, states, 0, 0), 0.0f);
+            ggml_tensor * states_all = ggml_get_rows(ctx, states, s_copy_rows);
+            const int64_t n_move     = s_copy_rows->ne[0];
+            c.move                   = ggml_cpy(ctx, ggml_view_2d(ctx, states_all, S, n_move, states_all->nb[1], 0),
+                    ggml_view_2d(ctx, states, S, n_move, states->nb[1], head * states->nb[1]));
+            c.rows                   = ggml_view_2d(ctx, states, S, n_seqs, states->nb[1], head * states->nb[1]);
+            c.extra                  = ggml_cpy(ctx, ggml_view_2d(ctx, states_all, S, 0, states_all->nb[1], 0),
+                    ggml_view_2d(ctx, cache, S, 0, cache->nb[1], (head + n_seqs) * cache->nb[1]));
+
+            // build_conv_state_replay
+            ggml_tensor * hist = ggml_reshape_3d(ctx, c.rows, channels, n_hist, n_seqs);
+            c.w                = ggml_get_rows(ctx, hist, win_cols);
+            c.cat              = ggml_concat(ctx, c.w, x, 1);
+            c.conv_input       = ggml_cont(ctx, ggml_transpose(ctx, c.cat));
+
+            ggml_tensor * tail     = ggml_view_3d(ctx, c.cat, channels, n_dst, n_seqs, c.cat->nb[1], c.cat->nb[2],
+                    (n_conv + n_t - n_dst) * c.cat->nb[1]);
+            ggml_tensor * hist_all = ggml_reshape_3d(ctx, cache, channels, n_hist, n_cells);
+            ggml_tensor * hist_dst = ggml_view_3d(ctx, hist_all, channels, n_dst, n_seqs, hist_all->nb[1],
+                    hist_all->nb[2], head * hist_all->nb[2]);
+            c.cpy = ggml_cpy(ctx, tail, hist_dst);
+
+            c.out = ggml_silu(ctx, ggml_ssm_conv(ctx, c.conv_input, kernel));
+            return c;
+        };
+        // the node order of the model graph: build_rs's nodes, then the CPY ahead of the conv
+        const auto expand = [&](const chain_nodes & c) {
+            ggml_build_forward_expand(gf, c.fill);
+            ggml_build_forward_expand(gf, c.move);
+            ggml_build_forward_expand(gf, c.rows);
+            ggml_build_forward_expand(gf, c.extra);
+            ggml_build_forward_expand(gf, c.cpy);
+            ggml_build_forward_expand(gf, c.out);
+        };
+
+        const chain_nodes a = chain(cache_a);
+        cpy_node = a.cpy;
+        out_node = a.out;
+        folded   = { a.w, a.cat, a.conv_input };
+        ggml_set_name(a.w, "fold_window");
+        ggml_set_name(a.cat, "fold_concat");
+        ggml_set_name(a.conv_input, "fold_cont");
+        ggml_set_name(out_node, "out");
+
+        if (!exact) {
+            cache_node = ggml_view_1d(ctx, cache_a, ggml_nelements(cache_a), 0);
+            if (mode == MODE_TEST) {
+                expand(a);
+                ggml_build_forward_expand(gf, cache_node);  // the cache read back last
+            }
+            return out_node;
+        }
+
+        cache_b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, S, n_cells);
+        ggml_set_name(cache_b, "conv_states_all_b");
+        const chain_nodes b = chain(cache_b);
+        ggml_tensor * block = ggml_scale(ctx, b.conv_input, 1.0f);  // a second reader of b's CONT
+
+        out_node   = ggml_sub(ctx, a.out, b.out);
+        cache_node = ggml_sub(ctx, ggml_view_1d(ctx, cache_a, ggml_nelements(cache_a), 0),
+                ggml_view_1d(ctx, cache_b, ggml_nelements(cache_b), 0));
+        ggml_set_name(out_node, "out_diff");
+        if (mode == MODE_TEST) {
+            expand(a);
+            expand(b);
+            ggml_build_forward_expand(gf, block);
+            ggml_build_forward_expand(gf, out_node);
+            ggml_build_forward_expand(gf, cache_node);
+        }
+        return out_node;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->view_src != nullptr) {
+                continue;
+            }
+            if (strcmp(t->name, "s_copy") == 0) {
+                // llama_memory_recurrent_context::s_copy: the source cell of each ubatch cell
+                std::vector<int32_t> data(n_seqs);
+                for (int64_t s = 0; s < n_seqs; s++) {
+                    data[s] = (int32_t) (head + (moved ? n_seqs - 1 - s : s));
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+            } else if (strcmp(t->name, "rep_cols") == 0) {
+                // llm_graph_input_rs::set_input_rep: the window after the kept pending tokens
+                std::vector<int32_t> data((n_conv + win_pad) * n_seqs);
+                for (int64_t s = 0; s < n_seqs; s++) {
+                    for (int64_t c = 0; c < n_conv + win_pad; c++) {
+                        data[s * (n_conv + win_pad) + c] = (int32_t) (c < n_conv ? (rep + s) % (n_pend + 1) + c : 0);
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+            } else if (t->type == GGML_TYPE_F32) {
+                init_tensor_uniform(t);
+            }
+        }
+        for (ggml_tensor * t : folded) {
+            const std::vector<float> data(ggml_nelements(t), unlaunched_value);
+            ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+        }
+        if (exact) {
+            std::vector<uint8_t> data(ggml_nbytes(cache_a));
+            ggml_backend_tensor_get(cache_a, data.data(), 0, data.size());
+            ggml_backend_tensor_set(cache_b, data.data(), 0, data.size());
+        }
     }
 };
 
@@ -16370,6 +16591,44 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // rs_replay conv chain: the Qwen3.5/3.6 shape at MTP n_max 4 (decode, verify, both seqs), and a
+    // small one with a partial work-group, moved cells, a strided x and a prefill width
+    for (int64_t n_t : {1, 2, 5}) {
+        for (int64_t n_seqs : {1, 2}) {
+            for (int64_t rep = 0; rep <= 5; rep++) {
+                test_cases.emplace_back(new test_conv_replay_chain(10240, 5, n_t, n_seqs, rep));
+            }
+        }
+    }
+    for (int64_t n_t : {1, 2, 3, 4, 9}) {
+        for (int64_t n_seqs : {1, 2}) {
+            for (int64_t rep = 0; rep <= 3; rep++) {
+                test_cases.emplace_back(new test_conv_replay_chain(96, 3, n_t, n_seqs, rep, n_seqs == 2, (rep % 2) * 32));
+            }
+        }
+    }
+    // the Qwen4 shape at MTP n_max 2, whose window columns are a view of the n-gram conv's wider ones: decode,
+    // verify, a partial last chunk and a full ubatch; and kept ubatches wider than 8 whose tail starts in the window
+    for (int64_t n_t : {1, 3, 100, 512}) {
+        for (int64_t n_seqs : {1, 2}) {
+            for (int64_t rep : {0, 2}) {
+                test_cases.emplace_back(new test_conv_replay_chain(8192, 3, n_t, n_seqs, rep, n_seqs == 2, 0, 9));
+            }
+        }
+    }
+    for (int64_t n_t : {9, 10}) {
+        for (int64_t n_seqs : {1, 2}) {
+            for (int64_t rep : {0, 7}) {
+                test_cases.emplace_back(new test_conv_replay_chain(96, 10, n_t, n_seqs, rep, n_seqs == 2, 32));
+            }
+        }
+    }
+    // the folded chain against the unfolded one on the same backend, bit for bit, at decode and prefill widths
+    test_cases.emplace_back(new test_conv_replay_chain(8192, 3, 3, 2, 1, true, 0, 9, true));
+    test_cases.emplace_back(new test_conv_replay_chain(8192, 3, 100, 2, 1, true, 0, 9, true));
+    test_cases.emplace_back(new test_conv_replay_chain(8192, 3, 512, 1, 0, false, 0, 9, true));
+    test_cases.emplace_back(new test_conv_replay_chain(8192, 3, 512, 2, 2, true, 32, 9, true));
+    test_cases.emplace_back(new test_conv_replay_chain(96, 10, 9, 2, 7, true, 32, 0, true));
 
     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 16, 1, 1024, 1, 32, 4)); // Mamba-1
     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 64, 64, 112, 2, 32, 4)); // Zamba2 (real hparams: d_inner=7168, dt_rank=112, n_group=2 -> head_dim=7168/112=64)

@@ -1477,6 +1477,14 @@ test_status_t test_case::eval(ggml_backend_t backend1,
                                                            run_whole_graph() ? fused_nodes_to_verify.data() : nullptr,
                                                            fused_nodes_to_verify.size());
 
+    for (ggml_tensor * t : unlaunched_nodes(backend1)) {
+        const std::vector<float> f = tensor_to_float(t);
+        if (std::any_of(f.begin(), f.end(), [](float v) { return v != unlaunched_value; })) {
+            printf("[%s] %s was launched: the fold did not engage ", ggml_op_desc(t), t->name);
+            ud.ok = false;
+        }
+    }
+
     // compare backend1 with itself: a second copy of the graph must give the same bytes
     if (deterministic(backend1)) {
         auto callback_same = [](int index, ggml_tensor * t1, ggml_tensor * t2, void * user_data) -> bool {

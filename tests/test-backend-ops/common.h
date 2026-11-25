@@ -401,6 +401,13 @@ struct test_case {
     }
     virtual bool same_output(ggml_tensor * t1, ggml_tensor * t2);
     virtual std::vector<ggml_tensor *> fusion_test_nodes() { return {}; }
+    // nodes a fold of this backend absorbs: never launched, they keep the value initialize_tensors gave them,
+    // unlaunched_value. One that was written means the fold did not engage.
+    static constexpr float unlaunched_value = 4.0f;
+    virtual std::vector<ggml_tensor *> unlaunched_nodes(ggml_backend_t backend) {
+        GGML_UNUSED(backend);
+        return {};
+    }
     virtual bool use_weight_context() { return false; }
 
     ggml_cgraph * gf = nullptr;

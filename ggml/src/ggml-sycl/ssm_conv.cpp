@@ -266,6 +266,182 @@ static void kernel_ssm_conv_collapsed_t1(
     });
 }
 
+// The rs_replay conv chain in one dispatch (see find_conv_replay_fold). Same per-channel
+// mapping and two phases as the collapsed kernel above, for the same reason: the window is
+// read from the cache cell of seq s and the tail is written to a cell, and every cache address
+// of channel c is owned by work-item c.
+template <int DC, int MAX_T, int MAX_NS>
+static void kernel_ssm_conv_replay(queue & q, const ggml_sycl_conv_replay_args a) {
+    constexpr int NC    = DC - 1;
+    constexpr int MAX_W = NC + MAX_T;
+    const size_t  wg    = 256;
+    const size_t  n_wg  = ((size_t) a.channels + wg - 1) / wg;
+
+    q.parallel_for(nd_range<1>(range<1>(n_wg * wg), range<1>(wg)), [=](nd_item<1> item) {
+        const int c = (int) item.get_global_id(0);
+        if (c >= a.channels) {
+            return;
+        }
+        float wv[DC];
+#pragma unroll
+        for (int i = 0; i < DC; ++i) {
+            wv[i] = a.w[(size_t) c * DC + i];
+        }
+
+        // phase 1: every load, before any store
+        float win[MAX_NS][MAX_W];
+#pragma unroll
+        for (int s = 0; s < MAX_NS; ++s) {
+            if (s < a.n_s) {
+                const float *   row  = a.hist + (int64_t) s * a.hist_s + c;
+                const int32_t * cols = a.win + (int64_t) s * a.win_stride;
+#pragma unroll
+                for (int k = 0; k < NC; ++k) {
+                    win[s][k] = row[(int64_t) cols[k] * a.hist_col];
+                }
+#pragma unroll
+                for (int t = 0; t < MAX_T; ++t) {
+                    if (t < a.n_t) {
+                        win[s][NC + t] = a.x[c + t * a.x_t + s * a.x_s];
+                    }
+                }
+            }
+        }
+
+        // phase 2: every store
+#pragma unroll
+        for (int s = 0; s < MAX_NS; ++s) {
+            if (s < a.n_s) {
+#pragma unroll
+                for (int t = 0; t < MAX_T; ++t) {
+                    if (t < a.n_t) {
+                        float sumf = 0.0f;
+#pragma unroll
+                        for (int i = 0; i < DC; ++i) {
+                            sumf += win[s][t + i] * wv[i];
+                        }
+                        a.out[c + t * a.out_t + s * a.out_s] = a.silu ? sumf / (1.0f + sycl::exp(-sumf)) : sumf;
+                    }
+                }
+#pragma unroll
+                for (int j = 0; j < MAX_W; ++j) {
+                    if (j >= a.j0 && j < a.j0 + a.n_dst) {
+                        a.hd[c + (j - a.j0) * a.hd_col + s * a.hd_s] = win[s][j];
+                    }
+                }
+            }
+        }
+    });
+}
+
+// The same chain at prefill widths, mapped as kernel_ssm_conv_prefill_fold: one work-item per (channel, token chunk,
+// seq) walks its chunk with the window in registers. Only the work-item of (channel, chunk 0, seq 0) touches the
+// cache: it reads every seq's window before it writes any tail, which keeps the per-channel ownership above.
+static void kernel_ssm_conv_replay_chunked(queue & q, const ggml_sycl_conv_replay_args a) {
+    constexpr int NC     = 3;
+    constexpr int MAX_NS = GGML_SYCL_CONV_REPLAY_MAX_NS;
+    // n_t > GGML_SYCL_CONV_REPLAY_MAX_T makes every chunk at least 8 tokens, so a chunk after the first starts in x
+    const int     chunks    = std::clamp(a.n_t / 8, 1, 64);
+    const int     chunk_len = (a.n_t + chunks - 1) / chunks;
+    const size_t  total     = (size_t) a.channels * chunks * a.n_s;
+    const size_t  wg        = 256;
+    const size_t  n_wg      = (total + wg - 1) / wg;
+
+    q.parallel_for(nd_range<1>(range<1>(n_wg * wg), range<1>(wg)), [=](nd_item<1> item) {
+        const size_t idx = item.get_global_id(0);
+        if (idx >= total) {
+            return;
+        }
+        const int c     = (int) (idx % a.channels);
+        const int chunk = (int) (idx / a.channels % chunks);
+        const int s     = (int) (idx / ((size_t) a.channels * chunks));
+        const int t0    = chunk * chunk_len;
+        const int t1    = sycl::min(t0 + chunk_len, a.n_t);
+        if (t0 >= t1 || (chunk == 0 && s > 0)) {
+            return;
+        }
+        const float w0 = a.w[(size_t) c * 4 + 0];
+        const float w1 = a.w[(size_t) c * 4 + 1];
+        const float w2 = a.w[(size_t) c * 4 + 2];
+        const float w3 = a.w[(size_t) c * 4 + 3];
+
+        auto walk = [&](int s1, float h0, float h1, float h2) {
+            const float * xs  = a.x + c + (int64_t) s1 * a.x_s;
+            float *       out = a.out + c + (int64_t) s1 * a.out_s;
+            for (int t = t0; t < t1; ++t) {
+                const float h3 = xs[(int64_t) t * a.x_t];
+                // the accumulation order of kernel_ssm_conv_replay and kernel_ssm_conv_impl
+                float sumf = 0.0f;
+                sumf += h0 * w0;
+                sumf += h1 * w1;
+                sumf += h2 * w2;
+                sumf += h3 * w3;
+                out[(int64_t) t * a.out_t] = a.silu ? sumf / (1.0f + sycl::exp(-sumf)) : sumf;
+                h0 = h1;
+                h1 = h2;
+                h2 = h3;
+            }
+        };
+
+        if (chunk > 0) {
+            const float * xs = a.x + c + (int64_t) s * a.x_s;
+            walk(s, xs[(int64_t) (t0 - 3) * a.x_t], xs[(int64_t) (t0 - 2) * a.x_t], xs[(int64_t) (t0 - 1) * a.x_t]);
+            return;
+        }
+
+        float hw[MAX_NS][NC];
+#pragma unroll
+        for (int s1 = 0; s1 < MAX_NS; ++s1) {
+            if (s1 < a.n_s) {
+                const float *   row  = a.hist + (int64_t) s1 * a.hist_s + c;
+                const int32_t * cols = a.win + (int64_t) s1 * a.win_stride;
+#pragma unroll
+                for (int k = 0; k < NC; ++k) {
+                    hw[s1][k] = row[(int64_t) cols[k] * a.hist_col];
+                }
+            }
+        }
+#pragma unroll
+        for (int s1 = 0; s1 < MAX_NS; ++s1) {
+            if (s1 < a.n_s) {
+                const float * xs = a.x + c + (int64_t) s1 * a.x_s;
+                for (int j = a.j0; j < a.j0 + a.n_dst; ++j) {
+                    float v = 0.0f;
+#pragma unroll
+                    for (int k = 0; k < NC; ++k) {
+                        v = j == k ? hw[s1][k] : v;
+                    }
+                    a.hd[c + (int64_t) (j - a.j0) * a.hd_col + (int64_t) s1 * a.hd_s] =
+                        j < NC ? v : xs[(int64_t) (j - NC) * a.x_t];
+                }
+            }
+        }
+#pragma unroll
+        for (int s1 = 0; s1 < MAX_NS; ++s1) {
+            if (s1 < a.n_s) {
+                walk(s1, hw[s1][0], hw[s1][1], hw[s1][2]);
+            }
+        }
+    });
+}
+
+// GGML_SYCL_CONV_REPLAY_FOLD=0 disables the replay conv fold (same-binary control).
+bool ggml_sycl_conv_replay_fold_enabled() {
+    static const bool on = ggml_sycl_get_env("GGML_SYCL_CONV_REPLAY_FOLD", 1) != 0;
+    return on;
+}
+
+void ggml_sycl_ssm_conv_replay(ggml_backend_sycl_context & ctx, const ggml_sycl_conv_replay_args & a) {
+    GGML_ASSERT(a.n_t >= 1);
+    GGML_ASSERT(a.n_s >= 1 && a.n_s <= GGML_SYCL_CONV_REPLAY_MAX_NS);
+    GGML_ASSERT(a.j0 >= 0 && a.n_dst >= 1 && a.j0 + a.n_dst <= 3 + a.n_t);
+    if (a.n_t <= GGML_SYCL_CONV_REPLAY_MAX_T) {
+        kernel_ssm_conv_replay<4, GGML_SYCL_CONV_REPLAY_MAX_T, GGML_SYCL_CONV_REPLAY_MAX_NS>(*ctx.stream(), a);
+    } else {
+        kernel_ssm_conv_replay_chunked(*ctx.stream(), a);
+    }
+}
+
 // Prefill fold: one dispatch for CONCAT + K state CPYs + SSM_CONV + SiLU.
 //
 // The concat this replaces spends its whole 545 us/call materialising

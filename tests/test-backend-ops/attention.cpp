@@ -1933,6 +1933,12 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         // row-split only under GGML_SYCL_KV_REORDER_Q5_1=1
         test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 4096, 1024, nb, 2, GGML_TYPE_Q4_0, false, false, false, true));
     }
+    // and one list as long as the cache, which fits DPAS_R's decode shape
+    for (ggml_type type_KV : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
+        for (int64_t nb : {1, 3}) {
+            test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 2048, 2048, nb, 1, type_KV, false, false, false, true));
+        }
+    }
 
     // flash attention with an indexed bias (Inkling 2 relative-position bias)
     for (bool kv_rows : {false, true}) {
@@ -2347,6 +2353,16 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         for (int64_t nb : {1, 4}) {
             test_cases.emplace_back(new test_flash_attn_ext_swa(8, 6, kv, nb, 512));
             test_cases.emplace_back(new test_flash_attn_ext_swa(8, 6, kv, nb,  kv));
+        }
+    }
+
+    // production decode FA over a SET_ROWS-written cache (the reordered path): MTP verify (5)
+    // against the q5_1/q4_0 main cache, and the draft (1) and MTP-layer verify (5) against its q8_0 cache
+    for (int64_t n_kv : {16384, 32768, 65536, 98304}) {
+        for (int64_t ns : {1, 2}) {
+            test_cases.emplace_back(new test_fa_kv_cache(256, 4, 6, n_kv, 5, ns, GGML_TYPE_Q5_1, GGML_TYPE_Q4_0));
+            test_cases.emplace_back(new test_fa_kv_cache(256, 4, 6, n_kv, 1, ns, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+            test_cases.emplace_back(new test_fa_kv_cache(256, 4, 6, n_kv, 5, ns, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
         }
     }
 

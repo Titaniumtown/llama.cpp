@@ -2370,11 +2370,15 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 common_sampler_reset(smpls[seq_id].get());
             }
 
-            // a skipped catch-up can leave a position gap, see process()
+            // a skipped catch-up can leave a position gap, see process(); a restored
+            // prompt-cache entry can also leave the draft past pos0, where no later
+            // decode overwrites it, so drop both
             if (!is_mem_shared) {
                 auto * mem_dft = llama_get_memory(ctx_dft);
                 const llama_pos p_max = llama_memory_seq_pos_max(mem_dft, seq_id);
-                if (p_max >= 0 && p_max < dp.pos0 - 1) {
+                if (p_max >= dp.pos0) {
+                    llama_memory_seq_rm(mem_dft, seq_id, dp.pos0, -1);
+                } else if (p_max >= 0 && p_max < dp.pos0 - 1) {
                     llama_memory_seq_rm(mem_dft, seq_id, -1, -1);
                 }
             }

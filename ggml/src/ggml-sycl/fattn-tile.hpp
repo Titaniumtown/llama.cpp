@@ -878,7 +878,8 @@ static __dpct_inline__ void flash_attn_tile_iter_KQ(T_vec_dot * const Q_tmp,
             ((const char *) K_h2 + int64_t(k_VKQ_0)*stride_K_b, KV_tmp, stride_K_b, DKQ, k_KQ_0, k_VKQ_sup);
     } else {
         flash_attn_tile_load_tile<warp_size, nwarps, nbatch_fa, nbatch_K, cpy_ne, oob_check>
-            (K_h2 + int64_t(k_VKQ_0)*stride_K2 + k_KQ_0/2, KV_tmp, stride_K2, k_VKQ_sup);
+            ((rows ? K_h2 : K_h2 + int64_t(k_VKQ_0)*stride_K2) + k_KQ_0/2, KV_tmp, stride_K2, k_VKQ_sup,
+             rows ? rows + k_VKQ_0 : nullptr);
     }
     item_ct1.barrier(sycl::access::fence_space::local_space);
 
@@ -1012,11 +1013,11 @@ static __dpct_inline__ void flash_attn_tile_iter(T_vec_dot * const Q_tmp,
     constexpr int nbatch_K_last = DKQ % nbatch_K;
 #pragma unroll
     for (int k_KQ_0 = 0; k_KQ_0 < DKQ - nbatch_K_last; k_KQ_0 += nbatch_K) {
-        flash_attn_tile_iter_KQ<warp_size, nwarps, ncols1, ncols2, DKQ, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, q8_KV, int_qk, q4_0_KV, q5_1_KV, kv_ecs>(Q_tmp, K_h2, KV_tmp, Q_i8, Q_d, K_d, stride_K2, stride_K_b, k_VKQ_0, k_VKQ_sup, k_KQ_0, KQ_acc);
+        flash_attn_tile_iter_KQ<warp_size, nwarps, ncols1, ncols2, DKQ, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, q8_KV, int_qk, q4_0_KV, q5_1_KV, kv_ecs>(Q_tmp, K_h2, KV_tmp, Q_i8, Q_d, K_d, stride_K2, stride_K_b, k_VKQ_0, k_VKQ_sup, k_KQ_0, KQ_acc, rows);
     }
     if (nbatch_K_last > 0) {
         constexpr int k_KQ_0 = DKQ - nbatch_K_last;
-        flash_attn_tile_iter_KQ<warp_size, nwarps, ncols1, ncols2, DKQ, nbatch_fa, nbatch_K_last, use_logit_softcap, oob_check, q8_KV, int_qk, q4_0_KV, q5_1_KV, kv_ecs>(Q_tmp, K_h2, KV_tmp, Q_i8, Q_d, K_d, stride_K2, stride_K_b, k_VKQ_0, k_VKQ_sup, k_KQ_0, KQ_acc);
+        flash_attn_tile_iter_KQ<warp_size, nwarps, ncols1, ncols2, DKQ, nbatch_fa, nbatch_K_last, use_logit_softcap, oob_check, q8_KV, int_qk, q4_0_KV, q5_1_KV, kv_ecs>(Q_tmp, K_h2, KV_tmp, Q_i8, Q_d, K_d, stride_K2, stride_K_b, k_VKQ_0, k_VKQ_sup, k_KQ_0, KQ_acc, rows);
     }
 
     // Apply logit softcap + mask, update KQ_max:
@@ -1150,7 +1151,8 @@ static __dpct_inline__ void flash_attn_tile_iter(T_vec_dot * const Q_tmp,
                  k_VKQ_sup - k0);
         } else {
             flash_attn_tile_load_tile<warp_size, nwarps, nbatch_V, DV, 0, oob_check>
-                (V_h2 + int64_t(k_VKQ_0 + k0)*stride_V2, KV_tmp, stride_V2, k_VKQ_sup - k0);
+                (rows ? V_h2 : V_h2 + int64_t(k_VKQ_0 + k0)*stride_V2, KV_tmp, stride_V2, k_VKQ_sup - k0,
+                 rows ? rows + k_VKQ_0 + k0 : nullptr);
         }
         item_ct1.barrier(sycl::access::fence_space::local_space);
 
@@ -1506,7 +1508,7 @@ static void flash_attn_tile(const char *  Q,
             flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap,
                                  oob_check, q8_KV, int_qk, q4_0_KV, q5_1_KV, kv_ecs>(Q_tmp, K_h2, V_h2, Q_i8, Q_d, K_d, maskh, n_past, ne01, logit_softcap, slope, KQ, KV_tmp, stride_K2,
                                             stride_V2, stride_K_b, stride_V_b, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0,
-                                            KQ_max_new_shared);
+                                            KQ_max_new_shared, rows);
             k_VKQ_0 += item_ct1.get_group_range(1) * nbatch_fa;
         }
         if (k_VKQ_0 < k_VKQ_max) {
@@ -1514,7 +1516,7 @@ static void flash_attn_tile(const char *  Q,
             flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap,
                                  oob_check, q8_KV, int_qk, q4_0_KV, q5_1_KV, kv_ecs>(Q_tmp, K_h2, V_h2, Q_i8, Q_d, K_d, maskh, n_past, ne01, logit_softcap, slope, KQ, KV_tmp, stride_K2,
                                             stride_V2, stride_K_b, stride_V_b, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0,
-                                            KQ_max_new_shared);
+                                            KQ_max_new_shared, rows);
         }
     } else {
         // Branch without out-of-bounds checks for full chunks; the trailing partial
@@ -1526,7 +1528,7 @@ static void flash_attn_tile(const char *  Q,
             flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap,
                                  oob_check, q8_KV, int_qk, q4_0_KV, q5_1_KV, kv_ecs>(Q_tmp, K_h2, V_h2, Q_i8, Q_d, K_d, maskh, n_past, ne01, logit_softcap, slope, KQ, KV_tmp, stride_K2,
                                             stride_V2, stride_K_b, stride_V_b, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0,
-                                            KQ_max_new_shared);
+                                            KQ_max_new_shared, rows);
             k_VKQ_0 += item_ct1.get_group_range(1) * nbatch_fa;
         }
         if (k_VKQ_0 < k_VKQ_max) {
@@ -1534,7 +1536,7 @@ static void flash_attn_tile(const char *  Q,
             flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap,
                                  oob_check, q8_KV, int_qk, q4_0_KV, q5_1_KV, kv_ecs>(Q_tmp, K_h2, V_h2, Q_i8, Q_d, K_d, maskh, n_past, ne01, logit_softcap, slope, KQ, KV_tmp, stride_K2,
                                             stride_V2, stride_K_b, stride_V_b, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0,
-                                            KQ_max_new_shared);
+                                            KQ_max_new_shared, rows);
         }
     }
 

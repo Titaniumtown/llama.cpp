@@ -1115,12 +1115,6 @@ void ggml_sycl_op_rms_norm_fused_add(ggml_backend_sycl_context & ctx, ggml_tenso
         add_s01, add_s02, add_s03, add_nrows, add_nchannels, add_nsamples, eps, main_stream, ctx.device);
 }
 
-// Fused {ADD(residual), RMS_NORM, MUL(weight)} - the tensor-parallel allreduce epilogue
-// shape. The add is folded into x before normalization.
-void ggml_sycl_op_add_rms_norm_mul_fused(ggml_backend_sycl_context & ctx, ggml_tensor * dst,
-                                         ggml_tensor * rmsnorm, ggml_tensor * mul_tensor) {
-    const ggml_tensor * add_src0 = dst->src[0]; // x: first ADD operand (e.g. the allreduce output)
-    const ggml_tensor * add_src1 = dst->src[1]; // pre-add: second ADD operand (residual)
 // ADD(a, b) -> RMS_NORM -> MUL(w) in one launch. The sum (read by a later residual add) and
 // normed * w are written after a barrier, as mul->data may alias a.
 template <bool do_mirror, bool do_elide>
@@ -1236,41 +1230,38 @@ static void add_rms_norm_mul_f32_launch(const float * a,
     });
 }
 
-bool ggml_sycl_op_add_rms_norm_fused(ggml_backend_sycl_context & ctx,
-                                     ggml_tensor *               add,
-                                     ggml_tensor *               rms,
-                                     ggml_tensor *               mul) {
-    ggml_tensor * a     = add->src[0];
-    ggml_tensor * b     = add->src[1];
-    ggml_tensor * w     = mul->src[0] == rms ? mul->src[1] : mul->src[0];
-    const int64_t ncols = add->ne[0];
-    const int     wg    = ggml_sycl_info().max_work_group_sizes[ctx.device];
-    // whole rows of float4, at most two per work-item, from 16-byte aligned contiguous tensors
-    if (add->ne[2] != 1 || add->ne[3] != 1 || ncols < 1024 || ncols % 4 != 0 || ncols > 8 * (int64_t) wg ||
-        w->ne[1] != 1) {
-        return false;
-    }
-    for (const ggml_tensor * t : { a, b, add, mul, w }) {
-        if (!ggml_is_contiguous(t) || (uintptr_t) t->data % 16 != 0) {
-            return false;
-        }
-    }
-    float eps = 0.0f;
+// Fused {ADD(residual), RMS_NORM, MUL(weight)} - the tensor-parallel allreduce epilogue
+// shape. The add is folded into x before normalization.
+void ggml_sycl_op_add_rms_norm_mul_fused(ggml_backend_sycl_context & ctx, ggml_tensor * dst,
+                                         ggml_tensor * rmsnorm, ggml_tensor * mul_tensor) {
+    ggml_tensor *       add = dst;
+    ggml_tensor *       mul = mul_tensor;
+    ggml_tensor *       a   = add->src[0];
+    ggml_tensor *       b   = add->src[1];
+    ggml_tensor *       w   = mul->src[0] == rmsnorm ? mul->src[1] : mul->src[0];
+    const int64_t       ncols = add->ne[0];
+    float               eps   = 0.0f;
     memcpy(&eps, rmsnorm->op_params, sizeof(float));
 
-    const float * x_dd       = static_cast<const float *>(add_src0->data);
-    const float * pre_add_dd = static_cast<const float *>(add_src1->data);
-
-    const float *       mul_dd  = nullptr;
-    const ggml_tensor * mul_src = nullptr;
-    if (mul_tensor->src[0] == rmsnorm) {
-        mul_dd  = static_cast<const float *>(mul_tensor->src[1]->data);
-        mul_src = mul_tensor->src[1];
-    } else if (mul_tensor->src[1] == rmsnorm) {
-        mul_dd  = static_cast<const float *>(mul_tensor->src[0]->data);
-        mul_src = mul_tensor->src[0];
-    } else {
-        GGML_ASSERT(false);
+    // the float4 kernel covers whole 2-D rows, two float4 per work-item, one weight row
+    const int wg   = ggml_sycl_info().max_work_group_sizes[ctx.device];
+    bool      fast = add->ne[2] == 1 && add->ne[3] == 1 && ncols >= 1024 && ncols % 4 == 0 &&
+                     ncols <= 8 * (int64_t) wg && w->ne[1] == 1 && w->ne[2] == 1 && w->ne[3] == 1;
+    for (const ggml_tensor * t : { a, b, add, mul, w }) {
+        fast = fast && ggml_is_contiguous(t) && (uintptr_t) t->data % 16 == 0;
+    }
+    if (!fast) {
+        const auto st = [](const ggml_tensor * t, int d) { return (int64_t) (t->nb[d] / sizeof(float)); };
+        for (const ggml_tensor * t : { a, b, add, mul, w }) {
+            GGML_ASSERT(t->type == GGML_TYPE_F32 && t->nb[0] == sizeof(float));
+        }
+        add_rms_norm_mul_f32_sycl((const float *) a->data, (const float *) b->data, (const float *) w->data,
+            (float *) mul->data, (float *) add->data, add->ne[0], add->ne[1], add->ne[2], add->ne[3],
+            st(a, 0), st(a, 1), st(a, 2), st(a, 3), st(mul, 0), st(mul, 1), st(mul, 2), st(mul, 3),
+            st(add, 0), st(add, 1), st(add, 2), st(add, 3),
+            st(w, 1), st(w, 2), st(w, 3), w->ne[1], w->ne[2], w->ne[3],
+            st(b, 1), st(b, 2), st(b, 3), b->ne[1], b->ne[2], b->ne[3], eps, ctx.stream(), ctx.device);
+        return;
     }
     // The span's output is the next f16 GEMM's activation in every transformer block here.
     // Emit its f16 copy from the register rather than letting that GEMM re-read the whole
@@ -1292,7 +1283,6 @@ bool ggml_sycl_op_add_rms_norm_fused(ggml_backend_sycl_context & ctx,
     launch((const float *) a->data, (const float *) b->data, (float *) add->data, (const float *) w->data,
            (float *) mul->data, mir, q8_out, q8_row_stride, (int) ncols, (int) add->ne[1], eps, ctx.stream(),
            ctx.device);
-    return true;
 }
 
 void ggml_sycl_op_rms_norm_back(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {

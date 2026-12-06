@@ -61,7 +61,7 @@ struct server_prompt {
     // n_swa: 0 if a state must end right before the next token (no SWA, or recurrent)
     // pos_min: min position of the live state
     // n_past == 0 without a checkpoint means that nothing can be reused
-    server_prompt_reuse get_reuse(int32_t n_prefix, bool has_new_tokens, int32_t n_swa, llama_pos pos_min) const;
+    server_prompt_reuse get_reuse(int32_t n_prefix, bool has_new_tokens, int32_t n_swa, llama_pos pos_min, bool can_truncate) const;
 };
 
 // fault in the pages of a freshly allocated buffer from several threads

@@ -30,7 +30,7 @@ extern "C" int sync_file_range(int fd, int64_t offset, int64_t nbytes, unsigned 
 // server_prompt
 //
 
-server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_tokens, int32_t n_swa, llama_pos pos_min) const {
+server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_tokens, int32_t n_swa, llama_pos pos_min, bool can_truncate) const {
     server_prompt_reuse res;
     res.n_past   = n_prefix;
     res.pos_next = tokens.pos_next(n_prefix);
@@ -42,7 +42,9 @@ server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_toke
     // a state or a checkpoint is useful when its pos_min is below this threshold
     const auto pos_min_thold = std::max(0, n_swa > 0 ? pos_eval - n_swa + 2 : pos_eval);
 
-    if (pos_min < pos_min_thold) {
+    // a memory that cannot cut its state back keeps it at the last position, whatever
+    // pos_min reports, so only a checkpoint holds the state at a shared position
+    if (can_truncate && pos_min < pos_min_thold) {
         return res;
     }
 

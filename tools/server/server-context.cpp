@@ -3942,7 +3942,11 @@ private:
         //       this is not true for SWA models: https://github.com/ggml-org/llama.cpp/pull/24411#issuecomment-4677983225
         cur.update_pos(slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max);
 
-        cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        // a hybrid/recurrent target keeps its state in the SSM, which a partial save
+        // does not carry: save the full state so the restore can bring it back
+        const bool recurrent = llama_model_is_recurrent(llama_get_model(ctx_tgt)) ||
+                               llama_model_is_hybrid(llama_get_model(ctx_tgt));
+        cur.update_tgt(ctx_tgt, slot.id, recurrent ? 0 : LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         // stash the draft's speculative state with the checkpoint
         common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
@@ -5856,13 +5860,15 @@ private:
                                     SLT_WRN(slot, "%s\n", st1.str().c_str());
                                 }
 
-                                auto reuse = slot.prompt.get_reuse(n_past, has_new_tokens, n_swa_reuse, pos_min);
+                                const bool recurrent = llama_model_is_recurrent(llama_get_model(ctx_tgt)) ||
+                                                       llama_model_is_hybrid(llama_get_model(ctx_tgt));
+                                auto reuse = slot.prompt.get_reuse(n_past, has_new_tokens, n_swa_reuse, pos_min, !recurrent);
 
                                 if (reuse.ckpt) {
                                     const auto & cur = *reuse.ckpt;
 
                                     // restore the context checkpoint
-                                    if (!cur.load_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) ||
+                                    if (!cur.load_tgt(ctx_tgt, slot.id, recurrent ? 0 : LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) ||
                                         !cur.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
                                         if (cur.id_task != -1) {
                                             GGML_ABORT("failed to restore context checkpoint\n");

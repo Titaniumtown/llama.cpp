@@ -6133,7 +6133,9 @@ private:
                                     SLT_WRN(slot, "%s\n", st1.str().c_str());
                                 }
 
-                                auto reuse = slot.prompt.get_reuse(n_past, has_new_tokens, n_swa_reuse, pos_min);
+                                const bool recurrent = llama_model_is_recurrent(llama_get_model(ctx_tgt)) ||
+                                                       llama_model_is_hybrid(llama_get_model(ctx_tgt));
+                                auto reuse = slot.prompt.get_reuse(n_past, has_new_tokens, n_swa_reuse, pos_min, !recurrent);
 
                                 if (reuse.ckpt) {
                                     const auto & cur = *reuse.ckpt;

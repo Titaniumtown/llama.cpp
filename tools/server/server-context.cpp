@@ -3960,12 +3960,14 @@ private:
         //       this is not true for SWA models: https://github.com/ggml-org/llama.cpp/pull/24411#issuecomment-4677983225
         cur.update_pos(slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max);
 
-        // a hybrid/recurrent target keeps its state in the SSM, which a partial save
+        // a hybrid/recurrent model keeps its state in the SSM, which a partial save
         // does not carry: save the full state so the restore can bring it back
         const bool recurrent = llama_model_is_recurrent(llama_get_model(ctx_tgt)) ||
                                llama_model_is_hybrid(llama_get_model(ctx_tgt));
+        const bool recurrent_dft = ctx_dft && (llama_model_is_recurrent(llama_get_model(ctx_dft)) ||
+                                               llama_model_is_hybrid(llama_get_model(ctx_dft)));
         cur.update_tgt(ctx_tgt, slot.id, recurrent ? 0 : LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-        cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        cur.update_dft(ctx_dft, slot.id, recurrent_dft ? 0 : LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         // stash the draft's speculative state with the checkpoint
         common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
 
@@ -5425,7 +5427,9 @@ private:
                                 llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id));
 
                         if (use_ckpt_dft) {
-                            slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                            const bool recurrent_dft = llama_model_is_recurrent(llama_get_model(ctx_dft)) ||
+                                                       llama_model_is_hybrid(llama_get_model(ctx_dft));
+                            slot.spec_ckpt.update_dft(ctx_dft, slot.id, recurrent_dft ? 0 : LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                         }
 
                         slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
@@ -5468,8 +5472,10 @@ private:
             const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
 
             if (ctx_dft) {
+                const bool recurrent_dft = llama_model_is_recurrent(llama_get_model(ctx_dft)) ||
+                                           llama_model_is_hybrid(llama_get_model(ctx_dft));
                 if (use_ckpt_dft) {
-                    GGML_ASSERT(ckpt.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+                    GGML_ASSERT(ckpt.load_dft(ctx_dft, slot.id, recurrent_dft ? 0 : LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
                 }
 
                 if (!llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, ckpt.pos_max + 1, -1)) {
@@ -5488,7 +5494,9 @@ private:
                 if (use_ckpt_tgt) {
                     //const int64_t t_start = ggml_time_us();
 
-                    ckpt.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                    const bool recurrent_tgt = llama_model_is_recurrent(llama_get_model(ctx_tgt)) ||
+                                               llama_model_is_hybrid(llama_get_model(ctx_tgt));
+                    ckpt.update_tgt(ctx_tgt, slot.id, recurrent_tgt ? 0 : LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
 
                     //const int64_t t_total = ggml_time_us() - t_start;
                     //printf("checkpoint total: %f ms\n", t_total / 1000.0);
@@ -5500,7 +5508,9 @@ private:
                 }
 
                 if (use_ckpt_dft) {
-                    ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                    const bool recurrent_dft = llama_model_is_recurrent(llama_get_model(ctx_dft)) ||
+                                               llama_model_is_hybrid(llama_get_model(ctx_dft));
+                    ckpt.update_dft(ctx_dft, slot.id, recurrent_dft ? 0 : LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                 }
             }
         });
@@ -5884,6 +5894,8 @@ private:
 
                                 const bool recurrent = llama_model_is_recurrent(llama_get_model(ctx_tgt)) ||
                                                        llama_model_is_hybrid(llama_get_model(ctx_tgt));
+                                const bool recurrent_dft = ctx_dft && (llama_model_is_recurrent(llama_get_model(ctx_dft)) ||
+                                                                       llama_model_is_hybrid(llama_get_model(ctx_dft)));
                                 auto reuse = slot.prompt.get_reuse(n_past, has_new_tokens, n_swa_reuse, pos_min, !recurrent);
 
                                 if (reuse.ckpt) {
@@ -5891,7 +5903,7 @@ private:
 
                                     // restore the context checkpoint
                                     if (!cur.load_tgt(ctx_tgt, slot.id, recurrent ? 0 : LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) ||
-                                        !cur.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
+                                        !cur.load_dft(ctx_dft, slot.id, recurrent_dft ? 0 : LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
                                         if (cur.id_task != -1) {
                                             GGML_ABORT("failed to restore context checkpoint\n");
                                         }
@@ -6650,7 +6662,9 @@ private:
 
                         SLT_DBG(slot, "restoring speculative checkpoint (pos_min = %d, pos_max = %d, size = %zu)\n", ckpt.pos_min, ckpt.pos_max, ckpt.size());
 
-                        GGML_ASSERT(ckpt.load_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+                        const bool recurrent_tgt = llama_model_is_recurrent(llama_get_model(slot.ctx_tgt)) ||
+                                                   llama_model_is_hybrid(llama_get_model(slot.ctx_tgt));
+                        GGML_ASSERT(ckpt.load_tgt(slot.ctx_tgt, slot.id, recurrent_tgt ? 0 : LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
 
                         if (slot.ctx_dft) {
                             GGML_ASSERT(ckpt.load_dft(slot.ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));

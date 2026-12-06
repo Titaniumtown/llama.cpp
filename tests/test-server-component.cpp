@@ -867,6 +867,27 @@ static void test_server_prompt_reuse(testing & t) {
         t.assert_equal("cut at 50, pos_next", 0, res.pos_next);
     });
 
+    t.test("state that cannot be cut back", [&](testing & t) {
+        // pos_min says that the live state reaches back to 0, but it holds the last position only
+        const auto prompt = make_prompt({{95, 95}, {105, 105}});
+        const llama_pos pos_min = 0;
+
+        auto res = prompt.get_reuse(110, true, 0, pos_min, false);
+        t.assert_true("new tokens after the prompt, no checkpoint", res.ckpt == nullptr);
+        t.assert_equal("new tokens after the prompt, n_past", 110, res.n_past);
+
+        // the last token is evaluated again, which needs a state before it
+        res = prompt.get_reuse(110, false, 0, pos_min, false);
+        t.assert_true("same prompt, last checkpoint", res.ckpt && res.ckpt->pos_max == 105);
+
+        res = prompt.get_reuse(100, true, 0, pos_min, false);
+        t.assert_true("cut at 100, checkpoint", res.ckpt && res.ckpt->pos_max == 95);
+
+        res = prompt.get_reuse(1, true, 0, pos_min, false);
+        t.assert_true("cut at 1, no checkpoint", res.ckpt == nullptr);
+        t.assert_equal("cut at 1, n_past", 0, res.n_past);
+    });
+
     t.test("swa", [&](testing & t) {
         // n_swa is 8: the live state starts at 102, the checkpoint holds the positions 92 to 99
         const auto prompt = make_prompt({{92, 99}});

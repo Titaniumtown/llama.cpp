@@ -5086,6 +5086,74 @@ static void ggml_sycl_mul_mat_batched_sycl(ggml_backend_sycl_context & ctx, cons
     std::exit(1);
 }
 
+// A BF16 src0 batched in dims 2/3 (Qwen4's PLE runs a depthwise conv as a mat-vec per channel) otherwise
+// reaches the generic path, which issues one GEMM per dim-2 slice. Here dim 2 is one oneDNN matmul and
+// dim 3 a loop of them.
+static bool ggml_sycl_mul_mat_batched_bf16_ok(const ggml_tensor * src0, const ggml_tensor * src1,
+                                              const ggml_tensor * dst) {
+#if GGML_SYCL_DNNL && defined(GGML_SYCL_HAS_BF16)
+    if (src0->type != GGML_TYPE_BF16 || src0->ne[2] * src0->ne[3] <= 1 || dst->type != GGML_TYPE_F32 ||
+        (src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) ||
+        ggml_backend_buffer_is_sycl_split(src0->buffer) || !ggml_is_contiguous(src0) ||
+        !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst) || !ggml_sycl_src1_prec_allows(dst, GGML_PREC_BF16) ||
+        !g_ggml_sycl_enable_dnn || !ggml_sycl_dnnl_has_optimized_gemm(ggml_sycl_get_device())) {
+        return false;
+    }
+    // oneDNN matmul is wrong on base pointers that are only 2-byte aligned, and the dim-3 loop shifts them
+    const size_t align = 64;
+    const size_t src1_slice = src1->ne[0] * src1->ne[1] * src1->ne[2] * ggml_type_size(GGML_TYPE_BF16);
+    return src1->ne[3] == 1 ||
+           ((src0->ne[3] == 1 || src0->nb[3] % align == 0) && src1_slice % align == 0 && dst->nb[3] % align == 0);
+#else
+    GGML_UNUSED(src0);
+    GGML_UNUSED(src1);
+    GGML_UNUSED(dst);
+    return false;
+#endif
+}
+
+static void ggml_sycl_mul_mat_batched_bf16(ggml_backend_sycl_context & ctx, const ggml_tensor * src0,
+                                           const ggml_tensor * src1, ggml_tensor * dst) try {
+#if GGML_SYCL_DNNL && defined(GGML_SYCL_HAS_BF16)
+    using bf16_t = sycl::ext::oneapi::bfloat16;
+    GGML_TENSOR_BINARY_OP_LOCALS
+    GGML_ASSERT(ne12 % ne02 == 0 && ne13 % ne03 == 0);
+
+    SYCL_CHECK(ggml_sycl_set_device(ctx.device));
+    const queue_ptr queue = ctx.stream();
+
+    const bf16_t *               src1_bf16 = static_cast<const bf16_t *>(src1->data);
+    ggml_sycl_pool_alloc<bf16_t> src1_bf16_alloc(ctx.pool());
+    if (src1->type != GGML_TYPE_BF16) {
+        const int64_t ne = ggml_nelements(src1);
+        ggml_sycl_elide_f32_check_read(ctx, src1->data, ne * sizeof(float), src1);
+        const to_bf16_sycl_t to_bf16_sycl = ggml_get_to_bf16_sycl(src1->type, dst);
+        GGML_ASSERT(to_bf16_sycl != nullptr);
+        to_bf16_sycl(src1->data, src1_bf16_alloc.alloc(ne), ne, queue);
+        src1_bf16 = src1_bf16_alloc.get();
+    }
+
+    // dim 2 broadcasts inside the matmul (src0 slice i12 / r2); dim 3 is one matmul per src1 slice
+    const int64_t r3 = ne13 / ne03;
+    for (int64_t i13 = 0; i13 < ne13; ++i13) {
+        DnnlGemmWrapper::gemm(ctx, ne01, ne11, ne00, (const char *) src0->data + (i13 / r3) * nb03,
+                              DnnlGemmWrapper::to_dt<bf16_t>(), 1, nb01 / sizeof(bf16_t), nb02 / sizeof(bf16_t),
+                              src1_bf16 + i13 * ne12 * ne11 * ne10, DnnlGemmWrapper::to_dt<bf16_t>(), 1, ne10,
+                              ne11 * ne10, (char *) dst->data + i13 * nb3, DnnlGemmWrapper::to_dt<float>(), queue,
+                              ne02, ne12);
+    }
+#else
+    GGML_UNUSED(ctx);
+    GGML_UNUSED(src0);
+    GGML_UNUSED(src1);
+    GGML_UNUSED(dst);
+    GGML_ABORT("BF16 batched mul_mat needs oneDNN");
+#endif
+} catch (const sycl::exception & exc) {
+    std::cerr << exc.what() << "Exception caught at file:" << __FILE__ << ", line:" << __LINE__ << std::endl;
+    std::exit(1);
+}
+
 enum class mul_mat_algo {
     DMMV         = 0,
     MMVQ         = 1,
@@ -6661,6 +6729,8 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
     } else if (!split && src0->type == GGML_TYPE_F16 && !ggml_is_transposed(src0) && !ggml_is_transposed(src1) && src1->ne[2] * src1->ne[3] > 1 && src1_f16_ok) {
         // KQ + KQV multi-batch
         ggml_sycl_mul_mat_batched_sycl(ctx, src0, src1, dst);
+    } else if (ggml_sycl_mul_mat_batched_bf16_ok(src0, src1, dst)) {
+        ggml_sycl_mul_mat_batched_bf16(ctx, src0, src1, dst);
     } else if (use_dequantize_mul_mat_vec) {
         opt_for_reorder(&ctx, src0, src1, dst, mul_mat_algo::DMMV);
         ggml_sycl_op_mul_mat<no_quantize_q8_1>(ctx, src0, src1, dst, ggml_sycl_op_dequantize_mul_mat_vec);
@@ -10636,8 +10706,11 @@ static bool mul_mat_uses_onednn(int device, ggml_tensor * dst) {
             return false;
         }
     }
+    if (ggml_sycl_mul_mat_batched_bf16_ok(src0, src1, dst)) {
+        return true;
+    }
 
-    // ggml_sycl_op_mul_mat_sycl() is the last resort of the dispatch and the only user of oneDNN.
+    // past the batched BF16 path, ggml_sycl_op_mul_mat_sycl() is the last resort of the dispatch and the only user of oneDNN.
     // The reorder decision that ggml_sycl_mul_mat() makes between DMMV and MMVQ is left out here:
     // neither uses a library.
     if (can_use_dequantize_mul_mat_vec(src0, src1, dst) || can_use_mul_mat_vec_q(device, src0, src1, dst) ||

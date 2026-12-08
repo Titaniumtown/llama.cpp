@@ -1728,7 +1728,8 @@ static bool ggml_sycl_fattn_tile_q8r_usable(const ggml_tensor * dst, const int D
     }
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
-    return K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0 &&
+    return dst->src[5] == nullptr &&
+           K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0 &&
            K->ne[0] == DKQ && V->ne[0] == DV &&
            ggml_sycl_kv_reorder_seg(K) == K->ne[0] &&
            ggml_sycl_kv_reorder_seg(V) == V->ne[0] &&
@@ -1754,7 +1755,8 @@ static bool ggml_sycl_fattn_tile_mixed_r_usable(const ggml_tensor * dst, const i
     // must not perturb. Taking it here would also silently flip its int_qk arm off.
     const bool newpair = (K->type == GGML_TYPE_Q5_1 && V->type == GGML_TYPE_Q4_0) ||
                          (K->type == GGML_TYPE_Q4_0 && V->type == GGML_TYPE_Q4_0);
-    return newpair &&
+    return dst->src[5] == nullptr &&
+           newpair &&
            K->ne[0] == DKQ && V->ne[0] == DV &&
            ggml_sycl_kv_reorder_seg(K) == K->ne[0] &&
            ggml_sycl_kv_reorder_seg(V) == V->ne[0] &&

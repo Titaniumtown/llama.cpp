@@ -5,6 +5,7 @@
 #include "preset.h"
 #include "server-common.h"
 #include "server-http.h"
+#include "server-models-pool.h"
 #include "server-models-sched.h"
 #include "server-queue.h"
 
@@ -102,6 +103,25 @@ struct server_model_meta {
 
     // a spawned model stopped to make room keeps its entry, so an autoload runs it with the same args
     bool evicted = false;
+
+    // preset-only options, see parse_instance_options()
+    std::string              pool           = {}; // replica of this pool, empty for a plain model
+    std::vector<std::string> child_env      = {}; // KEY=VALUE added to the child environment
+    std::string              child_launcher = {}; // run `<launcher> <llama-server> <args...>`
+    int                      drain_timeout = 0;   // seconds an unload waits for in-flight requests
+    int                      fixed_port    = 0;   // port the preset asks for, 0 = any free port
+    int                      pool_priority = 0;   // dispatch tie-break among equally free replicas, lower first
+
+    // replica state
+    int  slots         = 0;     // concurrent requests the child takes, valid once slots_known
+    bool slots_known   = false;
+    int  pool_in_flight = 0;    // requests the router dispatched to this replica and that are not done
+    bool draining      = false; // unload requested, takes no new request
+    bool held          = false; // unloaded on purpose, a crash restart leaves it down
+
+    bool is_replica() const {
+        return !pool.empty();
+    }
 
     bool is_spawned() const {
         return source == SERVER_MODEL_SOURCE_SPAWNED;
@@ -245,6 +265,17 @@ private:
         std::shared_ptr<server_subproc> subproc; // shared with the monitor thread
         server_model_meta meta;
         int req_count = 0; // number of active proxy requests
+
+        // replicas: told apart from an earlier instance of the name, a restart backoff that
+        // outlives the instance, and the start of the current one
+        uint64_t gen = 0;
+        int      restart_backoff_ms = 1000;
+        int64_t  started_ms = 0;
+        bool     slots_fetching = false;
+
+        // a drain in progress: its thread stops the instance at the deadline, a later unload may lower it
+        bool drain_active = false;
+        std::chrono::steady_clock::time_point drain_deadline = {};
         bool download_stop_requested = false; // a client asked the download to stop (pause or cancel)
 
         // the entry a spawned model took the name of, put back when it exits
@@ -269,6 +300,47 @@ private:
 
     // set to true while load_models() is executing a reload; load() will wait until clear
     bool is_reloading = false;
+
+    // set once the router shuts down: waiting requests and background work give up
+    bool stopping_all = false;
+    uint64_t next_gen = 1;
+
+    // replica pools by name, guarded by mutex
+    struct pool_waiter_t {
+        uint64_t    id;
+        std::string affine;
+        std::chrono::steady_clock::time_point since;
+        int64_t     affinity_wait_ms;
+    };
+    struct pool_counters_t {
+        uint64_t dispatched[3] = {0, 0, 0}; // by server_pool_reason
+        uint64_t scrape_errors = 0;
+    };
+    struct pool_t {
+        std::deque<pool_waiter_t>              queue;
+        server_pool_affinity                   affinity;
+        std::map<std::string, pool_counters_t> replicas;
+        uint64_t next_waiter   = 1;
+        uint64_t dispatched    = 0;
+        double   queue_wait_s  = 0;
+    };
+    std::map<std::string, pool_t> pools;
+
+    // background threads (slot count fetch, drain, crash restart): detached, counted, joined by the destructor
+    std::mutex bg_mutex;
+    std::condition_variable bg_cv;
+    int bg_count = 0;
+    void spawn_bg(std::function<void()> fn);
+
+    // the replicas of a pool as the dispatch policy sees them, in name order; caller holds mutex
+    std::vector<server_pool_replica> pool_snapshot(const std::string & pool);
+
+    // wait for the in-flight requests of an instance, then ask it to stop
+    void drain_then_stop(const std::string & name, uint64_t gen);
+    // read total_slots from the child of a replica that reported ready
+    void fetch_replica_slots(const std::string & name, uint64_t gen, int port, int fallback);
+    // load a replica again after a crash, once the backoff has passed
+    void schedule_restart(const std::string & name, uint64_t gen, int delay_ms);
 
     // if true, the next get_meta() will trigger a reload of model list
     bool need_reload = false;
@@ -320,6 +392,17 @@ private:
             }
             std::lock_guard<std::mutex> lock(mu);
             map.erase(conv_id);
+        }
+
+        // point a live registration at another model, keeps its ticket; false when it is gone
+        bool rebind(const std::string & conv_id, uint64_t ticket, const std::string & model) {
+            std::lock_guard<std::mutex> lock(mu);
+            auto it = map.find(conv_id);
+            if (it == map.end() || it->second.ticket != ticket) {
+                return false;
+            }
+            it->second.model = model;
+            return true;
         }
 
       private:
@@ -407,6 +490,10 @@ public:
 
     struct load_options {
         server_role_type role = SERVER_ROLE_INSTANCE;
+        // a replica coming back after a crash: leaves a held one down and keeps the restart backoff
+        bool restart = false;
+        // POST /models/load: a held replica is started and no longer held; any other load of a held replica is refused
+        bool clear_held = false;
         // used for spawning a downloading child process
         std::optional<server_model_meta> custom_meta = std::nullopt;
         // download mode: the sidecar kinds pulled with the model, as -hf would, and
@@ -421,6 +508,56 @@ public:
     void load(const std::string & name, const load_options & opts);
     void unload(const std::string & name);
     void unload_all();
+
+    struct unload_options {
+        std::optional<int> drain_timeout = std::nullopt; // seconds, the preset's drain-timeout when unset
+        bool hold = false; // a replica stays down until it is loaded again
+    };
+    // a replica that is not running is only held
+    void unload(const std::string & name, const unload_options & opts);
+
+    //
+    // replica pools
+    //
+
+    // the pool a request for `name` goes to: a pool name, or an alias of a replica; empty for
+    // a model name, a replica addressed by its own name, or anything else (thread-safe)
+    std::string resolve_pool(const std::string & name);
+
+    // the replicas of a pool by name, running or not (thread-safe)
+    std::vector<std::string> pool_replicas(const std::string & pool);
+
+    // a replica to answer a request that takes no slot: the first one that takes requests, else a loaded
+    // one that drains; empty when none is loaded. Never starts anything
+    std::string pool_serving_replica(const std::string & pool);
+
+    // the loaded replicas of a pool, in name order
+    std::vector<server_model_meta> pool_loaded_replicas(const std::string & pool);
+
+    // `replica` when it is a loaded replica of the pool, else empty
+    std::string pool_loaded_replica(const std::string & pool, const std::string & replica);
+
+    // the replica that served a session key last, empty when unknown
+    std::string pool_affine(const std::string & pool, const std::string & key);
+
+    // a request that holds a slot of a replica
+    struct pool_lease {
+        std::string replica;
+        uint64_t    gen    = 0;
+        bool        waited = false; // the request was not placed at once
+    };
+
+    // wait for a replica of the pool to take a request, FIFO per pool; the lease counts the request in flight
+    // throws if should_stop fires or the router shuts down
+    pool_lease pool_acquire(const std::string & pool, const std::string & key, size_t prompt_bytes, const std::function<bool()> & should_stop);
+    void pool_release(const pool_lease & lease);
+
+    // the entries of GET /models for the pools: pool name -> {"pool": {...}, "loaded": bool, "loading": bool}
+    std::map<std::string, json> pool_summary();
+
+    // the pool series of GET /metrics, Prometheus text
+    std::string pool_metrics_text();
+    void pool_count_scrape_error(const std::string & pool, const std::string & replica);
 
     // a model started through the service API: the args of a `llama serve` invocation
     struct spawn_options {
@@ -472,7 +609,8 @@ public:
     bool ensure_model_ready(const std::string & name, const std::function<bool()> & should_stop = nullptr);
 
     // proxy an HTTP request to the model instance
-    server_http_res_ptr proxy_request(const server_http_req & req, const std::string & method, const std::string & name, bool update_last_used, bool detached = false);
+    // lease: the request holds a slot of the replica from pool_acquire(), released when the proxy is destroyed
+    server_http_res_ptr proxy_request(const server_http_req & req, const std::string & method, const std::string & name, bool update_last_used, bool detached = false, const pool_lease * lease = nullptr);
     // forward a websocket connection to the child, returns when either side closes
     void proxy_ws(const server_http_req & req, server_http_context::ws_conn & conn, const std::string & name);
 
@@ -519,12 +657,20 @@ struct server_models_routes {
     // handlers using lambda function, so that they can capture `this` without `std::bind`
     server_http_context::handler_t get_router_props;
     server_http_context::handler_t proxy_get;
+    // POST handlers, the same for a model name; they differ for a pool: proxy_post takes a slot of a
+    // replica, the others take none (control: the replica of the conversation, agent plan: every
+    // loaded replica, plain: any loaded replica)
     server_http_context::handler_t proxy_post;
+    server_http_context::handler_t proxy_post_control;
+    server_http_context::handler_t proxy_post_agent_plan;
+    server_http_context::handler_t proxy_post_plain;
     server_http_context::ws_handler_t proxy_ws;
 
     server_http_context::handler_t get_router_models;
     server_http_context::handler_t post_router_models_load;
     server_http_context::handler_t post_router_models_unload;
+    // GET /metrics: the pool series and the replicas' own, or one child with ?model=
+    server_http_context::handler_t get_router_metrics;
     // management API
     server_http_context::handler_t get_router_models_sse;
     server_http_context::handler_t post_router_models;

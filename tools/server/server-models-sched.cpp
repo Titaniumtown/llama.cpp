@@ -103,6 +103,10 @@ std::string server_models_sched::pick_victim(std::unique_lock<std::mutex> & lk) 
         if (m.second.req_count != 0 || !m.second.meta.is_ready_or_sleep()) {
             continue;
         }
+        // a replica is started and stopped by hand, a queued request never evicts one
+        if (m.second.meta.is_replica()) {
+            continue;
+        }
         // already on its way out, or a queued request wants it
         if (models.stopping_models.count(m.first) || find(m.first)) {
             continue;
@@ -149,7 +153,7 @@ bool server_models_sched::try_claim(std::unique_lock<std::mutex> & lk, const std
     if (queue.empty() || queue.front().model_id != model_id || queue.front().loading) {
         return false;
     }
-    if (!has_capacity(lk)) {
+    if (!is_replica(model_id) && !has_capacity(lk)) {
         return false;
     }
     // over the memory margin with every running model busy: wait for one to go idle
@@ -181,7 +185,7 @@ void server_models_sched::tick(std::unique_lock<std::mutex> & lk) {
     int n_running  = 0;
     int n_stopping = 0;
     for (const auto & m : models.mapping) {
-        if (m.second.meta.is_running()) {
+        if (m.second.meta.is_running() && !m.second.meta.is_replica()) {
             n_running++;
             if (models.stopping_models.count(m.first)) {
                 n_stopping++;
@@ -192,11 +196,12 @@ void server_models_sched::tick(std::unique_lock<std::mutex> & lk) {
     int n_claimed = 0; // claimed the slot, but load() has not spawned yet
     for (const auto & e : queue) {
         if (!e.loading) {
-            n_needed++;
+            // a replica needs no models_max capacity, so its waiters evict nothing
+            n_needed += is_replica(e.model_id) ? 0 : 1;
             continue;
         }
         auto it = models.mapping.find(e.model_id);
-        if (it != models.mapping.end() && !it->second.meta.is_running()) {
+        if (it != models.mapping.end() && !it->second.meta.is_running() && !it->second.meta.is_replica()) {
             n_claimed++;
         }
     }
@@ -226,14 +231,20 @@ void server_models_sched::check_lock(std::unique_lock<std::mutex> & lk) {
     GGML_ASSERT(lk.owns_lock() && lk.mutex() == &models.mutex);
 }
 
+// replicas of a pool do not count against models_max: they are placed on devices by the operator
 size_t server_models_sched::count_running() {
     size_t count = 0;
     for (const auto & m : models.mapping) {
-        if (m.second.meta.is_running()) {
+        if (m.second.meta.is_running() && !m.second.meta.is_replica()) {
             count++;
         }
     }
     return count;
+}
+
+bool server_models_sched::is_replica(const std::string & name) {
+    auto it = models.mapping.find(name);
+    return it != models.mapping.end() && it->second.meta.is_replica();
 }
 
 //
@@ -241,7 +252,7 @@ size_t server_models_sched::count_running() {
 //
 
 bool server_models_sched::limits_exceeded(std::unique_lock<std::mutex> & lk, const std::string & name, bool verbose) {
-    if (!has_capacity(lk)) {
+    if (!is_replica(name) && !has_capacity(lk)) {
         return true;
     }
     if (!memory_enabled()) {

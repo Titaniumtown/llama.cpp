@@ -56,6 +56,7 @@ static void signal_handler(int signal) {
 struct server_run_opts {
     bool install_signal_handlers = true; // off when embedded in llama-cli, which handles them itself
     bool resolve_model           = true; // download / resolve -hf and docker models; off when the caller did it already
+    bool init_backend            = true; // call llama_backend_init(); off when embedded in llama-cli, which did it already
 };
 
 // satisfies -Wmissing-declarations (used by llama command)
@@ -603,35 +604,36 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
 
     // proxy handlers
     // note: routes.get_health stays the same
-    routes.get_metrics                 = models_routes->proxy_get;
-    routes.post_props                  = models_routes->proxy_post;
+    routes.get_metrics                 = models_routes->get_router_metrics;
+    // generating routes take a slot of a pool replica, the others none
+    routes.post_props                  = models_routes->proxy_post_plain;
     routes.post_completions            = models_routes->proxy_post;
     routes.post_completions_oai        = models_routes->proxy_post;
     routes.post_chat_completions       = models_routes->proxy_post;
-    routes.post_control                = models_routes->proxy_post;
+    routes.post_control                = models_routes->proxy_post_control;
     routes.post_responses_oai          = models_routes->proxy_post;
     routes.post_transcriptions_oai     = models_routes->proxy_post;
     routes.post_tts                    = models_routes->proxy_post;
     routes.post_speech_oai             = models_routes->proxy_post;
     routes.ws_realtime                 = models_routes->proxy_ws;
     routes.post_anthropic_messages     = models_routes->proxy_post;
-    routes.post_anthropic_count_tokens = models_routes->proxy_post;
+    routes.post_anthropic_count_tokens = models_routes->proxy_post_plain;
     routes.post_infill                 = models_routes->proxy_post;
     routes.post_embeddings             = models_routes->proxy_post;
     routes.post_embeddings_oai         = models_routes->proxy_post;
     routes.post_rerank                 = models_routes->proxy_post;
     routes.post_systemone              = models_routes->proxy_post;
-    routes.post_tokenize               = models_routes->proxy_post;
-    routes.post_detokenize             = models_routes->proxy_post;
-    routes.post_apply_template         = models_routes->proxy_post;
-    routes.post_chat_completions_tok   = models_routes->proxy_post;
-    routes.post_responses_tok_oai      = models_routes->proxy_post;
+    routes.post_tokenize               = models_routes->proxy_post_plain;
+    routes.post_detokenize             = models_routes->proxy_post_plain;
+    routes.post_apply_template         = models_routes->proxy_post_plain;
+    routes.post_chat_completions_tok   = models_routes->proxy_post_plain;
+    routes.post_responses_tok_oai      = models_routes->proxy_post_plain;
     routes.get_lora_adapters           = models_routes->proxy_get;
-    routes.post_lora_adapters          = models_routes->proxy_post;
+    routes.post_lora_adapters          = models_routes->proxy_post_plain;
     routes.get_slots                   = models_routes->proxy_get;
-    routes.post_slots                  = models_routes->proxy_post;
+    routes.post_slots                  = models_routes->proxy_post_plain;
     routes.get_agent_cache             = models_routes->proxy_get;
-    routes.post_agent_plan             = models_routes->proxy_post;
+    routes.post_agent_plan             = models_routes->proxy_post_agent_plan;
 
     // custom routes for router
     routes.get_props                   = models_routes->get_router_props;
@@ -677,7 +679,7 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
             service->shutdown();
         }
         mcp_mgr.shutdown();
-        llama_backend_free();
+        // no llama_backend_free(): the router never initialized the backends
     };
 
     if (!ctx_http.start()) {
@@ -993,6 +995,13 @@ static int server_run(common_params & params, int argc, char ** argv, server_rol
     // device enumeration for them and the CUDA primary context stays uncreated
     common_params_print_info(params, role_type == SERVER_ROLE_INSTANCE);
 
+    // the router owns no device: initializing the backends would open every GPU and keep it
+    // open while its replicas are unloaded
+    if (opts.init_backend && role_type != SERVER_ROLE_ROUTER) {
+        llama_backend_init();
+        llama_numa_init(params.numa);
+    }
+
     if (!server_prepare_params(params, role_type)) {
         return 1;
     }
@@ -1032,9 +1041,6 @@ int llama_server(int argc, char ** argv) {
 
     SRV_INF("%s", "initializing ...\n");
 
-    llama_backend_init();
-    llama_numa_init(params.numa);
-
     const int result = server_run(params, argc, argv, role, server_run_opts{});
     common_log_flush(common_log_main());
     return result;
@@ -1045,6 +1051,7 @@ int llama_server(common_params & params, int argc, char ** argv) {
     server_run_opts opts;
     opts.install_signal_handlers = false;
     opts.resolve_model           = false;
+    opts.init_backend            = false;
 
     server_role role;
     return server_run(params, argc, argv, role, opts);

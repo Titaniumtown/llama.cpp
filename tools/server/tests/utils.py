@@ -110,6 +110,7 @@ class ServerProcess:
     server_embeddings: bool | None = False
     server_reranking: bool | None = False
     server_metrics: bool | None = False
+    api_prefix: str | None = None
     kv_unified: bool | None = False
     swa_full: bool | None = False
     server_slots: bool | None = False
@@ -259,6 +260,8 @@ class ServerProcess:
             server_args.append("--embedding")
         if self.server_reranking:
             server_args.append("--reranking")
+        if self.api_prefix:
+            server_args.extend(["--api-prefix", self.api_prefix])
         if self.server_metrics:
             server_args.append("--metrics")
         if self.kv_unified:
@@ -486,7 +489,7 @@ class ServerProcess:
             host = self.server_host.split(",")[0].strip()
             # a wildcard bind cannot be connected to on Windows
             host = {"0.0.0.0": "127.0.0.1", "::": "[::1]"}.get(host, host)
-        return f"http://{host}:{self.server_port}{path}"
+        return f"http://{host}:{self.server_port}{self.api_prefix or ''}{path}"
 
     def make_request(
         self,

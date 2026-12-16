@@ -426,7 +426,8 @@ void common_params_print_info(const common_params & params, bool print_devices) 
     const int verbosity = common_log_get_verbosity_thold();
     COM_INF("%s: verbosity = %d (adjust with the `-lv N` CLI arg)\n", __func__, verbosity);
 
-    // device enumeration creates a primary context on CUDA backends, skip it when the caller does not own any device
+    // device enumeration creates a primary context on CUDA backends, skip it when the caller does not own any device;
+    // the system info reaches the backend registry for the same reason
     if (print_devices && verbosity >= LOG_LEVEL_TRACE) {
         COM_TRC("%s", "device_info:\n");
         for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
@@ -435,8 +436,8 @@ void common_params_print_info(const common_params & params, bool print_devices) 
             ggml_backend_dev_memory(dev, &free, &total);
             COM_TRC("  - %-8s: %s (%zu MiB, %zu MiB free)\n", ggml_backend_dev_name(dev), ggml_backend_dev_description(dev), total / 1024 / 1024, free / 1024 / 1024);
         }
+        COM_TRC("%s\n", common_params_get_system_info(params).c_str());
     }
-    COM_TRC("%s\n", common_params_get_system_info(params).c_str());
 }
 
 std::string common_params_get_system_info(const common_params & params) {

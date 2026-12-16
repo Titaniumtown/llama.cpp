@@ -167,6 +167,7 @@ struct server_models_sched {
     entry_t * find(const std::string & model_id);
     void check_lock(std::unique_lock<std::mutex> & lk);
     size_t count_running();
+    bool is_replica(const std::string & name);
 
     // all below need models.mutex
     void enqueue_measure(const std::string & name, bool front = false);

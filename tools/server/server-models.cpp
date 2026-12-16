@@ -34,6 +34,7 @@
 #include <cstring>
 
 #ifndef _WIN32
+#include <unistd.h>
 extern char **environ;
 #endif
 
@@ -301,6 +302,7 @@ static const char * ROUTER_RESERVED_ARGS[] = {
     "LLAMA_ARG_MCP_SERVERS_CONFIG",
     "LLAMA_ARG_MCP_SERVERS_JSON",
     "LLAMA_ARG_SERVICE_SOCK",
+    "LLAMA_ARG_POOL_AFFINITY_WAIT",
 };
 
 template<auto... fields>
@@ -410,6 +412,19 @@ static void check_router_options(const common_preset & preset, const common_para
         throw std::invalid_argument("the running llama service uses other values for " + string_join(differ, ", ") +
                                     "; restart it with 'llama service restart' and these options");
     }
+}
+
+// the environment variables the router sets on a child itself
+static bool is_router_env_key(const std::string & key) {
+    if (key == SERVER_ENV_ROUTER_PORT || key == SERVER_ENV_CHILD_ROLE) {
+        return true;
+    }
+    for (const char * reserved : ROUTER_RESERVED_ARGS) {
+        if (key == reserved) {
+            return true;
+        }
+    }
+    return false;
 }
 
 static void unset_reserved_args(common_preset & preset, bool unset_model_args) {
@@ -560,7 +575,28 @@ server_models::server_models(
     debug_fake_timing = !common_get_env("LLAMA_SERVER_DEBUG_FAKE_TIMING").empty();
 }
 
-server_models::~server_models() = default;
+server_models::~server_models() {
+    {
+        std::lock_guard<std::mutex> lk(mutex);
+        stopping_all = true;
+    }
+    cv.notify_all();
+    std::unique_lock<std::mutex> lk(bg_mutex);
+    bg_cv.wait(lk, [this]() { return bg_count == 0; });
+}
+
+void server_models::spawn_bg(std::function<void()> fn) {
+    {
+        std::lock_guard<std::mutex> lk(bg_mutex);
+        bg_count++;
+    }
+    std::thread([this, fn = std::move(fn)]() {
+        fn();
+        std::lock_guard<std::mutex> lk(bg_mutex);
+        bg_count--;
+        bg_cv.notify_all();
+    }).detach();
+}
 
 void server_models::instance_t::request_exit() const {
     if (subproc) {
@@ -590,6 +626,80 @@ static void parse_aliases_tags(server_model_meta & meta) {
     }
 }
 
+static bool is_executable_file(const std::string & path) {
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(std::filesystem::status(path, ec)) || ec) {
+        return false;
+    }
+#ifndef _WIN32
+    return access(path.c_str(), X_OK) == 0;
+#else
+    return true;
+#endif
+}
+
+// the preset-only options: pool, child-env, child-launcher and drain-timeout
+static void parse_instance_options(server_model_meta & meta) {
+    meta.pool.clear();
+    meta.child_env.clear();
+    meta.child_launcher.clear();
+    meta.drain_timeout = 0;
+    meta.pool_priority = 0;
+
+    std::string val;
+    if (meta.preset.get_option(COMMON_ARG_PRESET_POOL_PRIORITY, val)) {
+        try {
+            meta.pool_priority = std::stoi(val);
+        } catch (...) {
+            SRV_WRN("invalid pool-priority value '%s' for model '%s', using 0\n", val.c_str(), meta.name.c_str());
+        }
+    }
+    if (meta.preset.get_option(COMMON_ARG_PRESET_POOL, val)) {
+        meta.pool = string_strip(val);
+    }
+    if (meta.preset.get_option(COMMON_ARG_PRESET_CHILD_ENV, val)) {
+        for (auto & entry : string_split<std::string>(val, ';')) {
+            entry = string_strip(entry);
+            if (entry.empty()) {
+                continue;
+            }
+            const size_t eq = entry.find('=');
+            if (eq == std::string::npos || eq == 0) {
+                SRV_WRN("child-env of model '%s': ignoring '%s', expected KEY=VALUE\n", meta.name.c_str(), entry.c_str());
+                continue;
+            }
+            const std::string key = string_strip(entry.substr(0, eq));
+            if (is_router_env_key(key)) {
+                SRV_WRN("child-env of model '%s': ignoring %s, the router owns it\n", meta.name.c_str(), key.c_str());
+                continue;
+            }
+            meta.child_env.push_back(key + "=" + entry.substr(eq + 1));
+        }
+    }
+    if (meta.preset.get_option(COMMON_ARG_PRESET_CHILD_LAUNCHER, val)) {
+        val = string_strip(val);
+        if (val.empty()) {
+            // unset
+        } else if (is_executable_file(val)) {
+            meta.child_launcher = val;
+        } else {
+            SRV_WRN("child-launcher of model '%s': '%s' is not an executable file, ignoring it\n", meta.name.c_str(), val.c_str());
+        }
+    }
+    if (meta.preset.get_option(COMMON_ARG_PRESET_DRAIN_TIMEOUT, val)) {
+        try {
+            meta.drain_timeout = std::max(0, std::stoi(val));
+        } catch (...) {
+            SRV_WRN("invalid drain-timeout value '%s' for model '%s', using 0\n", val.c_str(), meta.name.c_str());
+        }
+    }
+}
+
+// replicas of one pool may share their aliases
+static bool same_pool(const server_model_meta & a, const server_model_meta & b) {
+    return !a.pool.empty() && a.pool == b.pool;
+}
+
 void server_models::add_model(server_model_meta && meta) {
     if (mapping.find(meta.name) != mapping.end()) {
         throw std::runtime_error(string_format("model '%s' appears multiple times", meta.name.c_str()));
@@ -601,9 +711,26 @@ void server_models::add_model(server_model_meta && meta) {
             throw std::runtime_error(string_format("model name '%s' conflicts with alias of model '%s'",
                 meta.name.c_str(), key.c_str()));
         }
+        if (inst.meta.pool == meta.name) {
+            throw std::runtime_error(string_format("model name '%s' conflicts with the pool of model '%s'",
+                meta.name.c_str(), key.c_str()));
+        }
     }
 
     parse_aliases_tags(meta);
+    parse_instance_options(meta);
+
+    // a pool name resolves requests, so it is a name of its own
+    for (const auto & [key, inst] : mapping) {
+        if (!meta.pool.empty() && (key == meta.pool || (!same_pool(inst.meta, meta) && inst.meta.aliases.count(meta.pool)))) {
+            throw std::runtime_error(string_format("pool '%s' of model '%s' conflicts with model '%s'",
+                meta.pool.c_str(), meta.name.c_str(), key.c_str()));
+        }
+        if (!inst.meta.pool.empty() && meta.aliases.count(inst.meta.pool) && !same_pool(inst.meta, meta)) {
+            throw std::runtime_error(string_format("alias '%s' for model '%s' conflicts with the pool of model '%s'",
+                inst.meta.pool.c_str(), meta.name.c_str(), key.c_str()));
+        }
+    }
 
     // validate aliases do not conflict with existing names or aliases
     for (const auto & alias : meta.aliases) {
@@ -612,7 +739,7 @@ void server_models::add_model(server_model_meta && meta) {
                 alias.c_str(), meta.name.c_str()));
         }
         for (const auto & [key, inst] : mapping) {
-            if (inst.meta.aliases.count(alias)) {
+            if (inst.meta.aliases.count(alias) && !same_pool(inst.meta, meta)) {
                 throw std::runtime_error(string_format("alias '%s' for model '%s' conflicts with alias of model '%s'",
                     alias.c_str(), meta.name.c_str(), key.c_str()));
             }
@@ -905,6 +1032,29 @@ void server_models::load_models() {
         source_map[name] = SERVER_MODEL_SOURCE_PRESET;
     }
 
+    // the port a preset asks for, read before the router's own CLI args are overlaid
+    std::map<std::string, int> preset_ports;
+    for (const auto & [name, preset] : final_presets) {
+        std::string val;
+        if (!preset.get_option("LLAMA_ARG_PORT", val)) {
+            continue;
+        }
+        try {
+            const int port = std::stoi(val);
+            if (port > 0 && port < 65536) {
+                preset_ports[name] = port;
+            } else {
+                SRV_WRN("invalid port %d in the preset of model '%s', using a free port\n", port, name.c_str());
+            }
+        } catch (...) {
+            SRV_WRN("invalid port '%s' in the preset of model '%s', using a free port\n", val.c_str(), name.c_str());
+        }
+    }
+    auto preset_port_of = [&preset_ports](const std::string & name) {
+        auto it = preset_ports.find(name);
+        return it == preset_ports.end() ? 0 : it->second;
+    };
+
     // overlay router's own CLI args on top of every model preset so that
     // e.g. `llama-server --temp 0` is honoured by all child processes
     for (auto & [name, preset] : final_presets) {
@@ -1032,6 +1182,7 @@ void server_models::load_models() {
                 /* stop_timeout  */ DEFAULT_STOP_TIMEOUT,
                 // /* need_download */ false,
             };
+            meta.fixed_port = preset_port_of(name);
             add_model(std::move(meta));
         }
         apply_stop_timeout();
@@ -1042,16 +1193,18 @@ void server_models::load_models() {
         // skipped on reload, see startup_models
         if (startup_models.has_value()) {
             std::vector<std::string> models_to_load;
+            size_t n_counted = 0; // replicas do not count against models_max
             for (const auto & [name, inst] : mapping) {
                 std::string val;
                 if (inst.meta.preset.get_option(COMMON_ARG_PRESET_LOAD_ON_STARTUP, val) && common_arg_utils::is_truthy(val)) {
                     models_to_load.push_back(name);
+                    n_counted += inst.meta.is_replica() ? 0 : 1;
                 }
             }
-            if ((int)models_to_load.size() > base_params.models_max) {
+            if ((int)n_counted > base_params.models_max) {
                 throw std::runtime_error(string_format(
                     "number of models to load on startup (%zu) exceeds models_max (%d)",
-                    models_to_load.size(), base_params.models_max));
+                    n_counted, base_params.models_max));
             }
 
             // to be lazy-loaded after main() setup phase is completed
@@ -1070,7 +1223,8 @@ void server_models::load_models() {
             auto it = final_presets.find(name);
             if (it == final_presets.end()) {
                 to_unload.push_back(name); // removed from source
-            } else if (preset_options_for_compare(inst.meta.preset) != preset_options_for_compare(it->second)) {
+            } else if (preset_options_for_compare(inst.meta.preset) != preset_options_for_compare(it->second)
+                    || inst.meta.fixed_port != preset_port_of(name)) {
                 to_unload.push_back(name); // preset changed
             }
         }
@@ -1120,6 +1274,7 @@ void server_models::load_models() {
                 inst.meta.memory = {};
             }
             inst.meta.preset = it->second;
+            inst.meta.fixed_port = preset_port_of(name);
             if (inst.meta.is_spawned()) {
                 // a spawned model that exited and is in a source now, for ex. the -hf it downloaded
                 inst.meta.source = get_source(name);
@@ -1138,11 +1293,12 @@ void server_models::load_models() {
                 }
             }
             inst.meta.aliases.clear();
+            parse_instance_options(inst.meta);
             for (const auto & alias : new_aliases) {
                 bool conflict = false;
                 for (const auto & [other_name, other_inst] : mapping) {
                     if (other_name == name) continue;
-                    if (other_name == alias || other_inst.meta.aliases.count(alias)) {
+                    if (other_name == alias || (other_inst.meta.aliases.count(alias) && !same_pool(other_inst.meta, inst.meta))) {
                         SRV_WRN("(reload) alias '%s' for model '%s' conflicts with model '%s', skipping\n",
                             alias.c_str(), name.c_str(), other_name.c_str());
                         conflict = true;
@@ -1187,6 +1343,7 @@ void server_models::load_models() {
                     /* stop_timeout  */ DEFAULT_STOP_TIMEOUT,
                     // /* need_download */ false,
                 };
+                meta.fixed_port = preset_port_of(name);
                 add_model(std::move(meta));
             }
         }
@@ -1348,6 +1505,15 @@ void server_models::load(const std::string & name, const load_options & opts) {
         SRV_INF("model %s is not ready\n", name.c_str());
         return;
     }
+    if (opts.role == SERVER_ROLE_INSTANCE) {
+        if (opts.restart && (meta.held || stopping_all)) {
+            return; // unloaded on purpose since the crash
+        }
+        if (meta.held && !opts.clear_held) {
+            throw std::invalid_argument("model '" + name + "' is held, load it with POST /models/load");
+        }
+        meta.held = false;
+    }
 
     // Re-check capacity under the lock to prevent concurrent loads from
     // exceeding models_max. Without this, the window between make_room()
@@ -1358,14 +1524,38 @@ void server_models::load(const std::string & name, const load_options & opts) {
         throw std::runtime_error("model limit reached, try again later");
     }
 
+    // a port the preset asks for must be free of the router and of the other instances
+    int port = 0;
+    if (meta.fixed_port > 0 && opts.role == SERVER_ROLE_INSTANCE) {
+        port = meta.fixed_port;
+        if (port == base_params.port) {
+            throw std::invalid_argument(string_format("model '%s' asks for port %d, the port of the router", name.c_str(), port));
+        }
+        for (const auto & [other, other_inst] : mapping) {
+            if (other != name && other_inst.meta.port == port &&
+                    (other_inst.meta.is_running() || other_inst.meta.status == SERVER_MODEL_STATUS_DOWNLOADING)) {
+                throw std::invalid_argument(string_format("model '%s' asks for port %d, in use by the running model '%s'",
+                    name.c_str(), port, other.c_str()));
+            }
+        }
+    } else {
+        port = common_http_get_free_port();
+    }
+
     // prepare new instance info
     instance_t inst;
     inst.meta             = meta;
-    inst.meta.port        = common_http_get_free_port();
+    inst.meta.port        = port;
     inst.meta.status      = SERVER_MODEL_STATUS_LOADING;
     inst.meta.loaded_info = json{};
     inst.meta.last_used   = ggml_time_ms();
     inst.meta.evicted     = false;
+    inst.meta.draining    = false;
+    inst.meta.slots       = 0;
+    inst.meta.slots_known = false;
+    inst.meta.pool_in_flight = 0;
+    inst.gen              = next_gen++;
+    inst.started_ms       = ggml_time_ms();
 
     if (inst.meta.port <= 0) {
         throw std::runtime_error("failed to get a port number");
@@ -1379,6 +1569,13 @@ void server_models::load(const std::string & name, const load_options & opts) {
 
         std::vector<std::string> child_args = inst.meta.args; // copy
         std::vector<std::string> child_env  = base_env; // copy
+        for (const auto & kv : inst.meta.child_env) {
+            const size_t eq = kv.find('=');
+            set_child_env(child_env, kv.substr(0, eq), kv.substr(eq + 1));
+        }
+        if (!inst.meta.child_launcher.empty() && opts.role == SERVER_ROLE_INSTANCE) {
+            child_args.insert(child_args.begin(), inst.meta.child_launcher);
+        }
         for (const auto & kv : inst.meta.spawn_env) {
             const size_t eq = kv.find('=');
             set_child_env(child_env, kv.substr(0, eq), eq == std::string::npos ? "" : kv.substr(eq + 1));
@@ -1442,6 +1639,7 @@ void server_models::load(const std::string & name, const load_options & opts) {
                 it->second.subproc->terminate(); // force kill
             }
             inst.shadow = std::move(it->second.shadow);
+            inst.restart_backoff_ms = opts.restart ? it->second.restart_backoff_ms : 1000;
         }
     }
 
@@ -1450,7 +1648,6 @@ void server_models::load(const std::string & name, const load_options & opts) {
     });
 
     auto proc = inst.subproc;
-    int  port = inst.meta.port;
     mapping[name] = std::move(inst);
     if (opts.role == SERVER_ROLE_INSTANCE) {
         sched->on_spawned(lk, name);
@@ -1477,12 +1674,26 @@ void server_models::on_child_exit(const std::string & name, const std::shared_pt
         sched->on_measure_exit(name, proc, exit_code);
         return;
     }
+    // a replica that exits without being asked, and is not held, comes back after a backoff
+    uint64_t restart_gen = 0;
+    int      restart_delay_ms = 0;
     std::unique_lock<std::mutex> lk(mutex);
     auto it = mapping.find(name);
     if (it == mapping.end() || it->second.subproc != proc) {
         return; // entry erased, or a newer instance took the name
     }
     auto & inst = it->second;
+    if (role == SERVER_ROLE_INSTANCE && inst.meta.is_replica() && !inst.meta.held && !inst.meta.evicted &&
+            !stopping_all && !stopping_models.count(name) && !inst.meta.draining) {
+        if (ggml_time_ms() - inst.started_ms >= 10 * 60 * 1000) {
+            inst.restart_backoff_ms = 1000; // it was up long enough to be a new failure
+        }
+        restart_gen      = inst.gen;
+        restart_delay_ms = inst.restart_backoff_ms;
+        inst.restart_backoff_ms = std::min(inst.restart_backoff_ms * 2, 60 * 1000);
+        SRV_WRN("replica name=%s exited without being asked (status %d), restarting in %d ms\n",
+            name.c_str(), exit_code, restart_delay_ms);
+    }
     inst.subproc.reset();
     inst.req_count = 0;
     stopping_models.erase(name);
@@ -1505,6 +1716,46 @@ void server_models::on_child_exit(const std::string & name, const std::shared_pt
         inst.shadow.reset();
     }
     update_status(lk, name, { SERVER_MODEL_STATUS_UNLOADED, exit_code });
+    if (restart_gen != 0) {
+        schedule_restart(name, restart_gen, restart_delay_ms);
+    }
+}
+
+void server_models::schedule_restart(const std::string & name, uint64_t gen, int delay_ms) {
+    spawn_bg([this, name, gen, delay_ms]() {
+        // the instance must still be the one that crashed, and nobody may have started it or held it
+        auto pending = [&]() {
+            auto it = mapping.find(name);
+            return it != mapping.end() && it->second.gen == gen && it->second.meta.status == SERVER_MODEL_STATUS_UNLOADED
+                && !it->second.meta.held;
+        };
+        {
+            std::unique_lock<std::mutex> lk(mutex);
+            cv.wait_for(lk, std::chrono::milliseconds(delay_ms), [&]() { return stopping_all || !pending(); });
+            if (stopping_all || !pending()) {
+                return;
+            }
+        }
+        try {
+            SRV_INF("restarting replica name=%s\n", name.c_str());
+            load_options opts;
+            opts.restart = true;
+            load(name, opts);
+        } catch (const std::exception & e) {
+            SRV_WRN("restart of replica name=%s failed: %s\n", name.c_str(), e.what());
+            int next_delay = 1000;
+            {
+                std::lock_guard<std::mutex> lk(mutex);
+                auto it = mapping.find(name);
+                if (it == mapping.end() || it->second.gen != gen) {
+                    return;
+                }
+                next_delay = it->second.restart_backoff_ms;
+                it->second.restart_backoff_ms = std::min(next_delay * 2, 60 * 1000);
+            }
+            schedule_restart(name, gen, next_delay);
+        }
+    });
 }
 
 //
@@ -1723,9 +1974,44 @@ void server_models::on_child_log(const std::string & name, const std::string & l
 }
 
 void server_models::unload(const std::string & name) {
+    unload(name, unload_options{});
+}
+
+void server_models::drain_then_stop(const std::string & name, uint64_t gen) {
+    spawn_bg([this, name, gen]() {
+        std::unique_lock<std::mutex> lk(mutex);
+        // the deadline can be lowered by a later unload while this waits
+        while (true) {
+            auto it = mapping.find(name);
+            if (stopping_all || it == mapping.end() || it->second.gen != gen || !it->second.meta.is_running()
+                    || stopping_models.count(name) > 0 || it->second.req_count == 0
+                    || std::chrono::steady_clock::now() >= it->second.drain_deadline) {
+                break;
+            }
+            cv.wait_until(lk, it->second.drain_deadline);
+        }
+        auto it = mapping.find(name);
+        if (it == mapping.end() || it->second.gen != gen) {
+            return;
+        }
+        it->second.drain_active = false;
+        if (!it->second.meta.is_running() || stopping_models.count(name) > 0 || stopping_all) {
+            return;
+        }
+        if (it->second.req_count > 0) {
+            SRV_WRN("drain of model name=%s timed out with %d requests in flight, stopping it\n", name.c_str(), it->second.req_count);
+        }
+        request_stop(name);
+    });
+}
+
+void server_models::unload(const std::string & name, const unload_options & opts) {
     std::unique_lock<std::mutex> lk(mutex);
     auto it = mapping.find(name);
     if (it != mapping.end()) {
+        if (opts.hold && it->second.meta.is_replica()) {
+            it->second.meta.held = true;
+        }
         if (it->second.meta.status == SERVER_MODEL_STATUS_DOWNLOADING) {
             SRV_INF("cancelling download for model name=%s\n", name.c_str());
             it->second.download_stop_requested = true;
@@ -1742,7 +2028,28 @@ void server_models::unload(const std::string & name) {
                 SRV_WRN("model name=%s is still loading, force-killing\n", name.c_str());
                 it->second.subproc->terminate();
             }
-            request_stop(name, !loading);
+            if (loading) {
+                request_stop(name, false);
+            } else {
+                auto & inst = it->second;
+                const int drain = opts.drain_timeout.value_or(inst.meta.drain_timeout);
+                inst.meta.draining = true;
+                if (drain > 0 && inst.req_count > 0) {
+                    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(drain);
+                    if (inst.drain_active) {
+                        // a repeated unload can only shorten the wait
+                        inst.drain_deadline = std::min(inst.drain_deadline, deadline);
+                    } else if (!stopping_models.count(name)) {
+                        SRV_INF("draining model name=%s, %d requests in flight, up to %d s\n", name.c_str(), inst.req_count, drain);
+                        inst.drain_active   = true;
+                        inst.drain_deadline = deadline;
+                        drain_then_stop(name, inst.gen);
+                    }
+                } else {
+                    request_stop(name);
+                }
+                cv.notify_all(); // a waiting request sees the instance leave
+            }
             // status change will be handled by the monitor
         } else {
             SRV_WRN("model instance name=%s is not running\n", name.c_str());
@@ -1752,6 +2059,8 @@ void server_models::unload(const std::string & name) {
 
 void server_models::unload_all() {
     std::unique_lock<std::mutex> lk(mutex);
+    stopping_all = true;
+    cv.notify_all();
     sched->cancel_measurements(lk);
     for (auto & [name, inst] : mapping) {
         if (inst.meta.status == SERVER_MODEL_STATUS_DOWNLOADING) {
@@ -1793,10 +2102,23 @@ void server_models::update_status(std::unique_lock<std::mutex> & lk, const std::
         meta.status      = args.status;
         meta.exit_code   = args.exit_code;
         if (args.status == SERVER_MODEL_STATUS_UNLOADED) {
+            meta.draining    = false;
+            meta.slots_known = false;
+            meta.slots       = 0;
+            it->second.slots_fetching = false;
             // the instance may exit in the middle of a download, drop its stale progress
             if (meta.loaded_info.is_object()) {
                 meta.loaded_info.erase("progress");
             }
+        }
+        if (args.status == SERVER_MODEL_STATUS_LOADED && meta.is_replica() && !meta.slots_known && !it->second.slots_fetching) {
+            it->second.slots_fetching = true;
+            int fallback = 0;
+            std::string np;
+            if (meta.preset.get_option("LLAMA_ARG_N_PARALLEL", np)) {
+                try { fallback = std::stoi(np); } catch (...) {}
+            }
+            fetch_replica_slots(name, it->second.gen, meta.port, fallback);
         }
         if (!args.loaded_info.is_null()) {
             meta.loaded_info = args.loaded_info;
@@ -1996,7 +2318,10 @@ bool server_models::ensure_model_ready(std::unique_lock<std::mutex> & lk, const 
         if (it == mapping.end()) {
             throw std::runtime_error("model name=" + name + " is not found");
         }
-        if (!stopping_models.count(name) && it->second.meta.is_ready_or_sleep()) {
+        if (it->second.meta.held && !it->second.meta.is_running()) {
+            throw std::invalid_argument("model name=" + name + " is held, load it with POST /models/load first");
+        }
+        if (!stopping_models.count(name) && !it->second.meta.draining && it->second.meta.is_ready_or_sleep()) {
             return false;
         }
         if (it->second.meta.status == SERVER_MODEL_STATUS_UNLOADED) {
@@ -2023,7 +2348,7 @@ bool server_models::ensure_model_ready(std::unique_lock<std::mutex> & lk, const 
             if (it == mapping.end()) {
                 break; // removed by another code path, nothing to wait for
             }
-            if (stopping_models.count(name)) {
+            if (stopping_models.count(name) || it->second.meta.draining) {
                 // a stopping instance takes no new request, the next instance serves it
                 if (!queued) {
                     sched->join(lk, name);
@@ -2047,6 +2372,10 @@ bool server_models::ensure_model_ready(std::unique_lock<std::mutex> & lk, const 
             if (status == SERVER_MODEL_STATUS_LOADING) {
                 saw_loading = true;
             } else if (status == SERVER_MODEL_STATUS_UNLOADED) {
+                if (it->second.meta.held) {
+                    // unloaded on purpose while this request waited: only POST /models/load starts it
+                    throw std::invalid_argument("model name=" + name + " is held, load it with POST /models/load first");
+                }
                 if (did_load || saw_loading) {
                     // a spawn happened and the instance came back down
                     if (it->second.meta.is_failed()) {
@@ -2100,7 +2429,14 @@ server_models::request_guard::request_guard(server_models & models, const std::s
     inst.req_count++;
 }
 
+server_models::request_guard::request_guard(server_models & models, const pool_lease & lease, const instance_t & inst)
+    : models(models), name(lease.replica), proc(inst.subproc), port(inst.meta.port), waited(lease.waited), lease(lease) {}
+
 server_models::request_guard::~request_guard() {
+    if (lease) {
+        models.pool_release(*lease);
+        return;
+    }
     std::unique_lock<std::mutex> lk(models.mutex);
     auto it = models.mapping.find(name);
     if (it == models.mapping.end() || it->second.subproc != proc) {
@@ -2109,6 +2445,7 @@ server_models::request_guard::~request_guard() {
     if (--it->second.req_count == 0) {
         models.sched->tick(lk);
     }
+    models.cv.notify_all(); // a drain waits for the last request
 }
 
 std::unique_ptr<server_models::request_guard> server_models::acquire_request(const std::string & name, bool autoload, bool update_last_used, const std::function<bool()> & should_stop) {
@@ -2122,6 +2459,17 @@ std::unique_ptr<server_models::request_guard> server_models::acquire_request(con
         it->second.meta.last_used = ggml_time_ms();
     }
     return std::make_unique<request_guard>(*this, name, it->second, waited);
+}
+
+std::unique_ptr<server_models::request_guard> server_models::lease_request(const pool_lease & lease) {
+    std::unique_lock<std::mutex> lk(mutex);
+    auto it = mapping.find(lease.replica);
+    if (it == mapping.end() || it->second.gen != lease.gen || !it->second.can_proxy()) {
+        lk.unlock();
+        pool_release(lease);
+        throw std::invalid_argument("model name=" + lease.replica + " is not running");
+    }
+    return std::make_unique<request_guard>(*this, lease, it->second);
 }
 
 server_http_res_ptr server_models::proxy_request(const server_http_req & req, const std::string & method, std::unique_ptr<request_guard> guard, bool detached) {
@@ -2307,6 +2655,323 @@ void server_models::handle_child_state(const std::string & name, server_role_typ
 }
 
 //
+// replica pools
+//
+
+std::vector<server_pool_replica> server_models::pool_snapshot(const std::string & pool) {
+    std::vector<server_pool_replica> out;
+    for (const auto & [name, inst] : mapping) {
+        const auto & m = inst.meta;
+        if (m.pool != pool) {
+            continue;
+        }
+        server_pool_replica r;
+        r.name      = name;
+        r.draining  = m.draining || stopping_models.count(name) > 0;
+        r.ready     = m.is_ready_or_sleep() && m.slots_known;
+        r.slots     = std::max(1, m.slots);
+        r.in_flight = m.pool_in_flight;
+        r.priority  = m.pool_priority;
+        out.push_back(std::move(r));
+    }
+    return out;
+}
+
+std::string server_models::resolve_pool(const std::string & name) {
+    std::lock_guard<std::mutex> lk(mutex);
+    if (name.empty() || mapping.find(name) != mapping.end()) {
+        return "";
+    }
+    for (const auto & [key, inst] : mapping) {
+        if (inst.meta.is_replica() && (inst.meta.pool == name || inst.meta.aliases.count(name))) {
+            return inst.meta.pool;
+        }
+    }
+    return "";
+}
+
+std::vector<std::string> server_models::pool_replicas(const std::string & pool) {
+    std::lock_guard<std::mutex> lk(mutex);
+    std::vector<std::string> out;
+    for (const auto & [name, inst] : mapping) {
+        if (inst.meta.pool == pool) {
+            out.push_back(name);
+        }
+    }
+    return out;
+}
+
+std::string server_models::pool_serving_replica(const std::string & pool) {
+    std::lock_guard<std::mutex> lk(mutex);
+    std::string draining;
+    for (const auto & r : pool_snapshot(pool)) {
+        if (r.takes_requests()) {
+            return r.name;
+        }
+        if (draining.empty() && mapping.at(r.name).meta.is_ready()) {
+            draining = r.name;
+        }
+    }
+    return draining;
+}
+
+std::vector<server_model_meta> server_models::pool_loaded_replicas(const std::string & pool) {
+    std::lock_guard<std::mutex> lk(mutex);
+    std::vector<server_model_meta> out;
+    for (const auto & [name, inst] : mapping) {
+        if (inst.meta.pool == pool && inst.meta.is_ready()) {
+            out.push_back(inst.meta);
+        }
+    }
+    return out;
+}
+
+std::string server_models::pool_loaded_replica(const std::string & pool, const std::string & replica) {
+    std::lock_guard<std::mutex> lk(mutex);
+    auto it = mapping.find(replica);
+    return it != mapping.end() && it->second.meta.pool == pool && it->second.meta.is_ready() ? replica : "";
+}
+
+std::string server_models::pool_affine(const std::string & pool, const std::string & key) {
+    std::lock_guard<std::mutex> lk(mutex);
+    auto it = pools.find(pool);
+    return it == pools.end() ? "" : it->second.affinity.get(key);
+}
+
+server_models::pool_lease server_models::pool_acquire(const std::string & pool, const std::string & key, size_t prompt_bytes, const std::function<bool()> & should_stop) {
+    using clock = std::chrono::steady_clock;
+    const int64_t affinity_wait_ms = server_pool_affinity_wait_ms(
+            prompt_bytes, base_params.pool_affinity_wait_ms, base_params.pool_prefill_tps);
+
+    std::unique_lock<std::mutex> lk(mutex);
+    pool_t & p = pools[pool];
+    const uint64_t id = p.next_waiter++;
+    const auto since = clock::now();
+    p.queue.push_back({ id, p.affinity.get(key), since, affinity_wait_ms });
+
+    auto leave = [&]() {
+        for (auto it = p.queue.begin(); it != p.queue.end(); ++it) {
+            if (it->id == id) {
+                p.queue.erase(it);
+                break;
+            }
+        }
+        cv.notify_all(); // the requests behind this one may be next
+    };
+
+    bool waited = false;
+    try {
+        while (true) {
+            if (stopping_all) {
+                throw std::runtime_error("the router is shutting down");
+            }
+            const auto now = clock::now();
+            const auto replicas = pool_snapshot(pool);
+            std::vector<server_pool_waiter> waiters;
+            waiters.reserve(p.queue.size());
+            for (const auto & w : p.queue) {
+                waiters.push_back({ w.affine, std::chrono::duration_cast<std::chrono::milliseconds>(now - w.since).count(), w.affinity_wait_ms });
+            }
+
+            const auto pick = server_pool_next(replicas, waiters);
+            if (pick && p.queue[pick->waiter].id == id) {
+                const std::string & replica = replicas[pick->replica].name;
+                auto & inst = mapping.at(replica);
+                inst.meta.pool_in_flight++;
+                inst.req_count++;
+                inst.meta.last_used = ggml_time_ms();
+                p.replicas[replica].dispatched[pick->reason]++;
+                p.dispatched++;
+                p.queue_wait_s += std::chrono::duration<double>(now - since).count();
+                p.affinity.put(key, replica);
+                leave();
+                return { replica, inst.gen, waited };
+            }
+
+            if (should_stop && should_stop()) {
+                throw std::runtime_error("request cancelled while waiting for a replica of pool " + pool);
+            }
+            if (!waited) {
+                waited = true;
+                SRV_INF("request waits for a slot of pool %s, %zu waiting\n", pool.c_str(), p.queue.size());
+            }
+            int64_t wake_ms = 200;
+            const int64_t deadline = server_pool_next_deadline_ms(replicas, waiters);
+            if (deadline >= 0) {
+                wake_ms = std::min<int64_t>(wake_ms, deadline + 1);
+            }
+            cv.wait_for(lk, std::chrono::milliseconds(wake_ms));
+        }
+    } catch (...) {
+        leave();
+        throw;
+    }
+}
+
+void server_models::pool_release(const pool_lease & lease) {
+    std::unique_lock<std::mutex> lk(mutex);
+    auto it = mapping.find(lease.replica);
+    if (it != mapping.end() && it->second.gen == lease.gen) {
+        if (it->second.meta.pool_in_flight > 0) {
+            it->second.meta.pool_in_flight--;
+        }
+        if (it->second.req_count > 0) {
+            it->second.req_count--;
+            if (it->second.req_count == 0) {
+                sched->tick(lk);
+            }
+        }
+    }
+    cv.notify_all(); // a waiting request takes the slot, a drain waits for the last request
+}
+
+void server_models::fetch_replica_slots(const std::string & name, uint64_t gen, int port, int fallback) {
+    spawn_bg([this, name, gen, port, fallback]() {
+        int slots = 0;
+        for (int attempt = 0; attempt < 3 && slots <= 0; attempt++) {
+            httplib::Client cli(CHILD_ADDR, port);
+            cli.set_connection_timeout(2, 0);
+            cli.set_read_timeout(2, 0);
+            cli.set_write_timeout(2, 0);
+            auto resp = cli.Get("/props");
+            if (resp && resp->status == 200) {
+                try {
+                    slots = json_value(json::parse(resp->body), "total_slots", 0);
+                } catch (const std::exception &) {
+                    slots = 0;
+                }
+            }
+            if (slots <= 0 && attempt < 2) {
+                std::unique_lock<std::mutex> lk(mutex);
+                if (cv.wait_for(lk, std::chrono::milliseconds(200), [this]() { return stopping_all; })) {
+                    return;
+                }
+            }
+        }
+        if (slots <= 0) {
+            slots = fallback > 0 ? fallback : 1;
+            SRV_WRN("could not read total_slots from replica name=%s, using %d\n", name.c_str(), slots);
+        }
+        std::lock_guard<std::mutex> lk(mutex);
+        auto it = mapping.find(name);
+        if (it != mapping.end() && it->second.gen == gen && it->second.meta.is_running()) {
+            it->second.meta.slots       = slots;
+            it->second.meta.slots_known = true;
+            SRV_INF("replica name=%s takes %d concurrent requests\n", name.c_str(), slots);
+        }
+        cv.notify_all();
+    });
+}
+
+std::map<std::string, json> server_models::pool_summary() {
+    std::lock_guard<std::mutex> lk(mutex);
+    std::map<std::string, json> out;
+    for (const auto & [name, inst] : mapping) {
+        const auto & m = inst.meta;
+        if (!m.is_replica()) {
+            continue;
+        }
+        json & e = out[m.pool];
+        if (e.is_null()) {
+            e = json {
+                {"pool", {{"replicas", json::array()}, {"slots_total", 0}, {"slots_busy", 0}, {"queued", 0}}},
+                {"loaded",  false},
+                {"loading", false},
+            };
+        }
+        e["pool"]["replicas"].push_back(name);
+        e["pool"]["slots_busy"] = e["pool"]["slots_busy"].get<int>() + m.pool_in_flight;
+        if (m.is_ready_or_sleep() && m.slots_known) {
+            e["pool"]["slots_total"] = e["pool"]["slots_total"].get<int>() + m.slots;
+        }
+        if (m.status == SERVER_MODEL_STATUS_LOADED) {
+            e["loaded"] = true;
+        }
+        if (m.status == SERVER_MODEL_STATUS_LOADING) {
+            e["loading"] = true;
+        }
+    }
+    for (auto & [pool, e] : out) {
+        auto it = pools.find(pool);
+        e["pool"]["queued"] = it == pools.end() ? 0 : (int) it->second.queue.size();
+    }
+    return out;
+}
+
+void server_models::pool_count_scrape_error(const std::string & pool, const std::string & replica) {
+    std::lock_guard<std::mutex> lk(mutex);
+    pools[pool].replicas[replica].scrape_errors++;
+}
+
+std::string server_models::pool_metrics_text() {
+    std::lock_guard<std::mutex> lk(mutex);
+    // pool -> replica metas, in name order
+    std::map<std::string, std::vector<const instance_t *>> by_pool;
+    for (const auto & [name, inst] : mapping) {
+        if (inst.meta.is_replica()) {
+            by_pool[inst.meta.pool].push_back(&inst);
+        }
+    }
+    std::string out;
+    auto family = [&](const char * name, const char * type, const char * help) {
+        out += string_format("# HELP llamacpp:%s %s\n# TYPE llamacpp:%s %s\n", name, help, name, type);
+    };
+    auto per_replica = [&](const char * name, const char * type, const char * help, const std::function<std::string(const instance_t &)> & value) {
+        family(name, type, help);
+        for (const auto & [pool, insts] : by_pool) {
+            for (const instance_t * inst : insts) {
+                out += string_format("llamacpp:%s{pool=\"%s\",replica=\"%s\"} %s\n", name, pool.c_str(), inst->meta.name.c_str(), value(*inst).c_str());
+            }
+        }
+    };
+    auto per_pool = [&](const char * name, const char * type, const char * help, const std::function<std::string(const std::string &, pool_t &)> & value) {
+        family(name, type, help);
+        for (const auto & [pool, insts] : by_pool) {
+            out += string_format("llamacpp:%s{pool=\"%s\"} %s\n", name, pool.c_str(), value(pool, pools[pool]).c_str());
+        }
+    };
+    auto num = [](double v) { return string_format("%.6f", v); };
+
+    per_pool("pool_requests_queued", "gauge", "Requests of the pool waiting for a replica slot.",
+        [&](const std::string &, pool_t & p) { return std::to_string(p.queue.size()); });
+    per_replica("pool_replica_slots", "gauge", "Concurrent requests the replica takes, 0 until it reported ready.",
+        [&](const instance_t & i) { return std::to_string(i.meta.slots_known ? i.meta.slots : 0); });
+    per_replica("pool_replica_in_flight", "gauge", "Requests dispatched to the replica that are not done.",
+        [&](const instance_t & i) { return std::to_string(i.meta.pool_in_flight); });
+    per_replica("pool_replica_ready", "gauge", "1 when the replica takes requests.",
+        [&](const instance_t & i) {
+            const bool draining = i.meta.draining || stopping_models.count(i.meta.name) > 0;
+            return std::string(i.meta.is_ready_or_sleep() && i.meta.slots_known && !draining ? "1" : "0");
+        });
+    per_replica("pool_replica_draining", "gauge", "1 when the replica is being unloaded and takes no new request.",
+        [&](const instance_t & i) { return std::string(i.meta.draining ? "1" : "0"); });
+
+    family("pool_dispatch_total", "counter", "Requests dispatched to a replica, by the reason it was chosen.");
+    for (const auto & [pool, insts] : by_pool) {
+        for (const instance_t * inst : insts) {
+            const auto & c = pools[pool].replicas[inst->meta.name];
+            for (int r = 0; r < 3; r++) {
+                out += string_format("llamacpp:pool_dispatch_total{pool=\"%s\",replica=\"%s\",reason=\"%s\"} %llu\n",
+                    pool.c_str(), inst->meta.name.c_str(), server_pool_reason_to_string((server_pool_reason) r), (unsigned long long) c.dispatched[r]);
+            }
+        }
+    }
+    per_pool("pool_queue_wait_seconds_total", "counter", "Seconds dispatched requests spent waiting in the pool queue.",
+        [&](const std::string &, pool_t & p) { return num(p.queue_wait_s); });
+    per_pool("pool_dispatched_total", "counter", "Requests dispatched by the pool.",
+        [&](const std::string &, pool_t & p) { return std::to_string(p.dispatched); });
+
+    family("pool_replica_scrape_errors_total", "counter", "Scrapes of the replica's own /metrics that failed.");
+    for (const auto & [pool, insts] : by_pool) {
+        for (const instance_t * inst : insts) {
+            out += string_format("llamacpp:pool_replica_scrape_errors_total{replica=\"%s\"} %llu\n",
+                inst->meta.name.c_str(), (unsigned long long) pools[pool].replicas[inst->meta.name].scrape_errors);
+        }
+    }
+    return out;
+}
+
+//
 // server_models_sse
 //
 
@@ -2430,6 +3095,25 @@ static bool router_validate_model(std::string & name, server_models & models, bo
     return true;
 }
 
+// the value of a request header, names compared case-insensitively; `lower_name` is lower case
+static std::string header_value_ci(const std::map<std::string, std::string> & headers, const std::string & lower_name) {
+    for (const auto & [key, value] : headers) {
+        if (key.size() == lower_name.size() &&
+                std::equal(key.begin(), key.end(), lower_name.begin(), [](char a, char b) { return std::tolower((unsigned char) a) == b; })) {
+            return value;
+        }
+    }
+    return "";
+}
+
+// how a POST for a pool is served, decided by the handler a route is bound to in server.cpp
+enum pool_route_t {
+    POOL_ROUTE_GENERATE,   // takes a slot: waits for one and holds a lease
+    POOL_ROUTE_CONTROL,    // goes to the replica that runs the conversation
+    POOL_ROUTE_AGENT_PLAN, // goes to every loaded replica
+    POOL_ROUTE_PLAIN,      // takes no slot: any loaded replica, no lease
+};
+
 static bool is_autoload(const common_params & params, const server_http_req & req) {
     std::string autoload = req.get_param("autoload");
     if (autoload.empty()) {
@@ -2472,7 +3156,8 @@ static std::optional<server_model_meta> resolve_child_for_conv(
         return std::nullopt;
     }
     auto meta = models.get_meta(*tracked);
-    if (meta.has_value() && meta->is_ready()) {
+    // a pool name stands for a request that waits for a replica, there is no stream yet
+    if (meta.has_value() && meta->is_ready() && meta->name == *tracked) {
         return meta;
     }
     return std::nullopt;
@@ -2597,6 +3282,15 @@ void server_models_routes::init_routes() {
         std::string name = req.get_param("model");
         bool autoload = is_autoload(params, req);
         auto error_res = std::make_unique<server_http_res>();
+        // a request that takes no slot goes to a loaded replica of a pool, and never starts one
+        if (const std::string pool = models.resolve_pool(name); !pool.empty()) {
+            name = models.pool_serving_replica(pool);
+            if (name.empty()) {
+                res_err(error_res, format_error_response("no replica of the pool is loaded", ERROR_TYPE_UNAVAILABLE));
+                return error_res;
+            }
+            autoload = false;
+        }
         if (!router_validate_model(name, models, autoload, error_res)) {
             return error_res;
         }
@@ -2607,6 +3301,18 @@ void server_models_routes::init_routes() {
         std::string name = req.get_param("model");
         bool autoload = is_autoload(params, req);
         auto error_res = std::make_unique<server_http_res>();
+        if (const std::string pool = models.resolve_pool(name); !pool.empty()) {
+            name = models.pool_serving_replica(pool);
+            if (name.empty()) {
+                res_err(error_res, format_error_response("no replica of the pool is loaded", ERROR_TYPE_UNAVAILABLE));
+                json err = json::parse(error_res->data);
+                err["type"] = "error";
+                conn.send(safe_json_to_str(err));
+                conn.close();
+                return;
+            }
+            autoload = false;
+        }
         if (!router_validate_model(name, models, autoload, error_res)) {
             // error_res holds {"error": {...}}, send it as a websocket error event
             json err = json::parse(error_res->data);
@@ -2618,12 +3324,113 @@ void server_models_routes::init_routes() {
         models.proxy_ws(req, conn, name, autoload);
     };
 
-    this->proxy_post = [this](const server_http_req & req) {
+    auto make_proxy_post = [this](pool_route_t route) {
+      return server_http_context::handler_t([this, route](const server_http_req & req) -> server_http_res_ptr {
         std::string method = "POST";
         json body = json::parse(req.body);
         std::string name = json_value(body, "model", std::string());
         bool autoload = is_autoload(params, req);
         auto error_res = std::make_unique<server_http_res>();
+
+        // replicas are never autoloaded for a pool request
+        if (const std::string pool = models.resolve_pool(name); !pool.empty()) {
+            const std::string conv_id = server_stream_conv_id_from_headers(req.headers);
+            const std::string key = conv_id.empty() ? header_value_ci(req.headers, "x-session-id") : conv_id;
+
+            if (route == POOL_ROUTE_AGENT_PLAN) {
+                // the plan is kept per replica, so every loaded one gets it; the first success answers
+                const auto targets = models.pool_loaded_replicas(pool);
+                if (targets.empty()) {
+                    res_err(error_res, format_error_response("no replica of the pool is loaded", ERROR_TYPE_UNAVAILABLE));
+                    return error_res;
+                }
+                std::vector<int>         statuses(targets.size(), 0);
+                std::vector<std::string> bodies(targets.size());
+                std::vector<std::thread> threads;
+                for (size_t i = 0; i < targets.size(); i++) {
+                    threads.emplace_back([&, i]() {
+                        httplib::Client cli(CHILD_ADDR, targets[i].port);
+                        cli.set_connection_timeout(2, 0);
+                        cli.set_read_timeout(params.timeout_read, 0);
+                        cli.set_write_timeout(params.timeout_write, 0);
+                        auto resp = cli.Post(req.path, req.body, "application/json");
+                        if (resp) {
+                            statuses[i] = resp->status;
+                            bodies[i]   = std::move(resp->body);
+                        }
+                    });
+                }
+                for (auto & t : threads) {
+                    t.join();
+                }
+                size_t pick = targets.size();
+                for (size_t i = 0; i < targets.size() && pick == targets.size(); i++) {
+                    if (statuses[i] == 200) {
+                        pick = i;
+                    }
+                }
+                for (size_t i = 0; i < targets.size() && pick == targets.size(); i++) {
+                    if (statuses[i] != 0) {
+                        pick = i;
+                    }
+                }
+                if (pick == targets.size()) {
+                    res_err(error_res, format_error_response("no replica of the pool answered", ERROR_TYPE_UNAVAILABLE));
+                    return error_res;
+                }
+                error_res->status = statuses[pick];
+                error_res->data   = std::move(bodies[pick]);
+                return error_res;
+            }
+
+            if (route != POOL_ROUTE_GENERATE) {
+                // no slot is taken: the replica that runs the conversation for a control, any loaded one otherwise
+                std::string replica;
+                if (route == POOL_ROUTE_CONTROL) {
+                    if (auto tracked = models.conv_models.lookup(conv_id); tracked.has_value()) {
+                        replica = models.pool_loaded_replica(pool, *tracked);
+                    }
+                    if (replica.empty()) {
+                        replica = models.pool_loaded_replica(pool, models.pool_affine(pool, key));
+                    }
+                }
+                if (replica.empty()) {
+                    replica = models.pool_serving_replica(pool);
+                }
+                if (replica.empty()) {
+                    res_err(error_res, format_error_response("no replica of the pool is loaded", ERROR_TYPE_UNAVAILABLE));
+                    return error_res;
+                }
+                return models.proxy_request(req, method, models.acquire_request(replica, false, false, req.should_stop));
+            }
+
+            // the stop of a session erases its entry, which ends the wait
+            const uint64_t ticket = models.conv_models.remember(conv_id, pool);
+            std::function<bool()> should_stop = req.should_stop;
+            if (ticket != 0) {
+                should_stop = [this, conv_id, ticket]() { return !models.conv_models.alive(conv_id, ticket); };
+            }
+            server_models::pool_lease lease;
+            try {
+                lease = models.pool_acquire(pool, key, req.body.size(), should_stop);
+            } catch (...) {
+                if (ticket != 0 && !models.conv_models.alive(conv_id, ticket)) {
+                    res_err(error_res, format_error_response(
+                            "request cancelled by a stop while waiting for a replica", ERROR_TYPE_INVALID_REQUEST));
+                    return error_res;
+                }
+                throw;
+            }
+            if (ticket != 0 && !models.conv_models.rebind(conv_id, ticket, lease.replica)) {
+                models.pool_release(lease);
+                res_err(error_res, format_error_response(
+                        "request cancelled by a stop while waiting for a replica", ERROR_TYPE_INVALID_REQUEST));
+                return error_res;
+            }
+            // a session request that waited detaches from the client socket, as after a model load
+            return models.proxy_request(req, method, models.lease_request(lease), lease.waited && ticket != 0);
+        }
+
         if (!router_validate_model(name, models, autoload, error_res)) {
             return error_res;
         }
@@ -2648,23 +3455,98 @@ void server_models_routes::init_routes() {
         // still receive the generation for a later resume
         bool detached = guard->waited && ticket != 0;
         return models.proxy_request(req, method, std::move(guard), detached);
+      });
     };
+    this->proxy_post            = make_proxy_post(POOL_ROUTE_GENERATE);
+    this->proxy_post_control    = make_proxy_post(POOL_ROUTE_CONTROL);
+    this->proxy_post_agent_plan = make_proxy_post(POOL_ROUTE_AGENT_PLAN);
+    this->proxy_post_plain      = make_proxy_post(POOL_ROUTE_PLAIN);
 
     this->post_router_models_load = [this](const server_http_req & req) {
         auto res = std::make_unique<server_http_res>();
         json body = json::parse(req.body);
         std::string name = json_value(body, "model", std::string());
+        // a pool name loads every replica that is not running
+        if (const std::string pool = models.resolve_pool(name); !pool.empty()) {
+            int started = 0;
+            for (const auto & replica : models.pool_replicas(pool)) {
+                auto m = models.get_meta(replica);
+                if (m.has_value() && !m->is_running()) {
+                    server_models::load_options load_opts;
+                    load_opts.clear_held = true;
+                    models.load(replica, load_opts);
+                    started++;
+                }
+            }
+            if (started == 0) {
+                res_err(res, format_error_response("every replica of the pool is already running", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            res_ok(res, {{"success", true}});
+            return res;
+        }
         auto meta = models.get_meta(name);
         if (!meta.has_value()) {
             res_err(res, format_error_response("model is not found", ERROR_TYPE_NOT_FOUND));
             return res;
         }
         if (meta->is_running()) {
-            res_err(res, format_error_response("model is already running", ERROR_TYPE_INVALID_REQUEST));
+            res_err(res, format_error_response(meta->draining ? "model is being unloaded, load it once it stopped" : "model is already running",
+                                               ERROR_TYPE_INVALID_REQUEST));
             return res;
         }
-        models.load(meta->name);
+        server_models::load_options load_opts;
+        load_opts.clear_held = true;
+        models.load(meta->name, load_opts);
         res_ok(res, {{"success", true}});
+        return res;
+    };
+
+    this->get_router_metrics = [this](const server_http_req & req) -> server_http_res_ptr {
+        if (!req.get_param("model").empty()) {
+            return proxy_get(req);
+        }
+        // every ready replica answers for itself, concurrently and with a short timeout
+        std::vector<server_model_meta> targets;
+        for (auto & m : models.get_all_meta()) {
+            if (m.is_replica() && m.is_ready()) {
+                targets.push_back(std::move(m));
+            }
+        }
+        std::vector<std::string> bodies(targets.size());
+        std::vector<char>        ok(targets.size(), 0); // not vector<bool>: the threads write their own element
+        {
+            std::vector<std::thread> threads;
+            for (size_t i = 0; i < targets.size(); i++) {
+                threads.emplace_back([&, i]() {
+                    httplib::Client cli(CHILD_ADDR, targets[i].port);
+                    cli.set_connection_timeout(2, 0);
+                    cli.set_read_timeout(2, 0);
+                    cli.set_write_timeout(2, 0);
+                    auto resp = cli.Get("/metrics");
+                    if (resp && resp->status == 200) {
+                        bodies[i] = std::move(resp->body);
+                        ok[i]     = 1;
+                    }
+                });
+            }
+            for (auto & t : threads) {
+                t.join();
+            }
+        }
+        std::vector<std::pair<std::string, std::string>> texts;
+        for (size_t i = 0; i < targets.size(); i++) {
+            if (ok[i]) {
+                texts.emplace_back(targets[i].name, std::move(bodies[i]));
+            } else {
+                SRV_WRN("could not scrape the metrics of replica %s\n", targets[i].name.c_str());
+                models.pool_count_scrape_error(targets[i].pool, targets[i].name);
+            }
+        }
+        auto res = std::make_unique<server_http_res>();
+        res->status       = 200;
+        res->content_type = "text/plain; version=0.0.4";
+        res->data         = models.pool_metrics_text() + server_pool_merge_metrics(texts);
         return res;
     };
 
@@ -2679,6 +3561,12 @@ void server_models_routes::init_routes() {
         std::time_t t = std::time(0);
         // a download on its way has no files to resolve yet, only the kinds it pulls
         const auto unfinished = models.unfinished_downloads_get();
+
+        // /v1/models lists a pool as one model, /models also lists its replicas
+        const bool oai_list = string_ends_with(req.path, "/v1/models"); // the path carries --api-prefix
+        std::map<std::string, json> pool_base; // pool -> the entry of one replica, the base of the pool entry
+        std::map<std::string, std::set<std::string>> pool_aliases;
+        std::map<std::string, std::set<std::string>> pool_tags;
 
         for (const auto & meta : all_models) {
             if (meta.hidden) {
@@ -2776,7 +3664,41 @@ void server_models_routes::init_routes() {
                     }
                 }
             }
+            if (meta.is_replica()) {
+                auto base = pool_base.find(meta.pool);
+                if (base == pool_base.end() || (meta.is_ready() && base->second["status"]["value"] != "loaded")) {
+                    pool_base[meta.pool] = model_info;
+                }
+                pool_aliases[meta.pool].insert(meta.aliases.begin(), meta.aliases.end());
+                pool_tags[meta.pool].insert(meta.tags.begin(), meta.tags.end());
+                if (oai_list) {
+                    continue;
+                }
+                model_info["pool"]      = meta.pool;
+                model_info["slots"]     = meta.slots_known ? meta.slots : 0;
+                model_info["in_flight"] = meta.pool_in_flight;
+                model_info["draining"]  = meta.draining;
+                model_info["held"]      = meta.held;
+                model_info["priority"]  = meta.pool_priority;
+            }
             models_json.push_back(model_info);
+        }
+
+        for (const auto & [pool, summary] : models.pool_summary()) {
+            auto base = pool_base.find(pool);
+            if (base == pool_base.end()) {
+                continue;
+            }
+            json entry = base->second;
+            const std::string value = summary.at("loaded").get<bool>() ? "loaded" : summary.at("loading").get<bool>() ? "loading" : "unloaded";
+            entry["id"]      = pool;
+            entry["aliases"] = pool_aliases[pool];
+            entry["tags"]    = pool_tags[pool];
+            entry["status"]  = json { {"value", value}, {"args", json::array()} };
+            entry["pool"]    = summary.at("pool");
+            entry["can_remove"] = false;
+            entry.erase("failed");
+            models_json.push_back(entry);
         }
 
         const json architecture_default = json {
@@ -2816,23 +3738,48 @@ void server_models_routes::init_routes() {
         auto res = std::make_unique<server_http_res>();
         json body = json::parse(req.body);
         std::string name = json_value(body, "model", std::string());
-        auto model = models.get_meta(name);
-        if (!model.has_value()) {
+        server_models::unload_options unload_opts;
+        if (body.contains("drain_timeout") && !body.at("drain_timeout").is_null()) {
+            if (!body.at("drain_timeout").is_number()) {
+                throw std::invalid_argument("drain_timeout must be a number of seconds");
+            }
+            unload_opts.drain_timeout = std::max(0, (int) body.at("drain_timeout").get<double>());
+        }
+
+        // a pool name unloads every replica, a replica is held as well
+        std::vector<server_model_meta> targets;
+        const std::string pool = models.resolve_pool(name);
+        if (!pool.empty()) {
+            for (const auto & replica : models.pool_replicas(pool)) {
+                if (auto m = models.get_meta(replica); m.has_value()) {
+                    targets.push_back(std::move(*m));
+                }
+            }
+        } else if (auto m = models.get_meta(name); m.has_value()) {
+            targets.push_back(std::move(*m));
+        } else {
             res_err(res, format_error_response("model is not found", ERROR_TYPE_INVALID_REQUEST));
             return res;
         }
-        if (!model->is_running() && model->status != SERVER_MODEL_STATUS_DOWNLOADING) {
-            res_err(res, format_error_response("model is not running", ERROR_TYPE_INVALID_REQUEST));
-            return res;
+        for (const auto & model : targets) {
+            if (!model.is_running() && model.status != SERVER_MODEL_STATUS_DOWNLOADING && !model.is_replica()) {
+                res_err(res, format_error_response("model is not running", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
         }
-        models.unload(model->name);
+        for (const auto & model : targets) {
+            unload_opts.hold = model.is_replica();
+            models.unload(model.name, unload_opts);
+        }
         const std::string wait = req.get_param("wait");
         if (wait == "1" || wait == "true") {
-            // a new port means another request already started the model again
-            const int port = model->port;
-            models.wait(model->name, [port](const server_model_meta & m) {
-                return !m.is_running() || m.port != port;
-            });
+            for (const auto & model : targets) {
+                // a new port means another request already started the model again
+                const int port = model.port;
+                models.wait(model.name, [port](const server_model_meta & m) {
+                    return !m.is_running() || m.port != port;
+                });
+            }
         }
         res_ok(res, {{"success", true}});
         return res;

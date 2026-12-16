@@ -127,6 +127,22 @@ struct server_prompt_cache_read_sched {
         return "";
     }
 
+    bool has_job(const std::string & path) const {
+        for (const auto & job : jobs) {
+            if (job.path == path) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    std::string path_of(int task_id) const {
+        const server_prompt_cache_read_job * job = find_waiter(task_id);
+
+        return job != nullptr ? job->path : std::string();
+    }
+
     bool cancel(int task_id) {
         for (auto it = jobs.begin(); it != jobs.end(); ++it) {
             auto w = std::find(it->waiters.begin(), it->waiters.end(), task_id);

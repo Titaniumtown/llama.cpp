@@ -4756,6 +4756,8 @@ private:
 
                     if (prompt_cache && prompt_cache->disk) {
                         res->cache_disk = prompt_cache->disk->get_stats();
+                    } else if (prompt_cache && prompt_cache->disk_enabled()) {
+                        res->cache_disk = prompt_cache->disk_get_stats();
                     }
 
                     if (task.metrics_reset_bucket) {

@@ -1112,6 +1112,9 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         // keeps it, and the entry stays on disk
         if (taken.state && !is_empty && (int) prompt.tokens.get_common_prefix(tokens_new) >= taken.hit.lcp) {
             SRV_INF("prompt cache: the slot already holds the %d-token head, the disk read is dropped\n", taken.hit.lcp);
+            if (taken.last) {
+                disk_release(taken.hit);
+            }
             taken.state.reset();
         }
 
@@ -1119,6 +1122,9 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             const int64_t t_restore = ggml_time_us();
 
             if (!pcache_restore_state(taken.state->data, ctx_tgt, ctx_dft, id_slot)) {
+                if (taken.last) {
+                    disk_release(taken.hit);
+                }
                 return false;
             }
 
@@ -1127,7 +1133,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 
             prompt = taken.state->prompt.clone();
             const bool lend = taken.hit.partial || !owns(taken.state->agent, taken.state->session);
-            disk_commit(taken.hit, taken.unlink && !lend);
+            disk_commit(taken.hit, taken.unlink && !lend, taken.last);
 
             if (decision != nullptr) {
                 server_prompt_cache_decision dec;
@@ -1244,6 +1250,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             const int64_t t_restore = ggml_time_us();
 
             if (!pcache_restore_state(fetched.data, ctx_tgt, ctx_dft, id_slot)) {
+                disk_release(hit);
                 return false;
             }
 
@@ -1692,25 +1699,15 @@ server_prompt_cache::~server_prompt_cache() {
     if (disk_thread.joinable()) {
         disk_thread.join();
     }
+
+    disk_release_ready();
 }
 
-// a ".bin.agent" sidecar names the entry. the sweep must not delete it: the matching
-// .bin reads it. a missing or malformed sidecar leaves the stamp empty and keeps the entry
-static bool pcache_is_agent_sidecar(const std::string & path) {
-    static const char k_suffix[] = ".agent";
-    const size_t n = sizeof(k_suffix) - 1;
-    return path.size() > n && path[path.size() - n - 1] != '/' &&
-            path.compare(path.size() - n, n, k_suffix) == 0;
-}
-
-static void pcache_remove_agent_sidecar(const std::string & path) {
-    std::error_code ec;
-    std::filesystem::remove(path + ".agent", ec);
-}
-
+// a ".bin.agent" sidecar names the entry. a missing or malformed sidecar leaves the
+// stamp empty and keeps the entry
 static void pcache_write_agent_sidecar(const std::string & path, const std::string & agent, const std::string & session) {
     const std::string side = path + ".agent";
-    const std::string tmp  = side + ".tmp";
+    const std::string tmp  = server_prompt_cache_tmp_path(side, server_prompt_cache_self_pid());
     FILE * file = fopen(tmp.c_str(), "wb");
     if (file == nullptr) {
         SRV_WRN("prompt cache: cannot write agent sidecar '%s': %s\n", side.c_str(), strerror(errno));
@@ -1776,6 +1773,8 @@ bool server_prompt_cache::disk_init(const std::string & dir, size_t limit, const
     disk_limit = limit;
     disk_used  = 0;
     disk_fsync = fsync;
+    disk_pid   = server_prompt_cache_self_pid();
+    disk_scan  = {};
 
     disk_fingerprint = context_fingerprint(model, model_path, ctx, type_k, type_v);
 
@@ -1787,59 +1786,37 @@ bool server_prompt_cache::disk_init(const std::string & dir, size_t limit, const
         return false;
     }
 
-    size_t n_files = 0;
+    // a temporary file is swept only when its writer is gone: another process sharing the
+    // directory may be mid-write. a sidecar stays: the matching .bin reads it
+    const auto swept = server_prompt_cache_sweep_dir(disk_dir, disk_pid,
+            [](long pid) { return server_prompt_cache_pid_alive(pid); });
+    const size_t n_swept = swept.removed;
+
     size_t n_stale = 0;
-    size_t n_swept = 0;
 
-    for (const auto & de : std::filesystem::directory_iterator(disk_dir, ec)) {
-        if (ec) {
-            break;
-        }
+    {
+        std::lock_guard<std::mutex> scan(disk_scan_mutex);
 
-        const auto & path = de.path();
-        if (!server_prompt_cache_is_entry_path(path.string())) {
-            // a sidecar stays: the matching .bin reads it. anything else, including a
-            // .bin.tmp the writer died on, is swept
-            if (pcache_is_agent_sidecar(path.string())) {
+        const int64_t t_start = server_prompt_cache_file_now_ns();
+        const int64_t mtime   = server_prompt_cache_file_time_ns(std::filesystem::last_write_time(disk_dir, ec));
+        const bool    mtime_ok = !ec;
+
+        const auto listing = server_prompt_cache_list_dir(disk_dir, disk_pid);
+
+        for (const auto & e : listing.entries) {
+            disk_state st;
+            if (disk_load_entry(e.path, st) != 0) {
+                n_stale++;
                 continue;
             }
-            std::filesystem::remove(path, ec);
-            n_swept++;
-            continue;
+
+            disk_used += st.size;
+            disk_states.push_back(std::move(st));
         }
 
-        n_files++;
-
-        FILE * file = fopen(path.c_str(), "rb");
-        if (file == nullptr) {
-            n_stale++;
-            continue;
+        if (mtime_ok) {
+            disk_scan = server_prompt_cache_dir_scanned(mtime, t_start, listing.complete);
         }
-
-        server_tokens tokens;
-        const bool ok = pcache_read_entry_header(file, disk_fingerprint, tokens);
-        fclose(file);
-
-        if (!ok) {
-            std::filesystem::remove(path, ec);
-            pcache_remove_agent_sidecar(path.string());
-            n_stale++;
-            continue;
-        }
-
-        const auto sz = std::filesystem::file_size(path, ec);
-        if (ec) {
-            n_stale++;
-            continue;
-        }
-
-        // LRU across restarts: the file's mtime is the last time it was written or fetched
-        const auto mt = std::filesystem::last_write_time(path, ec);
-        const int64_t use = ec ? 0 : server_prompt_cache_use_from_write_time(mt, ggml_time_us());
-
-        disk_states.push_back({ std::move(tokens), path.string(), (size_t) sz, use });
-        pcache_read_agent_sidecar(disk_states.back().path, disk_states.back().agent, disk_states.back().session);
-        disk_used += (size_t) sz;
     }
 
     std::sort(disk_states.begin(), disk_states.end(),
@@ -1850,11 +1827,133 @@ bool server_prompt_cache::disk_init(const std::string & dir, size_t limit, const
     disk_thread = std::thread([this] { disk_writer(); });
     read_thread = std::thread([this] { disk_reader(); });
 
-    SRV_INF("prompt cache: disk tier '%s' holds %zu entries (%.2f GiB, limit %.2f GiB), %zu stale removed, %zu orphan tmp swept\n",
+    SRV_INF("prompt cache: disk tier '%s' holds %zu entries (%.2f GiB, limit %.2f GiB), %zu stale removed, %zu orphan tmp swept, %zu live writers' tmp kept, %zu claims restored\n",
             disk_dir.c_str(), disk_states.size(), disk_used / (1024.0 * 1024.0 * 1024.0),
-            disk_limit / (1024.0 * 1024.0 * 1024.0), n_stale, n_swept);
+            disk_limit / (1024.0 * 1024.0 * 1024.0), n_stale, n_swept, swept.spared, swept.restored);
 
     return true;
+}
+
+// 0: loaded into `out`. 1: unreadable (gone, or another process took it). 2: not an entry of
+// this model and build; the file is removed
+int server_prompt_cache::disk_load_entry(const std::string & path, disk_state & out) {
+    FILE * file = fopen(path.c_str(), "rb");
+    if (file == nullptr) {
+        return 1;
+    }
+
+    server_tokens tokens;
+    const bool ok = pcache_read_entry_header(file, disk_fingerprint, tokens);
+    fclose(file);
+
+    std::error_code ec;
+
+    if (!ok) {
+        server_prompt_cache_remove_entry(path);
+
+        return 2;
+    }
+
+    const auto sz = std::filesystem::file_size(path, ec);
+    if (ec) {
+        return 1;
+    }
+
+    // LRU across restarts: the file's mtime is the last time it was written or fetched
+    const auto mt = std::filesystem::last_write_time(path, ec);
+    const int64_t use = ec ? 0 : server_prompt_cache_use_from_write_time(mt, ggml_time_us());
+
+    out = { std::move(tokens), path, (size_t) sz, use };
+    pcache_read_agent_sidecar(path, out.agent, out.session);
+
+    return 0;
+}
+
+void server_prompt_cache::disk_refresh() {
+    if (disk_dir.empty()) {
+        return;
+    }
+
+    // another thread already scanning is as good as this one
+    std::unique_lock<std::mutex> scan(disk_scan_mutex, std::try_to_lock);
+    if (!scan.owns_lock()) {
+        return;
+    }
+
+    std::error_code ec;
+    const int64_t t_start = server_prompt_cache_file_now_ns();
+    const int64_t mtime   = server_prompt_cache_file_time_ns(std::filesystem::last_write_time(disk_dir, ec));
+    if (ec || !server_prompt_cache_dir_scan_due(disk_scan, mtime)) {
+        return;
+    }
+
+    const auto listing = server_prompt_cache_list_dir(disk_dir, disk_pid);
+
+    std::vector<server_prompt_cache_known> known;
+    {
+        std::lock_guard<std::mutex> lock(disk_mutex);
+        known.reserve(disk_states.size());
+        for (const auto & e : disk_states) {
+            known.push_back({ e.path, e.size });
+        }
+    }
+
+    const auto change = server_prompt_cache_index_diff(known, listing, disk_pid);
+
+    // headers are read outside the lock, and only for files the index does not know
+    std::vector<disk_state> added;
+    for (const auto & path : change.added) {
+        disk_state st;
+        if (disk_load_entry(path, st) == 0) {
+            added.push_back(std::move(st));
+        }
+    }
+
+    size_t n_added   = 0;
+    size_t n_dropped = 0;
+
+    {
+        std::lock_guard<std::mutex> lock(disk_mutex);
+
+        const auto find = [&](const std::string & path) {
+            return std::find_if(disk_states.begin(), disk_states.end(), [&](const disk_state & e) { return e.path == path; });
+        };
+
+        for (const auto & path : change.vanished) {
+            const auto it = find(path);
+            if (it != disk_states.end()) {
+                disk_used -= it->size;
+                disk_states.erase(it);
+                n_dropped++;
+            }
+        }
+
+        for (const auto & r : change.resized) {
+            const auto it = find(r.path);
+            if (it != disk_states.end()) {
+                disk_used = disk_used - it->size + r.size;
+                it->size  = r.size;
+            }
+        }
+
+        for (auto & st : added) {
+            if (find(st.path) == disk_states.end()) {
+                disk_used += st.size;
+                disk_states.push_back(std::move(st));
+                n_added++;
+            }
+        }
+
+        if (n_added > 0 || !change.resized.empty()) {
+            disk_prune();
+        }
+    }
+
+    disk_scan = server_prompt_cache_dir_scanned(mtime, t_start, listing.complete);
+
+    if (n_added > 0 || n_dropped > 0) {
+        SRV_INF("prompt cache: disk tier rescanned, %zu entries added, %zu gone\n", n_added, n_dropped);
+    }
 }
 
 bool server_prompt_cache::disk_enabled() const {
@@ -1876,25 +1975,81 @@ void server_prompt_cache::note_read_rate(double mb_s) {
     fetch_bpt.store(server_prompt_cache_bytes_per_token(server_prompt_cache_rate_median(rate_samples, rate_n)));
 }
 
-void server_prompt_cache::disk_drop_path(const std::string & path) {
-    {
-        std::lock_guard<std::mutex> lock(disk_mutex);
+void server_prompt_cache::disk_forget_path(const std::string & path) {
+    std::lock_guard<std::mutex> lock(disk_mutex);
 
-        auto it = std::find_if(disk_states.begin(), disk_states.end(),
-                [&](const disk_state & e) { return e.path == path; });
+    auto it = std::find_if(disk_states.begin(), disk_states.end(),
+            [&](const disk_state & e) { return e.path == path; });
 
-        if (it != disk_states.end()) {
-            disk_used -= it->size;
-            disk_states.erase(it);
+    if (it != disk_states.end()) {
+        disk_used -= it->size;
+        disk_states.erase(it);
+    }
+}
+
+// the file read back is bad: claimed, it is this process's claim file that goes, otherwise
+// the entry itself. a file that merely could not be opened goes through disk_forget_path
+void server_prompt_cache::disk_drop_path(const std::string & path, bool claimed) {
+    disk_forget_path(path);
+
+    if (claimed) {
+        server_prompt_cache_remove_claimed(path, disk_pid);
+    } else {
+        server_prompt_cache_remove_entry(path);
+    }
+}
+
+void server_prompt_cache::disk_release(const disk_hit & hit) {
+    if (!hit.partial) {
+        server_prompt_cache_release(hit.path, disk_pid);
+    }
+}
+
+// the entries the reader holds for tasks that never took them go back to the directory
+void server_prompt_cache::disk_release_ready() {
+    std::lock_guard<std::mutex> lock(read_mu);
+
+    for (const auto & r : read_ready) {
+        const auto it = read_hits.find(r.first);
+        if (it != read_hits.end()) {
+            disk_release(it->second);
         }
     }
 
-    std::error_code ec;
-    std::filesystem::remove(path, ec);
-    pcache_remove_agent_sidecar(path);
+    read_ready.clear();
 }
 
-void server_prompt_cache::disk_commit(const disk_hit & hit, bool unlink_file) {
+// partial: the entry stays where it is and is read through an open descriptor, which an
+// unlink by another process does not disturb. otherwise the entry is claimed first and read
+// from the claim name; losing the claim to another process is a miss
+FILE * server_prompt_cache::disk_open(const disk_hit & hit) {
+    if (hit.partial) {
+        FILE * file = fopen(hit.path.c_str(), "rb");
+        if (file == nullptr) {
+            SRV_INF("prompt cache: cannot open '%s': %s\n", hit.path.c_str(), strerror(errno));
+            disk_forget_path(hit.path);
+        }
+
+        return file;
+    }
+
+    if (!server_prompt_cache_claim(hit.path, disk_pid)) {
+        SRV_INF("prompt cache: '%s' was taken by another process, treating it as a miss\n", hit.path.c_str());
+
+        return nullptr;
+    }
+
+    FILE * file = fopen(server_prompt_cache_claim_path(hit.path, disk_pid).c_str(), "rb");
+    if (file == nullptr) {
+        SRV_WRN("prompt cache: cannot open claimed '%s': %s\n", hit.path.c_str(), strerror(errno));
+        server_prompt_cache_release(hit.path, disk_pid);
+        disk_forget_path(hit.path);
+    }
+
+    return file;
+}
+
+void server_prompt_cache::disk_commit(const disk_hit & hit, bool unlink_file, bool final) {
     {
         std::lock_guard<std::mutex> lock(disk_mutex);
 
@@ -1915,10 +2070,14 @@ void server_prompt_cache::disk_commit(const disk_hit & hit, bool unlink_file) {
         }
     }
 
-    if (unlink_file && !hit.partial) {
-        std::error_code ec;
-        std::filesystem::remove(hit.path, ec);
-        pcache_remove_agent_sidecar(hit.path);
+    if (!final || hit.partial) {
+        return;
+    }
+
+    if (unlink_file) {
+        server_prompt_cache_remove_claimed(hit.path, disk_pid);
+    } else {
+        disk_release(hit);
     }
 }
 
@@ -1938,11 +2097,8 @@ bool server_prompt_cache::disk_read_file(const disk_hit & hit, server_prompt_cac
     SRV_INF("prompt cache: fetching entry from disk (lcp = %d, f_keep = %.3f, f_sim = %.3f%s)\n",
             hit.lcp, hit.keep, hit.sim, hit.partial ? ", keeping it" : "");
 
-    FILE * file = fopen(hit.path.c_str(), "rb");
+    FILE * file = disk_open(hit);
     if (file == nullptr) {
-        SRV_WRN("prompt cache: cannot open '%s': %s\n", hit.path.c_str(), strerror(errno));
-        disk_drop_path(hit.path);
-
         return false;
     }
 
@@ -1968,7 +2124,7 @@ bool server_prompt_cache::disk_read_file(const disk_hit & hit, server_prompt_cac
     if (server_prompt_cache_disk_failed_read_unlinks(ok, corrupt)) {
         SRV_WRN("prompt cache: '%s' %s, dropping it\n", hit.path.c_str(),
                 corrupt ? "does not match its checksum" : "is truncated");
-        disk_drop_path(hit.path);
+        disk_drop_path(hit.path, !hit.partial);
     }
 
     return false;
@@ -2041,8 +2197,30 @@ server_prompt_cache::disk_wait server_prompt_cache::disk_prepare(int task_id, co
 }
 
 void server_prompt_cache::disk_cancel(int task_id) {
-    std::lock_guard<std::mutex> lock(read_mu);
-    read_sched.cancel(task_id);
+    disk_hit orphan;
+    bool     release = false;
+
+    {
+        std::lock_guard<std::mutex> lock(read_mu);
+
+        const std::string path = read_sched.path_of(task_id);
+        read_sched.cancel(task_id);
+
+        // nobody waits for a finished read any more: its claim goes back to the directory
+        if (!path.empty() && !read_sched.has_job(path)) {
+            const auto it = read_ready.find(path);
+            if (it != read_ready.end()) {
+                orphan  = read_hits[path];
+                release = true;
+                read_ready.erase(it);
+                read_hits.erase(path);
+            }
+        }
+    }
+
+    if (release) {
+        disk_release(orphan);
+    }
 }
 
 server_prompt_cache::disk_taken server_prompt_cache::disk_take(int task_id) {
@@ -2062,6 +2240,7 @@ server_prompt_cache::disk_taken server_prompt_cache::disk_take(int task_id) {
     taken.state  = it->second;
     taken.hit    = read_hits[got.path];
     taken.unlink = got.last && !taken.hit.partial;
+    taken.last   = got.last;
 
     if (got.last) {
         read_ready.erase(it);
@@ -2093,6 +2272,7 @@ void server_prompt_cache::disk_reader() {
         std::vector<int> wake;
         std::function<void(int)> wake_fn;
         std::string next;
+        bool orphaned = false;
 
         {
             std::lock_guard<std::mutex> lock(read_mu);
@@ -2104,6 +2284,7 @@ void server_prompt_cache::disk_reader() {
             } else {
                 read_ready.erase(hit.path);
                 read_hits.erase(hit.path);
+                orphaned = ok;
             }
 
             next = read_sched.next_path();
@@ -2118,6 +2299,11 @@ void server_prompt_cache::disk_reader() {
             }
 
             wake_fn = on_read_ready;
+        }
+
+        // every waiter cancelled while the read ran: the claim goes back
+        if (orphaned) {
+            disk_release(hit);
         }
 
         if (!next.empty()) {
@@ -2239,7 +2425,7 @@ void server_prompt_cache::disk_write(server_prompt_cache_state & state) {
     const std::string name = string_format("%d-%016" PRIx64 ".bin",
             state.prompt.n_tokens(), pcache_tokens_hash(state.prompt.tokens));
     const std::string path = disk_dir + "/" + name;
-    const std::string tmp  = path + ".tmp";
+    const std::string tmp  = server_prompt_cache_tmp_path(path, disk_pid);
 
     std::vector<char> tokens;
 
@@ -2252,6 +2438,9 @@ void server_prompt_cache::disk_write(server_prompt_cache_state & state) {
     }
 
     const uint64_t size_expected = pcache_entry_size(state, tokens.size());
+
+    // another process may have written this entry since the last scan
+    disk_refresh();
 
     // the tier already holds this entry: its name is the hash of the tokens and its size
     // is the size of the state those tokens produce, so writing it again would put the
@@ -2430,9 +2619,9 @@ void server_prompt_cache::disk_prune() {
         SRV_INF("prompt cache: disk tier limit reached, removing '%s' (%zu tokens, %.2f MiB)\n",
                 victim.path.c_str(), victim.tokens.size(), victim.size / (1024.0 * 1024.0));
 
-        std::error_code ec;
-        std::filesystem::remove(victim.path, ec);
-        pcache_remove_agent_sidecar(victim.path);
+        // a victim another process claimed is already gone from this name, and its sidecar
+        // stays for the claimant
+        server_prompt_cache_remove_entry(victim.path);
 
         disk_used -= victim.size;
         disk_states.erase(disk_states.begin() + vi);
@@ -2453,9 +2642,19 @@ std::vector<server_prompt_cache::disk_agent_row> server_prompt_cache::disk_agent
 }
 
 void server_prompt_cache::disk_copy_identity(const std::string & path, server_prompt_cache_state & out) {
+    // the sidecar is read again: another process may have stamped the entry after the
+    // index first saw it, and a missing or malformed one keeps what the index holds
+    std::string agent;
+    std::string session;
+    pcache_read_agent_sidecar(path, agent, session);
+
     std::lock_guard<std::mutex> lock(disk_mutex);
-    for (const auto & e : disk_states) {
+    for (auto & e : disk_states) {
         if (e.path == path) {
+            if (!agent.empty()) {
+                e.agent   = agent;
+                e.session = session;
+            }
             out.agent = e.agent;
             out.session = e.session;
             return;
@@ -2470,6 +2669,9 @@ server_prompt_cache::disk_hit server_prompt_cache::disk_find(const server_prompt
     if (disk_dir.empty()) {
         return hit;
     }
+
+    // entries other processes wrote or took since the last lookup
+    disk_refresh();
 
     std::lock_guard<std::mutex> lock(disk_mutex);
 
@@ -2552,10 +2754,8 @@ bool server_prompt_cache::disk_fetch(const disk_hit & hit, server_prompt_cache_s
 
     // the read happens outside the lock: a multi-GiB read is seconds, and the writer thread
     // must not be blocked behind it
-    FILE * file = fopen(hit.path.c_str(), "rb");
+    FILE * file = disk_open(hit);
     if (file == nullptr) {
-        SRV_WRN("prompt cache: cannot open '%s': %s\n", hit.path.c_str(), strerror(errno));
-        disk_drop_path(hit.path);
         return false;
     }
 
@@ -2584,7 +2784,7 @@ bool server_prompt_cache::disk_fetch(const disk_hit & hit, server_prompt_cache_s
     if (server_prompt_cache_disk_failed_read_unlinks(ok, corrupt)) {
         SRV_WRN("prompt cache: '%s' %s, dropping it\n", hit.path.c_str(),
                 corrupt ? "does not match its checksum" : "is truncated");
-        disk_drop_path(hit.path);
+        disk_drop_path(hit.path, !hit.partial);
 
         return false;
     }
@@ -2619,6 +2819,8 @@ void server_prompt_cache::disk_flush() {
     if (disk_thread.joinable()) {
         disk_thread.join();
     }
+
+    disk_release_ready();
 
     const int64_t t_start = ggml_time_us();
 

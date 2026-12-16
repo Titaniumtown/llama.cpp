@@ -319,6 +319,8 @@ llama_build_and_test(test-chat-auto-parser.cpp  LABEL behavior  WORKING_DIRECTOR
 llama_build_and_test(test-chat-template.cpp  LABEL behavior)
 llama_build_and_test(test-disk-entry-classify.cpp)
 target_include_directories(test-disk-entry-classify PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+llama_build_and_test(test-disk-shared-dir.cpp)
+target_include_directories(test-disk-shared-dir PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
 llama_build_and_test(test-disk-fetch-floor.cpp)
 target_include_directories(test-disk-fetch-floor PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
 llama_build_and_test(test-disk-entry-checksum.cpp LINK server-context vendor::hash)

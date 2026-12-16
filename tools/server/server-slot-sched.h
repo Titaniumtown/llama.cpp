@@ -4,6 +4,7 @@
 #include "server-task.h"
 #include "server-prompt-cache-disk.h"
 #include "server-prompt-cache-read.h"
+#include "server-prompt-cache-shared.h"
 #include "server-prompt-cache-value.h"
 #include "server-prompt-cache-spread.h"
 
@@ -355,6 +356,8 @@ struct server_prompt_cache {
 
     bool disk_enabled() const;
 
+    server_prompt_cache_disk_stats disk_get_stats() const;
+
     // write every state the cache still holds (and the writer's backlog) to the disk tier;
     // best effort under a deadline, meant for shutdown
     void disk_flush();
@@ -392,6 +395,7 @@ struct server_prompt_cache {
         std::shared_ptr<server_prompt_cache_state> state;
         disk_hit hit;
         bool     unlink = false;
+        bool     last   = false; // the last waiter on this read: it decides the entry's fate
     };
 
     disk_taken disk_take(int task_id);
@@ -412,6 +416,10 @@ struct server_prompt_cache {
 
     std::vector<disk_state> disk_states;
 
+    // bring disk_states in line with the directory when it changed since the last scan:
+    // add entries other processes wrote, forget the ones that are gone, then prune to the limit
+    void disk_refresh();
+
     struct disk_agent_row {
         std::string agent;
         std::string session;
@@ -430,15 +438,28 @@ private:
     void disk_prune();
     bool disk_read_file(const disk_hit & hit, server_prompt_cache_state & out);
     void disk_copy_identity(const std::string & path, server_prompt_cache_state & out);
-    void disk_drop_path(const std::string & path);
-    void disk_commit(const disk_hit & hit, bool unlink_file);
+    void disk_drop_path(const std::string & path, bool claimed);
+    void disk_forget_path(const std::string & path);
+    // final: the last user of a read; only it consumes or releases the claim
+    void disk_commit(const disk_hit & hit, bool unlink_file, bool final = true);
+    // give a claimed entry back to the directory without consuming it
+    void disk_release(const disk_hit & hit);
+    void disk_release_ready();
+    FILE * disk_open(const disk_hit & hit);
+    int  disk_load_entry(const std::string & path, disk_state & out);
     void note_read_rate(double mb_s);
+    void disk_record_load(size_t bytes, int64_t t_read_us);
 
     std::thread             disk_thread;
-    std::mutex              disk_mutex;
+    mutable std::mutex      disk_mutex;
     std::condition_variable disk_cv;
     std::list<server_prompt_cache_state> disk_queue;
     std::atomic<bool>       disk_stop { false };
+    server_prompt_cache_disk_stats disk_stats;
+
+    std::mutex                       disk_scan_mutex;
+    server_prompt_cache_dir_scan     disk_scan;
+    long                             disk_pid = 0;
 
     std::thread             read_thread;
     std::mutex              read_mu;

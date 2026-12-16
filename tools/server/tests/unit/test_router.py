@@ -1,4 +1,5 @@
 import shutil
+import signal
 import threading
 import pytest
 from utils import *
@@ -1256,3 +1257,515 @@ def test_router_child_refuses_browser_requests(tmp_path):
         "messages": [{"role": "user", "content": "hello"}],
     }, headers={"Origin": f"http://127.0.0.1:{server.server_port}", "Sec-Fetch-Site": "same-origin"})
     assert res.status_code == 200, res.text
+
+
+# replica pools, preset-only options and hotplug (LLAMA_SERVER_DEBUG_FAKE_TIMING keeps a proxied request in flight for 2 s)
+
+POOL_MODEL = "ggml-org-dev/test-model-stories260K"
+POOL_REPLICAS = ["tiny-a", "tiny-b"]
+
+
+def _write_pool_preset(file_name: str, replicas: dict[str, str] | None = None, shared: str = "") -> str:
+    """a preset of one pool `tiny` with the given replicas, each with its own extra options"""
+    path = os.path.join(TMP_DIR, file_name)
+    text = f"[*]\nhf-repo = {POOL_MODEL}\n{shared}\n"
+    for name, extra in (replicas if replicas is not None else {r: "" for r in POOL_REPLICAS}).items():
+        text += f"\n[{name}]\npool = tiny\nalias = tiny\nload-on-startup = true\n{extra}\n"
+    with open(path, "w") as f:
+        f.write(text)
+    return path
+
+
+def _start_pool_router(preset_path: str, wait_loaded: int = 2) -> None:
+    server.models_preset = preset_path
+    server.n_slots = 2
+    server.n_ctx = 2048
+    server.server_metrics = True
+    server.start()
+    if wait_loaded:
+        _wait_pool(lambda m: sum(1 for r in POOL_REPLICAS if m.get(r, {}).get("slots") == 2) >= wait_loaded, timeout=180)
+
+
+def _models() -> dict:
+    # not make_request: the tests poll this and its output would flood the log
+    res = requests.get(server.make_url("/models"), timeout=30)
+    assert res.status_code == 200
+    return {item["id"]: item for item in res.json()["data"]}
+
+
+def _wait_pool(pred, timeout: float = 60):
+    deadline = time.time() + timeout
+    last = None
+    while time.time() < deadline:
+        last = _models()
+        if pred(last):
+            return last
+        time.sleep(0.2)
+    raise AssertionError(f"timed out waiting for the pool state, last: {json.dumps({k: v.get('status') for k, v in (last or {}).items()})[:2000]}")
+
+
+def _completion(model: str = "tiny", headers: dict | None = None) -> ServerResponse:
+    return server.make_request("POST", "/completion", data={"model": model, "prompt": "hello", "n_predict": 4}, headers=headers, timeout=120)
+
+
+def _replica_pids(port: int) -> list[int]:
+    needle = b"--port\0" + str(port).encode() + b"\0"
+    pids = []
+    for entry in os.listdir("/proc"):
+        if entry.isdigit():
+            try:
+                with open(f"/proc/{entry}/cmdline", "rb") as f:
+                    if needle in f.read() + b"\0":
+                        pids.append(int(entry))
+            except OSError:
+                pass
+    return pids
+
+
+def _replica_port(entry: dict) -> int:
+    args = entry["status"]["args"]
+    return int(args[args.index("--port") + 1])
+
+
+def _metric_value(text: str, series: str) -> float:
+    for line in text.splitlines():
+        if line.startswith(series + " "):
+            return float(line.split()[-1])
+    raise AssertionError(f"series {series} not found")
+
+
+def _child_metric(replica: str, name: str) -> float:
+    res = server.make_request("GET", f"/metrics?model={replica}")
+    assert res.status_code == 200
+    return _metric_value(res.body, name)
+
+
+def test_router_pool_capacity_and_listing():
+    """two replicas with two slots each run four requests at once, a fifth waits"""
+    preset = _write_pool_preset("test_pool_capacity.ini", shared="parallel = 2")
+    try:
+        _start_pool_router(preset)
+        models = _models()
+        pool = models["tiny"]
+        assert pool["status"]["value"] == "loaded"
+        assert sorted(pool["pool"]["replicas"]) == POOL_REPLICAS
+        assert pool["pool"]["slots_total"] == 4
+        for r in POOL_REPLICAS:
+            assert models[r]["pool"] == "tiny"
+            assert models[r]["slots"] == 2
+            assert models[r]["draining"] is False and models[r]["held"] is False
+
+        # /v1/models lists the pool, not its replicas
+        res = server.make_request("GET", "/v1/models")
+        ids = {item["id"] for item in res.body["data"]}
+        assert "tiny" in ids and not (set(POOL_REPLICAS) & ids)
+
+        bgs = [_Bg(_completion).start() for _ in range(4)]
+        time.sleep(0.3)
+        bgs.append(_Bg(_completion).start())
+        time.sleep(0.7)
+        models = _models()
+        assert models["tiny"]["pool"]["slots_busy"] == 4
+        assert models["tiny"]["pool"]["queued"] == 1
+        assert models["tiny-a"]["in_flight"] == 2 and models["tiny-b"]["in_flight"] == 2
+        for i, bg in enumerate(bgs):
+            bg.join()
+            bg.assert_ok(f"request {i}")
+        models = _models()
+        assert models["tiny"]["pool"]["slots_busy"] == 0 and models["tiny"]["pool"]["queued"] == 0
+    finally:
+        os.remove(preset)
+
+
+def test_router_pool_session_affinity():
+    """a session keeps its replica when it is free, the conversation id outranks the session id"""
+    preset = _write_pool_preset("test_pool_affinity.ini", shared="parallel = 2")
+    try:
+        _start_pool_router(preset)
+        # a session first sees the replica with more free slots: tiny-a is busy with another session
+        busy = _Bg(lambda: _completion(headers={"X-Session-Id": "s0"})).start()
+        time.sleep(0.5)
+        first = _completion(headers={"X-Session-Id": "s1"})
+        assert first.status_code == 200
+        busy.join()
+        busy.assert_ok("the other session")
+        assert _models()["tiny-b"]["in_flight"] == 0
+
+        before_a = _child_metric("tiny-a", "llamacpp:prompt_tokens_total")
+        before_b = _child_metric("tiny-b", "llamacpp:prompt_tokens_total")
+        # both idle: without affinity the name order would pick tiny-a
+        assert _completion(headers={"x-session-id": "s1"}).status_code == 200
+        assert _child_metric("tiny-b", "llamacpp:prompt_tokens_total") > before_b
+        assert _child_metric("tiny-a", "llamacpp:prompt_tokens_total") == before_a
+
+        metrics = server.make_request("GET", "/metrics").body
+        assert _metric_value(metrics, 'llamacpp:pool_dispatch_total{pool="tiny",replica="tiny-b",reason="affinity"}') == 1
+
+        # an unknown conversation id has no affinity even with a known session id
+        before_b = _child_metric("tiny-b", "llamacpp:prompt_tokens_total")
+        assert _completion(headers={"X-Conversation-Id": "conv-1", "X-Session-Id": "s1"}).status_code == 200
+        assert _child_metric("tiny-a", "llamacpp:prompt_tokens_total") > before_a
+        assert _child_metric("tiny-b", "llamacpp:prompt_tokens_total") == before_b
+    finally:
+        os.remove(preset)
+
+
+def test_router_pool_drain_and_reload():
+    """an unloaded replica finishes its request, takes no new ones, and comes back on load"""
+    preset = _write_pool_preset("test_pool_drain.ini", shared="parallel = 2\ndrain-timeout = 60")
+    try:
+        _start_pool_router(preset)
+        inflight = _Bg(_completion).start()  # lands on tiny-a
+        time.sleep(0.5)
+        assert _models()["tiny-a"]["in_flight"] == 1
+
+        res = server.make_request("POST", "/models/unload", data={"model": "tiny-a"})
+        assert res.status_code == 200
+        models = _models()
+        assert models["tiny-a"]["draining"] is True and models["tiny-a"]["held"] is True
+        assert models["tiny-a"]["status"]["value"] == "loaded"
+        assert models["tiny"]["status"]["value"] == "loaded"
+
+        # new requests go to the other replica while the drain runs
+        later = _Bg(_completion).start()
+        time.sleep(0.5)
+        models = _models()
+        assert models["tiny-b"]["in_flight"] == 1 and models["tiny-a"]["in_flight"] == 1
+
+        inflight.join()
+        inflight.assert_ok("the request that was in flight during the unload")
+        later.join()
+        later.assert_ok("the request sent during the drain")
+
+        models = _wait_pool(lambda m: m["tiny-a"]["status"]["value"] == "unloaded")
+        assert models["tiny-a"]["draining"] is False and models["tiny-a"]["held"] is True
+        assert models["tiny"]["status"]["value"] == "loaded"
+
+        # loading it again puts it back into dispatch
+        res = server.make_request("POST", "/models/load", data={"model": "tiny-a"})
+        assert res.status_code == 200
+        models = _wait_pool(lambda m: m["tiny-a"]["slots"] == 2)
+        assert models["tiny-a"]["held"] is False and models["tiny-a"]["draining"] is False
+        bgs = [_Bg(_completion).start() for _ in range(2)]
+        time.sleep(0.7)
+        models = _models()
+        assert models["tiny-a"]["in_flight"] >= 1
+        for bg in bgs:
+            bg.join()
+            bg.assert_ok("request after the reload")
+    finally:
+        os.remove(preset)
+
+
+def test_router_pool_waits_without_replicas():
+    """with every replica unloaded a request waits, and runs once one is loaded"""
+    preset = _write_pool_preset("test_pool_wait.ini", shared="parallel = 2")
+    try:
+        _start_pool_router(preset)
+        res = server.make_request("POST", "/models/unload?wait=1", data={"model": "tiny"})
+        assert res.status_code == 200
+        models = _models()
+        assert all(models[r]["status"]["value"] == "unloaded" and models[r]["held"] for r in POOL_REPLICAS)
+        assert models["tiny"]["status"]["value"] == "unloaded"
+
+        waiting = _Bg(_completion).start()
+        time.sleep(1.5)
+        assert waiting.result is None and waiting.error is None
+        assert _models()["tiny"]["pool"]["queued"] == 1
+
+        # requests that take no slot never start a replica: they are refused while none is loaded
+        for method, path, data in [
+            ("GET", "/props?model=tiny", None),
+            ("GET", "/metrics?model=tiny", None),
+            ("POST", "/tokenize", {"model": "tiny", "content": "hello"}),
+        ]:
+            res = server.make_request(method, path, data=data)
+            assert res.status_code == 503, (path, res.body)
+        assert all(_models()[r]["status"]["value"] == "unloaded" for r in POOL_REPLICAS)
+
+        res = server.make_request("POST", "/models/load", data={"model": "tiny-b"})
+        assert res.status_code == 200
+        waiting.join(timeout=120)
+        waiting.assert_ok("the request that waited for a replica")
+        assert _models()["tiny-a"]["status"]["value"] == "unloaded"
+
+        # a pool name loads what is not running
+        res = server.make_request("POST", "/models/load", data={"model": "tiny"})
+        assert res.status_code == 200
+        _wait_pool(lambda m: all(m[r]["slots"] == 2 for r in POOL_REPLICAS))
+        res = server.make_request("POST", "/models/load", data={"model": "tiny"})
+        assert res.status_code == 400
+    finally:
+        os.remove(preset)
+
+
+def test_router_pool_crash_restart():
+    """a replica that dies is started again, unless it was being unloaded"""
+    preset = _write_pool_preset("test_pool_crash.ini", shared="parallel = 2\ndrain-timeout = 60")
+    try:
+        _start_pool_router(preset)
+        entry = _models()["tiny-a"]
+        port = _replica_port(entry)
+        pids = _replica_pids(port)
+        assert pids
+        for pid in pids:
+            os.kill(pid, signal.SIGKILL)
+        _wait_pool(lambda m: m["tiny-a"]["status"]["value"] == "unloaded", timeout=30)
+        models = _wait_pool(lambda m: m["tiny-a"]["slots"] == 2, timeout=120)
+        new_pids = _replica_pids(_replica_port(models["tiny-a"]))
+        assert new_pids and not set(new_pids) & set(pids)
+        assert _completion().status_code == 200
+
+        # killed while draining: the unload stands, no restart
+        inflight = _Bg(_completion).start()
+        time.sleep(0.5)
+        assert _models()["tiny-a"]["in_flight"] == 1
+        assert server.make_request("POST", "/models/unload", data={"model": "tiny-a"}).status_code == 200
+        for pid in _replica_pids(_replica_port(_models()["tiny-a"])):
+            os.kill(pid, signal.SIGKILL)
+        _wait_pool(lambda m: m["tiny-a"]["status"]["value"] == "unloaded", timeout=30)
+        time.sleep(5)  # the first backoff is 1 s, a load takes 2 s more
+        models = _models()
+        assert models["tiny-a"]["status"]["value"] == "unloaded" and models["tiny-a"]["held"] is True
+        inflight.join()
+    finally:
+        os.remove(preset)
+
+
+def test_router_pool_metrics():
+    """GET /metrics serves the pool series and the replicas' own, relabeled; ?model= proxies one child"""
+    preset = _write_pool_preset("test_pool_metrics.ini", shared="parallel = 2")
+    try:
+        _start_pool_router(preset)
+        assert _completion().status_code == 200
+        res = server.make_request("GET", "/metrics")
+        assert res.status_code == 200
+        text = res.body
+        for r in POOL_REPLICAS:
+            assert _metric_value(text, f'llamacpp:pool_replica_slots{{pool="tiny",replica="{r}"}}') == 2
+            assert _metric_value(text, f'llamacpp:pool_replica_ready{{pool="tiny",replica="{r}"}}') == 1
+            assert _metric_value(text, f'llamacpp:pool_replica_draining{{pool="tiny",replica="{r}"}}') == 0
+            assert _metric_value(text, f'llamacpp:pool_replica_in_flight{{pool="tiny",replica="{r}"}}') == 0
+            assert _metric_value(text, f'llamacpp:pool_replica_scrape_errors_total{{replica="{r}"}}') == 0
+            assert f'llamacpp:prompt_tokens_total{{replica="{r}"}} ' in text
+        assert _metric_value(text, 'llamacpp:pool_requests_queued{pool="tiny"}') == 0
+        assert _metric_value(text, 'llamacpp:pool_dispatched_total{pool="tiny"}') == 1
+        assert _metric_value(text, 'llamacpp:pool_dispatch_total{pool="tiny",replica="tiny-a",reason="free"}') == 1
+        assert _metric_value(text, 'llamacpp:pool_queue_wait_seconds_total{pool="tiny"}') >= 0
+        assert text.count("# TYPE llamacpp:prompt_tokens_total ") == 1
+        assert text.count("# HELP llamacpp:prompt_tokens_total ") == 1
+
+        child = server.make_request("GET", "/metrics?model=tiny-a").body
+        assert "llamacpp:prompt_tokens_total " in child and "replica=" not in child
+
+        # a replica that is down is not scraped
+        server.make_request("POST", "/models/unload?wait=1", data={"model": "tiny-b"})
+        text = server.make_request("GET", "/metrics").body
+        assert 'llamacpp:prompt_tokens_total{replica="tiny-b"}' not in text
+        assert _metric_value(text, 'llamacpp:pool_replica_ready{pool="tiny",replica="tiny-b"}') == 0
+    finally:
+        os.remove(preset)
+
+
+def test_router_child_env_and_drain_timeout_on_plain_model():
+    """child-env reaches the child, router-owned keys do not, and drain-timeout holds a plain model's unload"""
+    preset = os.path.join(TMP_DIR, "test_child_env.ini")
+    with open(preset, "w") as f:
+        f.write(
+            f"[env-child]\nhf-repo = {POOL_MODEL}\n"
+            "child-env = LLAMA_ARG_ENDPOINT_PROPS=1;LLAMA_API_KEY=secret;BROKEN\n"
+            "drain-timeout = 60\n"
+            f"\n[plain-child]\nhf-repo = {POOL_MODEL}\n"
+        )
+    try:
+        server.models_preset = preset
+        server.start()
+        _load_model_and_wait("env-child", timeout=120)
+        _load_model_and_wait("plain-child", timeout=120)
+        res = server.make_request("GET", "/props?model=env-child")
+        assert res.status_code == 200 and res.body["endpoint_props"] is True  # LLAMA_API_KEY did not make it: no 401
+        res = server.make_request("GET", "/props?model=plain-child")
+        assert res.status_code == 200 and res.body["endpoint_props"] is False
+
+        inflight = _Bg(lambda: _completion("env-child")).start()
+        time.sleep(0.5)
+        assert server.make_request("POST", "/models/unload", data={"model": "env-child"}).status_code == 200
+        inflight.join()
+        inflight.assert_ok("the request in flight during the drain")
+        _wait_for_model_status("env-child", {"unloaded"})
+    finally:
+        os.remove(preset)
+
+
+def test_router_child_launcher():
+    """the child starts through the launcher with the child environment; a launcher that is not executable is ignored"""
+    marker = os.path.join(TMP_DIR, "launcher_marker.txt")
+    launcher = os.path.join(TMP_DIR, "launcher.sh")
+    preset = os.path.join(TMP_DIR, "test_launcher.ini")
+    with open(launcher, "w") as f:
+        f.write(f'#!/bin/sh\necho "$LAUNCH_MARK" > "{marker}"\nexec "$@"\n')
+    os.chmod(launcher, 0o755)
+    if os.path.exists(marker):
+        os.remove(marker)
+    with open(preset, "w") as f:
+        f.write(
+            f"[launched]\nhf-repo = {POOL_MODEL}\nchild-launcher = {launcher}\nchild-env = LAUNCH_MARK=through-launcher\n"
+            f"\n[not-launched]\nhf-repo = {POOL_MODEL}\nchild-launcher = /nonexistent/launcher\n"
+        )
+    try:
+        server.models_preset = preset
+        server.start()
+        _load_model_and_wait("launched", timeout=120)
+        with open(marker) as f:
+            assert f.read().strip() == "through-launcher"
+        assert _models()["launched"]["status"]["args"][0] == launcher
+        assert _completion("launched").status_code == 200
+
+        _load_model_and_wait("not-launched", timeout=120)
+        assert _models()["not-launched"]["status"]["args"][0] != "/nonexistent/launcher"
+        assert _completion("not-launched").status_code == 200
+    finally:
+        for path in (marker, launcher, preset):
+            if os.path.exists(path):
+                os.remove(path)
+
+
+def _free_port() -> int:
+    import socket
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def test_router_preset_port():
+    """a port in a preset is the port of its child; the router's port and a running instance's port are refused"""
+    port = _free_port()
+    preset = os.path.join(TMP_DIR, "test_preset_port.ini")
+    with open(preset, "w") as f:
+        f.write(
+            f"[fixed]\nhf-repo = {POOL_MODEL}\nport = {port}\n"
+            f"\n[same-port]\nhf-repo = {POOL_MODEL}\nport = {port}\n"
+            f"\n[router-port]\nhf-repo = {POOL_MODEL}\nport = {server.server_port}\n"
+        )
+    try:
+        server.models_preset = preset
+        server.start()
+        _load_model_and_wait("fixed", timeout=120)
+        args = _models()["fixed"]["status"]["args"]
+        assert args[args.index("--port") + 1] == str(port)
+        assert requests.get(f"http://127.0.0.1:{port}/health").status_code == 200
+        assert _completion("fixed").status_code == 200
+
+        res = server.make_request("POST", "/models/load", data={"model": "same-port"})
+        assert res.status_code == 400 and "in use" in json.dumps(res.body) and "fixed" in json.dumps(res.body)
+        assert _get_model_status("same-port") == "unloaded"
+        res = server.make_request("POST", "/models/load", data={"model": "router-port"})
+        assert res.status_code == 400 and "router" in json.dumps(res.body)
+        assert _get_model_status("router-port") == "unloaded"
+
+        # once the first one is gone the port is free again
+        server.make_request("POST", "/models/unload?wait=1", data={"model": "fixed"})
+        _load_model_and_wait("same-port", timeout=120)
+        assert _completion("same-port").status_code == 200
+    finally:
+        os.remove(preset)
+
+
+def test_router_pool_held_replica_not_reloaded_by_requests():
+    """a request that waits for a draining replica does not start it again once the drain ended"""
+    preset = _write_pool_preset("test_pool_held.ini", shared="parallel = 2\ndrain-timeout = 60")
+    try:
+        _start_pool_router(preset)
+        inflight = _Bg(_completion).start()  # lands on tiny-a
+        time.sleep(0.5)
+        assert server.make_request("POST", "/models/unload", data={"model": "tiny-a"}).status_code == 200
+        # addressed by its own name the request waits for the drain, then must find the replica held
+        getter = _Bg(lambda: server.make_request("GET", "/props?model=tiny-a")).start()
+        inflight.join()
+        inflight.assert_ok("the request in flight during the unload")
+        getter.join()
+        assert getter.result is not None and getter.result.status_code == 400, getter.result and getter.result.body
+        assert "held" in json.dumps(getter.result.body)
+        _wait_pool(lambda m: m["tiny-a"]["status"]["value"] == "unloaded")
+        time.sleep(3)
+        models = _models()
+        assert models["tiny-a"]["status"]["value"] == "unloaded" and models["tiny-a"]["held"] is True
+
+        # an explicit load is what releases the hold
+        assert server.make_request("POST", "/models/load", data={"model": "tiny-a"}).status_code == 200
+        models = _wait_pool(lambda m: m["tiny-a"]["slots"] == 2)
+        assert models["tiny-a"]["held"] is False
+    finally:
+        os.remove(preset)
+
+
+def test_router_pool_slotless_routes_take_no_lease():
+    """tokenize, control and agent-plan do not queue behind generations of a saturated pool"""
+    preset = _write_pool_preset("test_pool_slotless.ini", shared="parallel = 2")
+    try:
+        _start_pool_router(preset)
+        bgs = [_Bg(_completion).start() for _ in range(4)]
+        time.sleep(0.5)
+        assert _models()["tiny"]["pool"]["slots_busy"] == 4
+
+        agent_plan = _Bg(lambda: server.make_request("POST", "/agent-plan", data={"model": "tiny", "session": "s1", "agents": [{"agent": "a", "rank": 1}]})).start()
+        tokenize = _Bg(lambda: server.make_request("POST", "/tokenize", data={"model": "tiny", "content": "hello"})).start()
+        control = _Bg(lambda: server.make_request("POST", "/v1/chat/completions/control", data={"model": "tiny", "id": "none", "action": "reasoning_end"})).start()
+        time.sleep(0.2)  # the generations stay in flight for 2 s of fake timing
+        pool = _models()["tiny"]["pool"]
+        assert pool["queued"] == 0 and pool["slots_busy"] == 4
+        agent_plan.join()
+        agent_plan.assert_ok("agent plan")
+        tokenize.join()
+        tokenize.assert_ok("tokenize")
+        control.join()
+        assert control.result is not None and control.result.status_code != 503
+        for i, bg in enumerate(bgs):
+            bg.join()
+            bg.assert_ok(f"request {i}")
+    finally:
+        os.remove(preset)
+
+
+def test_router_pool_api_prefix_keeps_leases():
+    """with --api-prefix a generation still takes a slot, a tokenize still takes none"""
+    preset = _write_pool_preset("test_pool_prefix.ini", shared="parallel = 2")
+    try:
+        server.api_prefix = "/pfx"
+        _start_pool_router(preset)
+        bgs = [_Bg(_completion).start() for _ in range(4)]
+        time.sleep(0.3)
+        bgs.append(_Bg(_completion).start())
+        time.sleep(0.7)
+        pool = _models()["tiny"]["pool"]
+        assert pool["slots_busy"] == 4 and pool["queued"] == 1
+        # no lease: it neither queues nor counts against the slots
+        tokenize = _Bg(lambda: server.make_request("POST", "/tokenize", data={"model": "tiny", "content": "hello"})).start()
+        time.sleep(0.5)
+        pool = _models()["tiny"]["pool"]
+        assert pool["slots_busy"] == 4 and pool["queued"] == 1
+        tokenize.join()
+        tokenize.assert_ok("tokenize")
+        for i, bg in enumerate(bgs):
+            bg.join()
+            bg.assert_ok(f"request {i}")
+        # /v1/models lists the pool and hides the replicas under the prefix too
+        res = server.make_request("GET", "/v1/models")
+        ids = {item["id"] for item in res.body["data"]}
+        assert "tiny" in ids and not (set(POOL_REPLICAS) & ids)
+    finally:
+        os.remove(preset)
+
+
+def test_router_pool_priority():
+    """among equally free replicas the one with the lower pool-priority goes first"""
+    preset = _write_pool_preset("test_pool_priority.ini", replicas={"tiny-a": "pool-priority = 5", "tiny-b": "pool-priority = 1"}, shared="parallel = 2")
+    try:
+        _start_pool_router(preset)
+        assert _models()["tiny-b"]["priority"] == 1 and _models()["tiny-a"]["priority"] == 5
+        assert _completion().status_code == 200
+        text = server.make_request("GET", "/metrics").body
+        assert _metric_value(text, 'llamacpp:pool_dispatch_total{pool="tiny",replica="tiny-b",reason="free"}') == 1
+        assert _metric_value(text, 'llamacpp:pool_dispatch_total{pool="tiny",replica="tiny-a",reason="free"}') == 0
+    finally:
+        os.remove(preset)

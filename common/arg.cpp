@@ -3926,6 +3926,20 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MODELS_AUTOLOAD"));
     add_opt(common_arg(
+        {"--pool-affinity-wait"}, "MS",
+        string_format("for router server, the longest a request of a replica pool waits for the replica that served its session last before it takes a free slot on another one (default: %d, 0 = take any free slot at once)", params.pool_affinity_wait_ms),
+        [](common_params & params, int value) {
+            params.pool_affinity_wait_ms = std::max(0, value);
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_POOL_AFFINITY_WAIT"));
+    add_opt(common_arg(
+        {"--pool-prefill-tps"}, "N",
+        string_format("for router server, prompt tokens per second a replica processes; when > 0 a request waits for its session's replica only as long as re-processing its prompt elsewhere would take, up to --pool-affinity-wait (default: %.0f, 0 = always the full wait)", params.pool_prefill_tps),
+        [](common_params & params, const std::string & value) {
+            params.pool_prefill_tps = std::max(0.0, std::stod(value));
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_POOL_PREFILL_TPS"));
+    add_opt(common_arg(
         {"--jinja"},
         {"--no-jinja"},
         string_format("whether to use jinja template engine for chat (default: %s)", params.use_jinja ? "enabled" : "disabled"),
@@ -5099,6 +5113,36 @@ void common_params_add_preset_options(std::vector<common_arg> & args) {
         "in server router mode, hide a cached model from the model list when this preset resolves to the same model file",
         [](common_params &, const std::string &) { /* unused */ }
     ).set_env(COMMON_ARG_PRESET_DEDUP_CACHE_MODELS).set_preset_only());
+
+    args.push_back(common_arg(
+        {"pool"}, "NAME",
+        "in server router mode, this preset is a replica of the pool NAME: requests for NAME or an alias of a replica are spread over the replicas",
+        [](common_params &, const std::string &) { /* unused */ }
+    ).set_env(COMMON_ARG_PRESET_POOL).set_preset_only());
+
+    args.push_back(common_arg(
+        {"pool-priority"}, "N",
+        "in server router mode, among replicas of a pool that are equally free, the lower N is chosen first (default: 0)",
+        [](common_params &, int) { /* unused */ }
+    ).set_env(COMMON_ARG_PRESET_POOL_PRIORITY).set_preset_only());
+
+    args.push_back(common_arg(
+        {"child-env"}, "KEY=VALUE[;KEY=VALUE...]",
+        "in server router mode, extra environment variables of this preset's child process",
+        [](common_params &, const std::string &) { /* unused */ }
+    ).set_env(COMMON_ARG_PRESET_CHILD_ENV).set_preset_only());
+
+    args.push_back(common_arg(
+        {"child-launcher"}, "PATH",
+        "in server router mode, spawn this preset's child as `PATH <llama-server> <args...>` (an executable that finally execs its arguments)",
+        [](common_params &, const std::string &) { /* unused */ }
+    ).set_env(COMMON_ARG_PRESET_CHILD_LAUNCHER).set_preset_only());
+
+    args.push_back(common_arg(
+        {"drain-timeout"}, "SECONDS",
+        "in server router mode, on unload wait up to this many seconds for the in-flight requests of this instance before stopping it (default: 0 = stop at once)",
+        [](common_params &, int) { /* unused */ }
+    ).set_env(COMMON_ARG_PRESET_DRAIN_TIMEOUT).set_preset_only());
 
     // args.push_back(common_arg(
     //     {"pin"},

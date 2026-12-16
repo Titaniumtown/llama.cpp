@@ -769,6 +769,8 @@ struct common_params {
     int models_max = 4;                 // maximum number of models to load simultaneously
     int models_memory_margin = 0;       // MiB of device memory to keep free when loading models (0 = no memory accounting)
     bool models_autoload = true;        // automatically load models when requested via the router server
+    int  pool_affinity_wait_ms = 30000; // router: the longest a pooled request waits for the replica that served its session last
+    double pool_prefill_tps    = 0;     // router: prompt tokens/s of a replica; > 0 scales that wait with the prompt
     std::string models_preset_hf = "";  // show a warning about remote presets on router loaded (if not empty)
     std::string service_sock     = "";  // router: UNIX socket of the service API, empty = disabled
 

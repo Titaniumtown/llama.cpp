@@ -290,6 +290,62 @@ static void init_tensor_kq_mask_sparse(ggml_tensor * tensor, int64_t n_kv_max) {
     ggml_backend_tensor_set(tensor, data_f16.data(), 0, data_f16.size()*sizeof(ggml_fp16_t));
 }
 
+// a QSA selection: per row n_sel cells in blocks of 4 plus the last 3 cells (the incomplete block), 0 where kept and
+// -inf elsewhere; every third 256-cell tile holds no block, so whole tiles and 16-cell groups of a row set are dead
+static void init_tensor_kq_mask_qsa(ggml_tensor * tensor, int64_t n_sel) {
+    GGML_ASSERT(tensor->type == GGML_TYPE_F16);
+
+    const int64_t ne0 = tensor->ne[0];
+    std::vector<int64_t> blocks;
+    for (int64_t b = 0; b < ne0/4; ++b) {
+        if ((4*b/256) % 3 != 1) {
+            blocks.push_back(b);
+        }
+    }
+    GGML_ASSERT(n_sel % 4 == 0 && n_sel/4 <= (int64_t) blocks.size());
+
+    std::vector<float> data_f32(ggml_nelements(tensor), -INFINITY);
+    std::mt19937 gen(0x5A17);
+    for (int64_t row = 0; row < ggml_nrows(tensor); ++row) {
+        std::shuffle(blocks.begin(), blocks.end(), gen);
+        for (int64_t i = 0; i < n_sel/4; ++i) {
+            std::fill_n(data_f32.begin() + row*ne0 + 4*blocks[i], 4, 0.0f);
+        }
+        std::fill_n(data_f32.begin() + row*ne0 + ne0 - 3, 3, 0.0f);
+    }
+
+    std::vector<ggml_fp16_t> data_f16(data_f32.size());
+    ggml_fp32_to_fp16_row(data_f32.data(), data_f16.data(), data_f16.size());
+    ggml_backend_tensor_set(tensor, data_f16.data(), 0, data_f16.size()*sizeof(ggml_fp16_t));
+}
+
+// per row 9 cells: pairs across a 16-cell group boundary, a 256-cell tile boundary and a 2048-cell boundary, then the
+// 3 tail cells; every other cell is -inf. pins 2: the last row sees no cell. pins 3: the first row's cells hold
+// -65504, finite, so they count
+static void init_tensor_kq_mask_pins(ggml_tensor * tensor, int pins) {
+    GGML_ASSERT(tensor->type == GGML_TYPE_F16);
+
+    const int64_t ne0   = tensor->ne[0];
+    const int64_t nrows = ggml_nrows(tensor);
+    std::vector<float> data_f32(ggml_nelements(tensor), -INFINITY);
+    for (int64_t row = 0; row < nrows; ++row) {
+        if (pins == 2 && row == nrows - 1) {
+            continue;
+        }
+        const int64_t g = 256*(3 + 2*row) + 16*(5 + row);
+        const int64_t t = 256*(17 + row);
+        const int64_t c = 2048*(1 + row % 3);
+        GGML_ASSERT(std::max(t, c) < ne0 - 3);
+        for (int64_t i : {g - 1, g, t - 1, t, c - 1, c, ne0 - 3, ne0 - 2, ne0 - 1}) {
+            data_f32[row*ne0 + i] = pins == 3 && row == 0 ? -65504.0f : 0.0f;
+        }
+    }
+
+    std::vector<ggml_fp16_t> data_f16(data_f32.size());
+    ggml_fp32_to_fp16_row(data_f32.data(), data_f16.data(), data_f16.size());
+    ggml_backend_tensor_set(tensor, data_f16.data(), 0, data_f16.size()*sizeof(ggml_fp16_t));
+}
+
 // generate a lower triangular matrix
 static void init_tensor_tril(ggml_tensor * tensor, float min = -1.0f, float max = 1.0f) {
     GGML_ASSERT(tensor->type == GGML_TYPE_F32);
@@ -12703,9 +12759,12 @@ struct test_fa_kv_cache : public test_case {
     const int64_t   ns;   // streams
     const ggml_type type_K;
     const ggml_type type_V;
+    const int64_t   n_sel; // cells of a QSA selection mask, 0 for a dense mask
+    const int       pins;  // init_tensor_kq_mask_pins variant, 0 for none
 
     std::string vars() override {
-        return VARS_TO_STR8(hs, nh, gqa, n_kv, nq, ns, type_K, type_V);
+        return VARS_TO_STR8(hs, nh, gqa, n_kv, nq, ns, type_K, type_V) + (n_sel ? "," + VAR_TO_STR(n_sel) : std::string()) +
+               (pins ? "," + VAR_TO_STR(pins) : std::string());
     }
 
     std::string op_desc(ggml_tensor * t) override {
@@ -12720,8 +12779,8 @@ struct test_fa_kv_cache : public test_case {
     }
 
     test_fa_kv_cache(int64_t hs, int64_t nh, int64_t gqa, int64_t n_kv, int64_t nq, int64_t ns,
-                     ggml_type type_K, ggml_type type_V)
-        : hs(hs), nh(nh), gqa(gqa), n_kv(n_kv), nq(nq), ns(ns), type_K(type_K), type_V(type_V) {}
+                     ggml_type type_K, ggml_type type_V, int64_t n_sel = 0, int pins = 0)
+        : hs(hs), nh(nh), gqa(gqa), n_kv(n_kv), nq(nq), ns(ns), type_K(type_K), type_V(type_V), n_sel(n_sel), pins(pins) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hs, nq, nh*gqa, ns);
@@ -12748,6 +12807,12 @@ struct test_fa_kv_cache : public test_case {
 
         ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f/sqrtf(hs), 0.0f, 0.0f);
         ggml_prec_set_acc(out, GGML_PREC_F32);
+        if (n_sel) {
+            // as llama sets it for the QSA selection: the n_sel cells plus the 3 tail cells
+            ggml_flash_attn_ext_set_n_kv_max(out, (int32_t) n_sel + 3);
+        } else if (pins) {
+            ggml_flash_attn_ext_set_n_kv_max(out, 9);
+        }
         ggml_set_name(out, "out");
         return out;
     }
@@ -12762,11 +12827,18 @@ struct test_fa_kv_cache : public test_case {
                 for (size_t i = 0; i < r.size(); ++i) { r[i] = (int64_t) i; }
                 ggml_backend_tensor_set(t, r.data(), 0, r.size()*sizeof(int64_t));
             } else if (strcmp(t->name, "m") == 0) {
-                init_tensor_kq_mask(t);
+                if (n_sel) {
+                    init_tensor_kq_mask_qsa(t, n_sel);
+                } else if (pins) {
+                    init_tensor_kq_mask_pins(t, pins);
+                } else {
+                    init_tensor_kq_mask(t);
+                }
             } else if (strcmp(t->name, "q") == 0) {
                 // a peaked softmax: a flat one averages V to ~0 over a deep cache and
-                // would pass a reader that returns garbage
-                init_tensor_uniform(t, -8.0f, 8.0f);
+                // would pass a reader that returns garbage; over 9 pinned cells a flat one
+                // keeps every cell's share of the row large
+                init_tensor_uniform(t, pins ? -0.5f : -8.0f, pins ? 0.5f : 8.0f);
             } else {
                 init_tensor_uniform(t);
             }
@@ -18545,6 +18617,26 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
         test_cases.emplace_back(new test_fa_kv_cache(256, 4, 6, 5000, 5, 1, type_K, type_V));
     }
+    // the same under a QSA selection of 2048 cells, at the QSA model's 2 KV heads x GQA 8: the 3-wide MTP verify and
+    // the 1-wide draft, solo and paired, deep and ending inside a key tile (q4_0 reaches DPAS_R only under
+    // GGML_SYCL_KV_REORDER_Q5_1=1, q8_0 by default)
+    for (auto [type_K, type_V] : std::vector<std::pair<ggml_type, ggml_type>>{
+             { GGML_TYPE_Q4_0, GGML_TYPE_Q4_0 }, { GGML_TYPE_Q8_0, GGML_TYPE_Q8_0 } }) {
+        for (int64_t n_kv : {5000, 98304}) {
+            for (int64_t nq : {1, 3}) {
+                for (int64_t ns : {1, 2}) {
+                    test_cases.emplace_back(new test_fa_kv_cache(256, 2, 8, n_kv, nq, ns, type_K, type_V, 2048));
+                }
+            }
+        }
+        // 9 cells per row at the boundaries of DPAS_R's skip (most of its key splits hold none), so a skip one
+        // group too wide moves the output far
+        for (int64_t nq : {1, 3}) {
+            for (int pins : {1, 2, 3}) {
+                test_cases.emplace_back(new test_fa_kv_cache(256, 2, 8, 8190, nq, 2, type_K, type_V, 0, pins));
+            }
+        }
+    }
 
     // sparse mask with large batch size
     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
@@ -19760,6 +19852,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
             test_cases.emplace_back(new test_fa_kv_cache(256, 4, 6, n_kv, 5, ns, GGML_TYPE_Q5_1, GGML_TYPE_Q4_0));
             test_cases.emplace_back(new test_fa_kv_cache(256, 4, 6, n_kv, 1, ns, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
             test_cases.emplace_back(new test_fa_kv_cache(256, 4, 6, n_kv, 5, ns, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+        }
+    }
+    // the same under a QSA selection of 2048 cells: verify (3) on the q4_0 cache, draft (1) on the q8_0 cache
+    for (int64_t n_kv : {32768, 98304, 196608}) {
+        for (int64_t ns : {1, 2}) {
+            test_cases.emplace_back(new test_fa_kv_cache(256, 2, 8, n_kv, 3, ns, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0, 2048));
+            test_cases.emplace_back(new test_fa_kv_cache(256, 2, 8, n_kv, 1, ns, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 2048));
         }
     }
 

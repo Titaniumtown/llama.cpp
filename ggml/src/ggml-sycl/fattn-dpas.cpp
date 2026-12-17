@@ -1197,7 +1197,8 @@ static inline void fa_r_pf2d(const char * base, const int pitch, const int h, co
 
 // One work-group = one KV head x all query rows (R = n_q x GQA <= 32) x one slice of the keys, in tiles of 256
 // keys: sub-group w computes S for keys 16 w .. 16 w + 15 and P V for head dims 16 w .. 16 w + 15.
-template <int KT, int VT, int NRQ, int NRP>
+// SP: the mask keeps at most n_kv_max keys per row (a QSA selection): skip the 16-key groups no row sees.
+template <int KT, int VT, int NRQ, int NRP, bool SP>
 static void fattn_dpas_r_kernel(const fa_dpas_r_params p, const int nkvh, const int ne03, dpct::queue_ptr stream) {
     constexpr int D   = FA_R_D;
     constexpr int TK  = FA_R_TK;
@@ -1216,6 +1217,7 @@ static void fattn_dpas_r_kernel(const fa_dpas_r_params p, const int nkvh, const 
         sycl::local_accessor<float, 1>          sM(sycl::range<1>(RP), cgh);
         sycl::local_accessor<float, 1>          sL(sycl::range<1>(RP), cgh);
         sycl::local_accessor<float, 1>          sA(sycl::range<1>(RP), cgh);
+        sycl::local_accessor<int, 1>            sG(sycl::range<1>(2 * KG), cgh);          // live key groups, 2 tiles
         const sycl::nd_range<3> ndr(sycl::range<3>((size_t) ne03, nkvh, (size_t) p.nsplit * FA_DPAS_WG),
                                     sycl::range<3>(1, 1, FA_DPAS_WG));
         auto kern = [=](sycl::nd_item<3> it) [[sycl::reqd_sub_group_size(16)]] {
@@ -1277,6 +1279,24 @@ static void fattn_dpas_r_kernel(const fa_dpas_r_params p, const int nkvh, const 
             const int    vx      = (int) (kvh * p.nb22 / 4);
             const sycl::half * mrow = p.mask ? (const sycl::half *) (p.mask + (seq % p.ne33) * p.nb33) : nullptr;
 
+            // whether a query row sees one of this sub-group's 16 keys of the tile at tk: keys whose mask is -inf
+            // for every row add exactly 0 to S, P and O, so their work is skipped
+            auto group_live = [&](const int tk) {
+                if constexpr (!SP) {
+                    return true;
+                }
+                const int j  = tk + w * 16 + lane;
+                bool      lv = j < k_end;
+                if (lv) {
+                    lv = false;
+                    for (int c = 0; c < p.ne01; ++c) {
+                        const sycl::half mv = mrow[((int64_t) c * p.nb31) / (int64_t) sizeof(sycl::half) + j];
+                        lv |= sycl::bit_cast<uint16_t>(mv) != 0xFC00u;
+                    }
+                }
+                return sycl::any_of_group(sg, lv);
+            };
+
             // O^T of this sub-group's 16 dims: lane = row, element m = dim
             fa_dpas_float8 o[NRP][2];
 #pragma unroll
@@ -1285,9 +1305,14 @@ static void fattn_dpas_r_kernel(const fa_dpas_r_params p, const int nkvh, const 
                 o[t][1] = 0.0f;
             }
 
-            for (int t0 = k_begin; t0 < k_end; t0 += TK) {
+            bool live = group_live(k_begin);
+            bool live_next;
+            for (int t0 = k_begin, par = 0; t0 < k_end; t0 += TK, par ^= 1, live = live_next) {
+                if (SP && lane == 0) {
+                    sG[par * KG + w] = live;
+                }
                 // S = Q K^T for keys t0 + 16 w + lane
-                {
+                if (live) {
                     const int      j  = t0 + w * 16 + lane;
                     const bool     jv = j < k_end;
                     fa_dpas_float8 s[NRQ];
@@ -1329,11 +1354,15 @@ static void fattn_dpas_r_kernel(const fa_dpas_r_params p, const int nkvh, const 
                         }
                     }
                     GGML_UNUSED(mh);
+                    // the next tile's liveness, read while the K loads are in flight
+                    live_next = group_live(t0 + TK);
                     // and this sub-group's K and V rows of the next tile into the caches: per call at 98304 keys
                     // that is -3% (one stream) and -4% (two) on the 32-row verify, +13..23% on the 8-row draft
                     if constexpr (NRQ > 1) {
-                        fa_r_pf2d(kb, (int) p.nb11, p.k_lim, kx, t0 + TK + w * 16, NKD);
-                        fa_r_pf2d(vb, (int) p.nb21, p.k_lim, vx, t0 + TK + w * 16, VT == FA_R_Q8_0 ? 68 : 36);
+                        if (live_next) {
+                            fa_r_pf2d(kb, (int) p.nb11, p.k_lim, kx, t0 + TK + w * 16, NKD);
+                            fa_r_pf2d(vb, (int) p.nb21, p.k_lim, vx, t0 + TK + w * 16, VT == FA_R_Q8_0 ? 68 : 36);
+                        }
                     }
 #pragma unroll
                     for (int blk = 0; blk < D / 32; ++blk) {
@@ -1380,8 +1409,19 @@ static void fattn_dpas_r_kernel(const fa_dpas_r_params p, const int nkvh, const 
                             }
                         }
                     }
+                } else {
+                    live_next = group_live(t0 + TK);
                 }
                 it.barrier(sycl::access::fence_space::local_space);
+
+                // a tile no row sees leaves M, L and O as they are
+                uint32_t gm = (1u << KG) - 1;
+                if constexpr (SP) {
+                    gm = sycl::reduce_over_group(sg, sG[par * KG + lane] ? 1u << lane : 0u, sycl::bit_or<uint32_t>());
+                    if (gm == 0) {
+                        continue;
+                    }
+                }
 
                 // online softmax per row -> P
                 for (int r = w; r < R; r += FA_DPAS_NSG) {
@@ -1389,7 +1429,7 @@ static void fattn_dpas_r_kernel(const fa_dpas_r_params p, const int nkvh, const 
                     float mt = -INFINITY;
 #pragma unroll
                     for (int i = 0; i < KG; ++i) {
-                        sv[i] = sS[r * TK + i * 16 + lane];
+                        sv[i] = (gm >> i) & 1u ? sS[r * TK + i * 16 + lane] : -INFINITY;
                         mt    = sycl::fmax(mt, sv[i]);
                     }
                     mt = sycl::reduce_over_group(sg, mt, sycl::maximum<float>());
@@ -1424,6 +1464,9 @@ static void fattn_dpas_r_kernel(const fa_dpas_r_params p, const int nkvh, const 
                 constexpr int VS = VT == FA_R_Q8_0 ? 64 : 32;
 #pragma unroll 2
                 for (int kg = 0; kg < KG; ++kg) {
+                    if (!((gm >> kg) & 1u)) {
+                        continue;
+                    }
                     uint32_t  qv[VW];
                     const int y = t0 + kg * 16;
                     if constexpr (VW == 4) {
@@ -1556,7 +1599,11 @@ static void fattn_dpas_r_case(ggml_backend_sycl_context & ctx, ggml_tensor * dst
     p.meta  = meta.get();
 
     dpct::queue_ptr stream = ctx.stream();
-    fattn_dpas_r_kernel<KT, VT, NRQ, NRP>(p, nkvh, ne03, stream);
+    if (p.mask && ggml_get_op_params_i32(dst, 4) > 0) {
+        fattn_dpas_r_kernel<KT, VT, NRQ, NRP, true>(p, nkvh, ne03, stream);
+    } else {
+        fattn_dpas_r_kernel<KT, VT, NRQ, NRP, false>(p, nkvh, ne03, stream);
+    }
 
     static const int combine_unroll_env = ggml_sycl_get_env("GGML_SYCL_FA_COMBINE_UNROLL", 4);
     const int        combine_unroll     = combine_unroll_env;

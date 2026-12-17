@@ -320,6 +320,49 @@ bool ggml_sycl_can_fuse(const ggml_cgraph * cgraph, int node_idx, std::initializ
                                                    cgraph->nodes[node_idx + 2]);
     }
 
+    // scale -> [view of a row range] -> silu: the scaled rows stay stored when the view is not their only reader
+    const bool scale_silu = (ops.size() == 2 || ops.size() == 3) && ops.begin()[0] == GGML_OP_SCALE &&
+                            ops.begin()[ops.size() - 1] == GGML_OP_UNARY &&
+                            (ops.size() == 2 || ops.begin()[1] == GGML_OP_VIEW);
+    if (scale_silu) {
+        const bool view = ops.size() == 3;
+        if (view ? !ggml_can_fuse_subgraph(cgraph, node_idx, ops, { node_idx, node_idx + 2 })
+                 : !ggml_can_fuse_subgraph(cgraph, node_idx, ops, { node_idx + 1 })) {
+            return false;
+        }
+        const ggml_tensor * scale = cgraph->nodes[node_idx];
+        const ggml_tensor * silu  = cgraph->nodes[node_idx + ops.size() - 1];
+        const ggml_tensor * x     = scale->src[0];
+        if (ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU || x->type != GGML_TYPE_F32 ||
+            scale->type != GGML_TYPE_F32 || silu->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) ||
+            !ggml_is_contiguous(scale) || !ggml_is_contiguous(silu) || !ggml_are_same_shape(x, scale)) {
+            return false;
+        }
+        if (view) {
+            // the silu takes columns [off, off + ne0) of every scaled row
+            const ggml_tensor * v = cgraph->nodes[node_idx + 1];
+            if (v->view_src != scale || silu->src[0] != v || scale->ne[2] != 1 || scale->ne[3] != 1 ||
+                v->ne[1] != scale->ne[1] || v->ne[2] != 1 || v->ne[3] != 1 || v->nb[0] != sizeof(float) ||
+                v->nb[1] != scale->nb[1] || v->view_offs % sizeof(float) != 0 ||
+                (int64_t) (v->view_offs / sizeof(float)) + v->ne[0] > scale->ne[0]) {
+                return false;
+            }
+        } else if (silu->src[0] != scale) {
+            return false;
+        }
+        // a work-item writes each output at the index it read x from, except the silu rows of a view: those must
+        // not alias x
+        const auto overlap = [](const ggml_tensor * a, const ggml_tensor * b) {
+            const char * a0 = (const char *) a->data;
+            const char * b0 = (const char *) b->data;
+            return a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
+        };
+        if (!view) {
+            return silu->data == x->data || !overlap(silu, x);
+        }
+        return !overlap(silu, x) && (scale->data == x->data || !overlap(scale, x));
+    }
+
     // sigmoid -> scale -> hc_post: qwen4exp's hc_combine weights 2*sigmoid(inject), computed in the hc_post kernel
     if (ops.size() == 3 && ops.begin()[0] == GGML_OP_UNARY && ops.begin()[1] == GGML_OP_SCALE &&
         ops.begin()[2] == GGML_OP_DSV4_HC_POST) {

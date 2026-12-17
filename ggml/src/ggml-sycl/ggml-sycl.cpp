@@ -4294,6 +4294,44 @@ if (ggml_is_contiguous(src0)) {
     SYCL_CHECK(0);
 }
 
+// SCALE -> SILU of a row range of the scaled rows: the hyper-connection mix scales its merged down projection,
+// whose first rows go through SiLU and whose last rows stay live as the combine weights.
+static void scale_silu_f32_sycl(const float * x, float * scaled, float * act, const float scale, const float bias,
+                                const int64_t ne0, const int64_t nrows, const int64_t act_off, const int64_t act_ne0,
+                                dpct::queue_ptr stream) {
+    constexpr int wg_size   = 64;
+    const size_t  ncols_pad = (size_t) ((ne0 + wg_size - 1) / wg_size) * wg_size;
+    stream->parallel_for(
+        sycl::nd_range<2>(sycl::range<2>((size_t) nrows, ncols_pad), sycl::range<2>(1, wg_size)),
+        [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+            const int64_t row = it.get_global_id(0);
+            const int64_t i0  = it.get_global_id(1);
+            if (i0 >= ne0) {
+                return;
+            }
+            const float v = scale * x[row * ne0 + i0] + bias;
+            if (scaled != nullptr) {
+                scaled[row * ne0 + i0] = v;
+            }
+            const int64_t j = i0 - act_off;
+            if (j >= 0 && j < act_ne0) {
+                act[row * act_ne0 + j] = op_silu(v);
+            }
+        });
+}
+
+static void ggml_sycl_op_scale_silu_fused(ggml_backend_sycl_context & ctx, ggml_tensor * scale_node,
+                                          ggml_tensor * silu) {
+    scope_op_debug_print scope_dbg_print(__func__, silu, /*num_src=*/1, " : fused with SCALE");
+    const ggml_tensor * act_src = silu->src[0];
+    // the SiLU reading the whole SCALE output is its only reader, so the scaled rows need no store
+    const bool whole = act_src == scale_node;
+    scale_silu_f32_sycl((const float *) scale_node->src[0]->data, whole ? nullptr : (float *) scale_node->data,
+                        (float *) silu->data, ggml_get_op_params_f32(scale_node, 0),
+                        ggml_get_op_params_f32(scale_node, 1), scale_node->ne[0], ggml_nrows(scale_node),
+                        whole ? 0 : (int64_t) (act_src->view_offs / sizeof(float)), silu->ne[0], ctx.stream());
+}
+
 static void ggml_sycl_set_peer_access(const int n_tokens, [[maybe_unused]] int main_device) {
     static bool peer_access_enabled = false;
 
@@ -10550,6 +10588,15 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
                 }
                 continue;
             }
+        }
+        if (node->op == GGML_OP_SCALE &&
+            (ggml_sycl_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY }, { GGML_UNARY_OP_SILU }) ||
+             ggml_sycl_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_VIEW, GGML_OP_UNARY }, { GGML_UNARY_OP_SILU }))) {
+            const int span = cgraph->nodes[i + 1]->op == GGML_OP_UNARY ? 2 : 3;
+            ggml_sycl_op_scale_silu_fused(*sycl_ctx, node, cgraph->nodes[i + span - 1]);
+            prof.mark(node, cgraph, i, span);
+            i += span - 1;
+            continue;
         }
         if (node->op == GGML_OP_UNARY &&
             ggml_sycl_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID })) {

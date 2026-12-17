@@ -11709,14 +11709,17 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
         case GGML_OP_VIEW:
         case GGML_OP_PERMUTE:
         case GGML_OP_TRANSPOSE:
-        case GGML_OP_ADD:
         case GGML_OP_ADD_ID:
-        case GGML_OP_SUB:
         case GGML_OP_COUNT_EQUAL:
+            return true;
+        case GGML_OP_ADD:
+        case GGML_OP_SUB:
         case GGML_OP_MUL:
         case GGML_OP_DIV:
+            return ggml_sycl_bin_bcast_supports(op->src[0]->type, op->src[1]->type, op->type);
         case GGML_OP_REPEAT:
-            return true;
+            // the dispatch runs repeat as bin_bcast(dst, src0, dst)
+            return ggml_sycl_bin_bcast_supports(op->type, op->src[0]->type, op->type);
         case GGML_OP_PAD_REFLECT_1D:
             return ggml_is_contiguous(op->src[0]) && op-> type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_SQR:

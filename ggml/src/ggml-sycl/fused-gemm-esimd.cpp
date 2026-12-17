@@ -412,33 +412,58 @@ template <int MR> struct grouped_gemm_esimd_a<block_iq3_s, MR> : grouped_gemm_es
         grouped_gemm_esimd::simd<uint32_t, MR>     signs;  // the sub-block's 32 sign bits
         grouped_gemm_esimd::simd<float, MR>        d;
     };
-    // d and the scale bytes are a block's, kept over its k steps; the sign dword and the qh byte of
-    // a k step are a 2D load each at that step's column, so no register is picked by a runtime index
+    // d, the scales, the 8 qh bytes and (SoA) the 8 sign dwords are a block's, kept over its 8 k steps: a
+    // qh and a sign load of 4 bytes a row in every k step cost 27% of a k = 2048 MoE prefill call
     struct sb_t {
         grouped_gemm_esimd::simd<float, MR>    d;
         grouped_gemm_esimd::simd<uint32_t, MR> sc;  // the 4 scale bytes
+        grouped_gemm_esimd::simd<uint32_t, MR> qh0;
+        grouped_gemm_esimd::simd<uint32_t, MR> qh1;
+        grouped_gemm_esimd::simd<uint32_t, MR> sg[8];
     };
 
     static constexpr grouped_gemm_esimd::field QS = fld<L::QS>, QH = fld<L::QH>, SG = fld<L::SG>, D = fld<L::D>,
                                                SC = fld<L::SC>;
-    // the SoA qh and signs streams are 2D surfaces: their row pitches must be 16-byte aligned
+    // the SoA signs stream is a 2D surface (the qs stream's pitch is twice its own); qh is gathered
     static bool ok(const int K, const bool aos) {
-        return K % qk == 0 && (aos || ((K / QK_K * 8) % 16 == 0 && K / QK_K * 8 >= 64));
+        return K % qk == 0 && (aos || grouped_gemm_esimd::surface_ok(K / QK_K * 32));
     }
     template <typename Sl> static ESIMD_INLINE void load_sb(sb_t & sb, const Sl & s, const int ib) {
         using namespace grouped_gemm_esimd;
         simd<uint16_t, MR> dh = s.u16(D, ib, 0);
         simd<uint32_t, MR> s0 = s.u16(SC, ib, 0);
         simd<uint32_t, MR> s1 = s.u16(SC, ib, 2);
-        sb.d  = simd<sycl::half, MR>(dh.template bit_cast_view<sycl::half>());
-        sb.sc = s0 | (s1 << 16);
+        sb.d   = simd<sycl::half, MR>(dh.template bit_cast_view<sycl::half>());
+        sb.sc  = s0 | (s1 << 16);
+        sb.qh0 = s.u32(QH, ib, 0);
+        sb.qh1 = s.u32(QH, ib, 4);
+        // SoA only: an AoS row's sign bytes start at 2 mod 4, and shifting 8 dwords of them into place a block
+        // made the k = 512 call 3x slower than sign loads per k step
+        if (!s.aos) {
+            simd<uint32_t, MR * 8> t = s.template rows<8>(SG, ib, 0);
+#pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                sb.sg[w] = t.template select<MR, 8>(w);
+            }
+        }
     }
     template <typename Sl> static ESIMD_INLINE void load(raw & r, sb_t & sb, const Sl & s, const int kb, const int j) {
         using namespace grouped_gemm_esimd;
         const int ib = kb / 8;
         r.q     = s.template rows<2>(QS, ib, 8 * j);
-        r.qh    = (s.template rows<1>(QH, ib, 4 * (j / 4)) >> (8 * (j % 4))) & 0xffu;
-        r.signs = s.template rows<1>(SG, ib, 4 * j);
+        r.qh    = ((j < 4 ? sb.qh0 : sb.qh1) >> (8 * (j % 4))) & 0xffu;
+        if (s.aos) {
+            r.signs = s.template rows<1>(SG, ib, 4 * j);
+        } else {
+            // a uniform pick: a runtime index into sg would send the array to private memory
+            r.signs = sb.sg[0];
+#pragma unroll
+            for (int w = 1; w < 8; ++w) {
+                if (j == w) {
+                    r.signs = sb.sg[w];
+                }
+            }
+        }
         r.d     = sb.d * simd<float, MR>(simd<int32_t, MR>(1 + 2 * ((sb.sc >> (4 * j)) & 0xf)));
     }
 

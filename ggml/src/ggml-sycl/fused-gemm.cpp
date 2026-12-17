@@ -1271,7 +1271,7 @@ static bool fg_grouped_device_run(ggml_type src0_type, bool reordered, const voi
                                    ggml_sycl_grouped_gemm_rows src1, ggml_sycl_grouped_gemm_rows dst,
                                    const int32_t * ids_dev, size_t ids_token_stride, int64_t n_as, int64_t n_ids,
                                    int64_t n_tokens, int64_t M, int64_t K, ggml_sycl_pool & pool,
-                                   dpct::queue_ptr stream) {
+                                   dpct::queue_ptr stream, const void * src0_base2, ggml_sycl_grouped_gemm_rows dst2) {
     if constexpr (S::BN != GGML_SYCL_FG_BN) {
         return false;
     } else {
@@ -1290,6 +1290,7 @@ static bool fg_grouped_device_run(ggml_type src0_type, bool reordered, const voi
         }
         src1.map = rows.get();
         dst.map = rows.get();
+        dst2.map = rows.get();
         ggml_sycl_pool_alloc<typename S::tsb> packed_b(pool, (size_t) K * Npad);
         const ggml_sycl_grouped_gemm_tile * tile_ptr = tiles.get();
         typename S::tsb * packed = packed_b.get();
@@ -1319,11 +1320,14 @@ static bool fg_grouped_device_run(ggml_type src0_type, bool reordered, const voi
             }
         });
         const int64_t groups_m = (M + S::SG_ROWS - 1) / S::SG_ROWS;
-        return fg_visit_type(src0_type, reordered, [&](auto tag) {
-            using T = decltype(tag);
-            grouped_dequant_gemm_launch<S, typename T::type, T::reordered>((const char *) src0_base, expert_stride,
-                tile_ptr, packed, (float *) dst.base, (int) M, Npad, (int) K, max_tiles, groups_m, stream, dst);
-        });
+        auto gemm = [&](const void * base, const ggml_sycl_grouped_gemm_rows & out) {
+            return fg_visit_type(src0_type, reordered, [&](auto tag) {
+                using T = decltype(tag);
+                grouped_dequant_gemm_launch<S, typename T::type, T::reordered>((const char *) base, expert_stride,
+                    tile_ptr, packed, (float *) out.base, (int) M, Npad, (int) K, max_tiles, groups_m, stream, out);
+            });
+        };
+        return gemm(src0_base, dst) && (src0_base2 == nullptr || gemm(src0_base2, dst2));
     }
 }
 
@@ -1365,8 +1369,9 @@ bool ggml_sycl_grouped_dequant_gemm_device(ggml_type src0_type, bool reordered, 
                                            int32_t src1_prec, const ggml_sycl_grouped_gemm_rows & dst,
                                            const int32_t * ids_dev, size_t ids_token_stride, int64_t n_as,
                                            int64_t n_ids, int64_t n_tokens, int64_t M, int64_t K, ggml_sycl_pool & pool,
-                                           dpct::queue_ptr stream) {
-    if (src1.ne1 <= 0 || dst.ne1 <= 0 ||
+                                           dpct::queue_ptr stream, const void * src0_base2,
+                                           const ggml_sycl_grouped_gemm_rows & dst2) {
+    if (src1.ne1 <= 0 || dst.ne1 <= 0 || (src0_base2 && dst2.ne1 <= 0) ||
         !ggml_sycl_grouped_dequant_gemm_device_supported(src0_type, reordered, src1_prec, n_as, n_ids,
                                                         n_tokens, M, K, stream)) {
         return false;
@@ -1375,7 +1380,7 @@ bool ggml_sycl_grouped_dequant_gemm_device(ggml_type src0_type, bool reordered, 
     bool launched = false;
     fg_visit_combo(combo, [&](auto s) {
         launched = fg_grouped_device_run<decltype(s)>(src0_type, reordered, src0_base, expert_stride, src1, dst,
-            ids_dev, ids_token_stride, n_as, n_ids, n_tokens, M, K, pool, stream);
+            ids_dev, ids_token_stride, n_as, n_ids, n_tokens, M, K, pool, stream, src0_base2, dst2);
     });
     return launched;
 }

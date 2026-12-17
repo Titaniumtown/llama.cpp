@@ -1745,6 +1745,63 @@ struct test_dsv4_hc_chain : public test_case {
     }
 };
 
+// SIGMOID -> SCALE -> DSV4_HC_POST where another hc_post operand is the sigmoid or the scale itself:
+// a fused hc_post that never stores them must not take these
+struct test_dsv4_hc_post_gate_reuse : public test_case {
+    const std::string operand;
+
+    test_dsv4_hc_post_gate_reuse(std::string operand) : operand(std::move(operand)) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "DSV4_HC_POST";
+    }
+
+    std::string vars() override { return VARS_TO_STR1(operand); }
+
+    bool run_whole_graph() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        // x is [n_embd, n], the residual [n_embd, hc, n], the weights [hc, n] and comb [hc, hc, n]
+        const bool    x_reused = operand == "x_is_sigmoid" || operand == "x_is_scale";
+        const int64_t hc       = x_reused ? 4 : 1;
+        const int64_t n        = x_reused ? 3 : 1;
+        const int64_t n_embd   = operand == "comb_is_sigmoid" ? 64 : hc;
+
+        ggml_tensor * gate = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hc, n);
+        ggml_set_name(gate, "gate");
+        ggml_tensor * sig  = ggml_sigmoid(ctx, gate);
+        ggml_tensor * post = ggml_scale(ctx, sig, 2.0f);
+
+        ggml_tensor * x        = nullptr;
+        ggml_tensor * residual = nullptr;
+        ggml_tensor * comb     = nullptr;
+        if (operand == "x_is_sigmoid") {
+            x = sig;
+        } else if (operand == "x_is_scale") {
+            x = post;
+        } else if (operand == "residual_is_sigmoid") {
+            residual = sig;
+        } else if (operand == "comb_is_sigmoid") {
+            comb = sig;
+        } else {
+            GGML_ABORT("unknown operand %s", operand.c_str());
+        }
+        if (x == nullptr) {
+            x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n);
+            ggml_set_name(x, "x");
+        }
+        if (residual == nullptr) {
+            residual = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n);
+            ggml_set_name(residual, "residual");
+        }
+
+        ggml_tensor * out = ggml_dsv4_hc_post(ctx, x, residual, post, comb);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // GGML_OP_SSM_CONV + GGML_OP_ADD (channel-wise bias, optional) + GGML_OP_UNARY(SILU) (fused operation)
 struct test_ssm_conv_bias_silu : public test_case {
     const ggml_type type;
@@ -4807,6 +4864,9 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
             test_cases.emplace_back(new test_dsv4_hc_chain(GGML_TYPE_Q4_0, n_embd, n_tokens, true,  true));
             test_cases.emplace_back(new test_dsv4_hc_chain(GGML_TYPE_Q4_0, n_embd, n_tokens, false, false));
         }
+    }
+    for (const char * operand : { "x_is_sigmoid", "x_is_scale", "residual_is_sigmoid", "comb_is_sigmoid" }) {
+        test_cases.emplace_back(new test_dsv4_hc_post_gate_reuse(operand));
     }
 
     for (int mode : { GGML_ROPE_TYPE_NORMAL, GGML_ROPE_TYPE_NEOX, GGML_ROPE_TYPE_MROPE, GGML_ROPE_TYPE_VISION, GGML_ROPE_TYPE_IMROPE }) {

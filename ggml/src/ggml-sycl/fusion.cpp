@@ -320,6 +320,30 @@ bool ggml_sycl_can_fuse(const ggml_cgraph * cgraph, int node_idx, std::initializ
                                                    cgraph->nodes[node_idx + 2]);
     }
 
+    // sigmoid -> scale -> hc_post: qwen4exp's hc_combine weights 2*sigmoid(inject), computed in the hc_post kernel
+    if (ops.size() == 3 && ops.begin()[0] == GGML_OP_UNARY && ops.begin()[1] == GGML_OP_SCALE &&
+        ops.begin()[2] == GGML_OP_DSV4_HC_POST) {
+        if (!ggml_can_fuse_subgraph(cgraph, node_idx, ops, { node_idx + 2 })) {
+            return false;
+        }
+        const ggml_tensor * sigmoid = cgraph->nodes[node_idx];
+        const ggml_tensor * scale   = cgraph->nodes[node_idx + 1];
+        const ggml_tensor * hc_post = cgraph->nodes[node_idx + 2];
+        const ggml_tensor * gate    = sigmoid->src[0];
+        if (ggml_get_unary_op(sigmoid) != GGML_UNARY_OP_SIGMOID || scale->src[0] != sigmoid ||
+            hc_post->src[2] != scale || hc_post->src[3] == scale) {
+            return false;
+        }
+        if (gate->type != GGML_TYPE_F32 || sigmoid->type != GGML_TYPE_F32 || scale->type != GGML_TYPE_F32 ||
+            !ggml_are_same_shape(gate, scale)) {
+            return false;
+        }
+        // the unfused chain reads the gate before hc_post runs, so the allocator may hand its bytes to hc_post's output
+        const char * g0 = (const char *) gate->data;
+        const char * d0 = (const char *) hc_post->data;
+        return g0 + ggml_nbytes(gate) <= d0 || d0 + ggml_nbytes(hc_post) <= g0;
+    }
+
     // mul_mat + reshape + add(bias) + softplus + mul(scale): the GDN decay chain.
     // These are disjoint DFS subtrees from the delta-net op, so the two 5120x48 mat-vecs
     // (alpha, beta) can never be adjacent -- but each IS adjacent to its own epilogue,

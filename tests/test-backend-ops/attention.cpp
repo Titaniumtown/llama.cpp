@@ -2347,6 +2347,9 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         test_cases.emplace_back(new test_lightning_indexer(128, 4, 65, 33, 2, 1, type_K, 16));
     }
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 65, 33, 2, 1, GGML_TYPE_F32, 1));
+
+    // qwen4exp QSA at 131k cells: 4 heads, F32 keys from GET_ROWS, a 512-token ubatch, a 3-pool tail
+    test_cases.emplace_back(new test_lightning_indexer(128, 4, 32771, 512, 1, 1, GGML_TYPE_F32));
 }
 #ifdef _MSC_VER
 #pragma optimize("", on)
@@ -2606,6 +2609,12 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
                 test_cases.emplace_back(new test_lightning_indexer(128, 4, kv, bs, 1, 1, type_K));
             }
         }
+    }
+
+    // qwen4exp QSA: 32768 pools are 131k cells; 3 tokens are an MTP verify step
+    test_cases.emplace_back(new test_lightning_indexer(128, 4, 32768, 512, 1, 1, GGML_TYPE_F32));
+    for (int kv : { 4096, 16384, 25000, 32768 }) {
+        test_cases.emplace_back(new test_lightning_indexer(128, 4, kv, 3, 1, 1, GGML_TYPE_F32));
     }
 
     // top_k_mask, Flash-Next QSA shapes: 512 pools of 4 + a 3-cell tail, and DSA shapes: 2048 cells

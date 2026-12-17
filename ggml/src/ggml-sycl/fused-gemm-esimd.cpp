@@ -252,7 +252,8 @@ ESIMD_INLINE a_halves grid_signed(simd<uint32_t, GROUPED_GEMM_RC * 8> ge,
     for (int h = 0; h < 2; ++h) {
         simd<uint32_t, GROUPED_GEMM_RC * 4> eh = gm.template select<GROUPED_GEMM_RC, 1, 4, 1>(0, 4 * h);
         simd<float, GROUPED_GEMM_RC * 16>   f  = eh.template bit_cast_view<uint8_t>();
-        f.merge(-f, ((sg >> (k + 16 * h)) & 1) != 0);
+        // the sign bit of value k moved to bit 31: a negation without a compare and a select
+        f.template bit_cast_view<uint32_t>() ^= (sg << (31 - 16 * h - k)) & 0x80000000u;
         v.template select<GROUPED_GEMM_RC * 16, 1>(h * GROUPED_GEMM_RC * 16) = scale_half(f, h == 0 ? d0 : d1);
     }
     return v;

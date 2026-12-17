@@ -34,10 +34,13 @@ void ggml_sycl_div(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
 
 void ggml_sycl_repeat(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
 
+// Whether ADD, SUB, MUL, DIV and REPEAT have a kernel for this (src0, src1, dst) type triple.
+bool ggml_sycl_bin_bcast_supports(enum ggml_type src0, enum ggml_type src1, enum ggml_type dst);
+
 void ggml_sycl_op_add_add_fused(ggml_backend_sycl_context & ctx, ggml_tensor * add0, ggml_tensor * add1);
 
-// Type combinations the standalone SYCL add() kernel can run. Fused ADD+ADD
-// uses the same set; anything else falls back to two add() launches.
+// The subset of type combinations the fused ADD+ADD kernel implements; anything else
+// falls back to two add() launches. Standalone ADD admission is ggml_sycl_bin_bcast_supports.
 inline bool ggml_sycl_add_kernel_supports(enum ggml_type src0, enum ggml_type src1, enum ggml_type dst) {
     if (src0 == GGML_TYPE_F32 && src1 == GGML_TYPE_F32 && dst == GGML_TYPE_F32) {
         return true;

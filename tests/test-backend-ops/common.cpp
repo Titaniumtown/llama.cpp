@@ -284,6 +284,62 @@ void init_tensor_kq_mask_sparse(ggml_tensor * tensor, int64_t n_kv_max) {
     ggml_backend_tensor_set(tensor, data_f16.data(), 0, data_f16.size()*sizeof(ggml_fp16_t));
 }
 
+// a QSA selection: per row n_sel cells in blocks of 4 plus the last 3 cells (the incomplete block), 0 where kept and
+// -inf elsewhere; every third 256-cell tile holds no block, so whole tiles and 16-cell groups of a row set are dead
+void init_tensor_kq_mask_qsa(ggml_tensor * tensor, int64_t n_sel) {
+    GGML_ASSERT(tensor->type == GGML_TYPE_F16);
+
+    const int64_t ne0 = tensor->ne[0];
+    std::vector<int64_t> blocks;
+    for (int64_t b = 0; b < ne0/4; ++b) {
+        if ((4*b/256) % 3 != 1) {
+            blocks.push_back(b);
+        }
+    }
+    GGML_ASSERT(n_sel % 4 == 0 && n_sel/4 <= (int64_t) blocks.size());
+
+    std::vector<float> data_f32(ggml_nelements(tensor), -INFINITY);
+    std::mt19937 gen(0x5A17);
+    for (int64_t row = 0; row < ggml_nrows(tensor); ++row) {
+        std::shuffle(blocks.begin(), blocks.end(), gen);
+        for (int64_t i = 0; i < n_sel/4; ++i) {
+            std::fill_n(data_f32.begin() + row*ne0 + 4*blocks[i], 4, 0.0f);
+        }
+        std::fill_n(data_f32.begin() + row*ne0 + ne0 - 3, 3, 0.0f);
+    }
+
+    std::vector<ggml_fp16_t> data_f16(data_f32.size());
+    ggml_fp32_to_fp16_row(data_f32.data(), data_f16.data(), data_f16.size());
+    ggml_backend_tensor_set(tensor, data_f16.data(), 0, data_f16.size()*sizeof(ggml_fp16_t));
+}
+
+// per row 9 cells: pairs across a 16-cell group boundary, a 256-cell tile boundary and a 2048-cell boundary, then the
+// 3 tail cells; every other cell is -inf. pins 2: the last row sees no cell. pins 3: the first row's cells hold
+// -65504, finite, so they count
+void init_tensor_kq_mask_pins(ggml_tensor * tensor, int pins) {
+    GGML_ASSERT(tensor->type == GGML_TYPE_F16);
+
+    const int64_t ne0   = tensor->ne[0];
+    const int64_t nrows = ggml_nrows(tensor);
+    std::vector<float> data_f32(ggml_nelements(tensor), -INFINITY);
+    for (int64_t row = 0; row < nrows; ++row) {
+        if (pins == 2 && row == nrows - 1) {
+            continue;
+        }
+        const int64_t g = 256*(3 + 2*row) + 16*(5 + row);
+        const int64_t t = 256*(17 + row);
+        const int64_t c = 2048*(1 + row % 3);
+        GGML_ASSERT(std::max(t, c) < ne0 - 3);
+        for (int64_t i : {g - 1, g, t - 1, t, c - 1, c, ne0 - 3, ne0 - 2, ne0 - 1}) {
+            data_f32[row*ne0 + i] = pins == 3 && row == 0 ? -65504.0f : 0.0f;
+        }
+    }
+
+    std::vector<ggml_fp16_t> data_f16(data_f32.size());
+    ggml_fp32_to_fp16_row(data_f32.data(), data_f16.data(), data_f16.size());
+    ggml_backend_tensor_set(tensor, data_f16.data(), 0, data_f16.size()*sizeof(ggml_fp16_t));
+}
+
 void init_tensor_tril(ggml_tensor * tensor, float min, float max) {
     GGML_ASSERT(tensor->type == GGML_TYPE_F32);
     GGML_ASSERT(tensor->ne[0] == tensor->ne[1]);

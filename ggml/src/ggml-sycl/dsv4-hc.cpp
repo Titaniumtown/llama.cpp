@@ -153,9 +153,19 @@ static void dsv4_hc_comb_f32_sycl(
 // tunable: one work-item per (embedding element, stream, token)
 static constexpr int dsv4_hc_post_block_size = 256;
 
+// the SIGMOID kernel's formula, so a fused gate gives the same bits as the unfused chain
+static __dpct_inline__ float dsv4_hc_sigmoid(float x) {
+    if (x >= 0.0f) {
+        return 1.0f / (1.0f + sycl::exp(-x));
+    }
+    const float ex = sycl::exp(x);
+    return ex / (1.0f + ex);
+}
+
 // comb == nullptr is identity mixing: each destination stream keeps its own residual
 // instead of summing across the streams.
-template <bool has_comb>
+// gated: the post weight is gate_scale*sigmoid(post) + gate_bias (a fused SIGMOID -> SCALE chain).
+template <bool has_comb, bool gated>
 static void dsv4_hc_post_f32_sycl(
         const float * x, const float * residual, const float * post, const float * comb, float * dst,
         int64_t n_embd, int64_t hc, int64_t n_tokens,
@@ -164,6 +174,7 @@ static void dsv4_hc_post_f32_sycl(
         int64_t sp0, int64_t sp1,
         int64_t sc0, int64_t sc1, int64_t sc2,
         int64_t sd0, int64_t sd1, int64_t sd2,
+        float gate_scale, float gate_bias,
         queue_ptr stream) {
     // token and stream are grid dimensions, as in the pre kernel
     const int64_t block_size = dsv4_hc_post_block_size;
@@ -179,7 +190,11 @@ static void dsv4_hc_post_f32_sycl(
                 return;
             }
 
-            float sum = x[i0*sx0 + it*sx1] * post[idst*sp0 + it*sp1];
+            float p = post[idst*sp0 + it*sp1];
+            if constexpr (gated) {
+                p = gate_scale * dsv4_hc_sigmoid(p) + gate_bias;
+            }
+            float sum = x[i0*sx0 + it*sx1] * p;
             if constexpr (has_comb) {
                 for (int64_t isrc = 0; isrc < hc; ++isrc) {
                     sum += residual[i0*sr0 + isrc*sr1 + it*sr2] * comb[idst*sc0 + isrc*sc1 + it*sc2];
@@ -280,11 +295,10 @@ void ggml_sycl_op_dsv4_hc_comb(ggml_backend_sycl_context & ctx, ggml_tensor * ds
             eps, n_iter, stream);
 }
 
-void ggml_sycl_op_dsv4_hc_post(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
-    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/4);
+static void dsv4_hc_post(ggml_backend_sycl_context & ctx, ggml_tensor * dst, const ggml_tensor * post,
+                         bool gated, float gate_scale, float gate_bias) {
     const ggml_tensor * x        = dst->src[0];
     const ggml_tensor * residual = dst->src[1];
-    const ggml_tensor * post     = dst->src[2];
     const ggml_tensor * comb     = dst->src[3];
 
     GGML_ASSERT(x->type == GGML_TYPE_F32);
@@ -313,8 +327,8 @@ void ggml_sycl_op_dsv4_hc_post(ggml_backend_sycl_context & ctx, ggml_tensor * ds
 
     queue_ptr stream = ctx.stream();
 
-    const auto launch = [&](auto has_comb) {
-        dsv4_hc_post_f32_sycl<decltype(has_comb)::value>(
+    const auto launch = [&](auto has_comb, auto is_gated) {
+        dsv4_hc_post_f32_sycl<decltype(has_comb)::value, decltype(is_gated)::value>(
             (const float *) x->data, (const float *) residual->data,
             (const float *) post->data, comb ? (const float *) comb->data : nullptr, (float *) dst->data,
             n_embd, hc, n_tokens,
@@ -323,12 +337,23 @@ void ggml_sycl_op_dsv4_hc_post(ggml_backend_sycl_context & ctx, ggml_tensor * ds
             nbp0 / sizeof(float), nbp1 / sizeof(float),
             nbc0 / sizeof(float), nbc1 / sizeof(float), nbc2 / sizeof(float),
             nbd0 / sizeof(float), nbd1 / sizeof(float), nbd2 / sizeof(float),
-            stream);
+            gate_scale, gate_bias, stream);
     };
 
     if (comb) {
-        launch(std::true_type{});
+        gated ? launch(std::true_type{}, std::true_type{}) : launch(std::true_type{}, std::false_type{});
     } else {
-        launch(std::false_type{});
+        gated ? launch(std::false_type{}, std::true_type{}) : launch(std::false_type{}, std::false_type{});
     }
+}
+
+void ggml_sycl_op_dsv4_hc_post(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/4);
+    dsv4_hc_post(ctx, dst, dst->src[2], false, 1.0f, 0.0f);
+}
+
+void ggml_sycl_op_dsv4_hc_post_sigmoid_gate(ggml_backend_sycl_context & ctx, const ggml_tensor * sigmoid,
+                                            const ggml_tensor * scale, ggml_tensor * dst) {
+    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/4, " : fused with SIGMOID + SCALE");
+    dsv4_hc_post(ctx, dst, sigmoid->src[0], true, ggml_get_op_params_f32(scale, 0), ggml_get_op_params_f32(scale, 1));
 }

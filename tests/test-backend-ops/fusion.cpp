@@ -1858,6 +1858,92 @@ struct test_ssm_conv_bias_silu : public test_case {
     }
 };
 
+// qwen4exp's hyper-connection mix and combine as build_hc_mix and build_hc_combine build them, with the identity as
+// the block: the grouped norm, the merged down/inject mat-mul, SCALE -> SILU of its first 256 rows, the up mat-mul,
+// the gated HC_PRE, and the combine weights SCALE(SIGMOID()) of its last rows. inject = false is the head mix.
+struct test_hc_mix : public test_case {
+    const ggml_type wtype;
+    const int64_t   n_tokens;
+    const bool      inject;
+
+    std::vector<ggml_tensor *> verify;
+
+    test_hc_mix(ggml_type wtype = GGML_TYPE_Q8_0, int64_t n_tokens = 1, bool inject = true)
+        : wtype(wtype), n_tokens(n_tokens), inject(inject) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "SCALE_SILU";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR3(wtype, n_tokens, inject);
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
+
+    // the backend quantizes the mat-mul activations to q8_1 where the CPU uses q8_0
+    double max_nmse_err() override { return 5e-4; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        constexpr int64_t n_embd = 2048;
+        constexpr int64_t hc     = 4;
+        constexpr int64_t n_lo   = 256;
+
+        ggml_tensor * residual = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_tokens);
+        ggml_set_name(residual, "residual");
+        ggml_tensor * w_norm = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, hc);
+        ggml_set_name(w_norm, "w_norm");
+        ggml_tensor * w_down = ggml_new_tensor_2d(ctx, wtype, n_embd * hc, n_lo + (inject ? hc : 0));
+        ggml_set_name(w_down, "w_down");
+        ggml_tensor * w_up = ggml_new_tensor_2d(ctx, wtype, n_lo, n_embd * hc);
+        ggml_set_name(w_up, "w_up");
+
+        ggml_tensor * xn = ggml_mul(ctx, ggml_rms_norm(ctx, residual, 1e-6f), w_norm);
+        xn = ggml_reshape_2d(ctx, xn, n_embd * hc, n_tokens);
+
+        ggml_tensor * lo_inject = ggml_scale(ctx, ggml_mul_mat(ctx, w_down, xn), 1.0f / (float) hc);
+        ggml_tensor * lo = inject ? ggml_view_2d(ctx, lo_inject, n_lo, n_tokens, lo_inject->nb[1], 0) : lo_inject;
+        ggml_tensor * gate = ggml_mul_mat(ctx, w_up, ggml_silu(ctx, lo));
+
+        ggml_tensor * mixed = ggml_dsv4_hc_pre_gated(ctx,
+                ggml_reshape_3d(ctx, xn,   n_embd, hc, n_tokens),
+                ggml_reshape_3d(ctx, gate, n_embd, hc, n_tokens), 1.0f / (float) hc);
+        ggml_set_name(mixed, "mixed");
+        verify = { mixed };
+        if (!inject) {
+            return mixed;
+        }
+
+        ggml_tensor * inj = ggml_view_2d(ctx, lo_inject, hc, n_tokens, lo_inject->nb[1],
+                                         ggml_row_size(lo_inject->type, n_lo));
+        ggml_tensor * w   = ggml_scale(ctx, ggml_sigmoid(ctx, inj), 2.0f);
+        ggml_tensor * out = ggml_dsv4_hc_post(ctx, mixed, residual, w, nullptr);
+        ggml_set_name(out, "out");
+        verify.push_back(out);
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE) {
+                continue;
+            }
+            // weight ranges that keep the SiLU and both sigmoids off their flat tails
+            const std::string name = ggml_get_name(t);
+            if (name == "w_down") {
+                init_tensor_uniform(t, -0.03f, 0.03f);
+            } else if (name == "w_up") {
+                init_tensor_uniform(t, -0.25f, 0.25f);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_CONCAT(conv_state, transpose(x), 0) + optional GGML_OP_CPY(state_out) + GGML_OP_SSM_CONV + optional GGML_OP_UNARY(SILU)
 struct test_ssm_conv_concat_fusion : public test_case {
     const ggml_type type;
@@ -4859,6 +4945,10 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_dsv4_hc_weights(31,   n_tokens, true));
         test_cases.emplace_back(new test_dsv4_hc_weights(31,   n_tokens, false, true));
     }
+    for (int64_t n_tokens : {1, 3, 6, 512}) {
+        test_cases.emplace_back(new test_hc_mix(GGML_TYPE_Q8_0, n_tokens));
+    }
+    test_cases.emplace_back(new test_hc_mix(GGML_TYPE_Q8_0, 3, false));
     for (int64_t n_embd : {96, 256}) {
         for (int64_t n_tokens : {1, 64}) {
             test_cases.emplace_back(new test_dsv4_hc_chain(GGML_TYPE_Q4_0, n_embd, n_tokens, true,  true));
@@ -5669,6 +5759,11 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
 #endif
 
 void add_perf_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases) {
+
+    // Qwen4-35B-A3B decode widths and its 512-token ubatch: SCALE -> SILU of the hyper-connection mix
+    for (int64_t n_tokens : {1, 3, 6, 512}) {
+        test_cases.emplace_back(new test_hc_mix(GGML_TYPE_Q8_0, n_tokens));
+    }
 
     // RMS_NORM and fused variants at decode and prefill shapes
     for (int64_t n_tokens : {1, 512}) {

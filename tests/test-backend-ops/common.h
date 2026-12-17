@@ -47,6 +47,8 @@ static inline uint64_t mix64(uint64_t x) {
 void init_tensor_uniform(ggml_tensor * tensor, float min = -1.0f, float max = 1.0f);
 void init_tensor_kq_mask(ggml_tensor * tensor, float min = -1.0f, float max = 1.0f);
 void init_tensor_kq_mask_sparse(ggml_tensor * tensor, int64_t n_kv_max);
+void init_tensor_kq_mask_qsa(ggml_tensor * tensor, int64_t n_sel);
+void init_tensor_kq_mask_pins(ggml_tensor * tensor, int pins);
 void init_tensor_tril(ggml_tensor * tensor, float min = -1.0f, float max = 1.0f);
 std::vector<float> tensor_to_float(const ggml_tensor * t);
 double nmse(const float * a, const float * b, size_t n);

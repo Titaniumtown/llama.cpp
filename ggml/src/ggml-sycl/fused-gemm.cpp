@@ -1295,16 +1295,18 @@ static bool fg_grouped_device_run(ggml_type src0_type, bool reordered, const voi
         typename S::tsb * packed = packed_b.get();
         using E = typename S::EB;
         constexpr int V = S::VNNI;
-        stream->parallel_for(sycl::range<1>((size_t) Npad * (K / V)), [=](sycl::id<1> id) {
-            const size_t idx = id[0];
-            const int kq = idx / Npad;
-            const int n = idx - (size_t) kq * Npad;
+        const int ne1 = (int) src1.ne1;
+        // a 2D range and a 32-bit modulo: the emulated 64-bit division and modulo of a 1D index cost 29% of
+        // this kernel's time
+        stream->parallel_for(sycl::range<2>(K / V, Npad), [=](sycl::id<2> id) {
+            const int kq = id[0];
+            const int n = id[1];
             const ggml_sycl_grouped_gemm_tile tile = tile_ptr[n / S::BN];
             const int row = tile.n0 + n % S::BN;
             typename S::tsb vals[V] = {};
             if (row < tile.n1) {
                 const mmid_row_mapping mapping = src1.map[row];
-                const float * in = (const float *) (src1.base + (mapping.i1 % src1.ne1) * src1.nb1 + mapping.i2 * src1.nb2) + V * kq;
+                const float * in = (const float *) (src1.base + (mapping.i1 % ne1) * src1.nb1 + mapping.i2 * src1.nb2) + V * kq;
 #pragma unroll
                 for (int v = 0; v < V; ++v) {
                     vals[v] = E::cvt(in[v]);

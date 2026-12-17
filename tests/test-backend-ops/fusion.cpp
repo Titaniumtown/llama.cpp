@@ -2618,6 +2618,10 @@ struct test_gated_delta_net_cache_fusion : public test_case {
     const int64_t n_seqs;
     const bool    kda;
     const int64_t n_slots; // >0: use GET_ROWS(state_cache, s_copy) with non-zero slot index
+    // replay whose pending inputs are read from the cache rows the cpy writes, so the cpy must not be fused
+    const bool    pend_in_cache;
+
+    static constexpr int64_t n_pend = 4;
 
     ggml_tensor * cpy_node      = nullptr;
     ggml_tensor * attn_out_node = nullptr;
@@ -2629,6 +2633,9 @@ struct test_gated_delta_net_cache_fusion : public test_case {
         }
         if (n_slots > 0) {
             s += "," + VAR_TO_STR(n_slots);
+        }
+        if (pend_in_cache) {
+            s += "," + VAR_TO_STR(pend_in_cache);
         }
         return s;
     }
@@ -2642,9 +2649,9 @@ struct test_gated_delta_net_cache_fusion : public test_case {
 
     test_gated_delta_net_cache_fusion(ggml_type type = GGML_TYPE_F32,
             int64_t head_count = 4, int64_t head_size = 32, int64_t n_seq_tokens = 2, int64_t n_seqs = 1,
-            bool kda = false, int64_t n_slots = 0)
+            bool kda = false, int64_t n_slots = 0, bool pend_in_cache = false)
         : type(type), head_count(head_count), head_size(head_size), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs),
-          kda(kda), n_slots(n_slots) {}
+          kda(kda), n_slots(n_slots), pend_in_cache(pend_in_cache) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         const int64_t S_v = head_size;
@@ -2682,7 +2689,27 @@ struct test_gated_delta_net_cache_fusion : public test_case {
         q = ggml_l2_norm(ctx, q, 1e-6f);
         k = ggml_l2_norm(ctx, k, 1e-6f);
 
-        ggml_tensor * gdn_out = ggml_gated_delta_net_ext(ctx, q, k, v, g, beta, state, nullptr, nullptr, nullptr, nullptr, false);
+        // recurrent cache [D, n_seqs]
+        ggml_tensor * cache = ggml_new_tensor_2d(ctx, type, D, n_seqs);
+        ggml_set_name(cache, "cache");
+
+        ggml_tensor * gdn_out;
+        if (pend_in_cache) {
+            // the pending k, v, gates and betas of each seq at the start of that seq's cache row
+            const size_t  fs   = ggml_type_size(type);
+            const int64_t n_kv = head_size * H_k * n_pend;
+            ggml_tensor * pk   = ggml_view_4d(ctx, cache, head_size, H_k, n_pend, n_seqs,
+                    head_size*fs, head_size*H_k*fs, cache->nb[1], 0);
+            ggml_tensor * pv   = ggml_view_4d(ctx, cache, S_v, H_v, n_pend, n_seqs,
+                    S_v*fs, S_v*H_v*fs, cache->nb[1], n_kv*fs);
+            ggml_tensor * pgb  = ggml_view_4d(ctx, cache, g_ne0, H_v, 2*n_pend, n_seqs,
+                    g_ne0*fs, g_ne0*H_v*fs, cache->nb[1], 2*n_kv*fs);
+            ggml_tensor * n_rep = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_seqs);
+            ggml_set_name(n_rep, "n_rep");
+            gdn_out = ggml_gated_delta_net_ext(ctx, q, k, v, g, beta, state, pk, pv, pgb, n_rep, false);
+        } else {
+            gdn_out = ggml_gated_delta_net_ext(ctx, q, k, v, g, beta, state, nullptr, nullptr, nullptr, nullptr, false);
+        }
         ggml_set_name(gdn_out, "gdn_out");
 
         // attn scores view (first part of the gdn output)
@@ -2700,9 +2727,6 @@ struct test_gated_delta_net_cache_fusion : public test_case {
                 ggml_row_size(gdn_out->type, D),
                 ggml_row_size(gdn_out->type, attn_score_elems));
 
-        // recurrent cache view [D, n_seqs]
-        ggml_tensor * cache = ggml_new_tensor_2d(ctx, type, D, n_seqs);
-        ggml_set_name(cache, "cache");
         ggml_tensor * dst = ggml_view_2d(ctx, cache,
                 D, n_seqs,
                 ggml_row_size(cache->type, D), 0);
@@ -2747,6 +2771,9 @@ struct test_gated_delta_net_cache_fusion : public test_case {
                     ids[i] = (int32_t) ((2 + i) % n_slots);
                 }
                 ggml_backend_tensor_set(t, ids.data(), 0, ids.size() * sizeof(int32_t));
+            } else if (strcmp(t->name, "n_rep") == 0) {
+                std::vector<int32_t> n_rep(n_seqs, (int32_t) n_pend);
+                ggml_backend_tensor_set(t, n_rep.data(), 0, n_rep.size() * sizeof(int32_t));
             } else if (strcmp(t->name, "g") == 0) {
                 init_tensor_uniform(t, -20.0f, -1e-4f);
             } else if (strcmp(t->name, "beta") == 0) {
@@ -2754,7 +2781,8 @@ struct test_gated_delta_net_cache_fusion : public test_case {
             } else if (strcmp(t->name, "v") == 0) {
                 init_tensor_uniform(t, -0.3f, 5.0f);
             } else if (strcmp(t->name, "cache") == 0) {
-                init_tensor_uniform(t, 0.0f, 0.0f);
+                // with pend_in_cache the cache holds the pending inputs: small gates, betas and keys keep the replay tame
+                init_tensor_uniform(t, pend_in_cache ? -0.1f : 0.0f, pend_in_cache ? 0.1f : 0.0f);
             } else {
                 init_tensor_uniform(t);
             }
@@ -5571,6 +5599,10 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   8, 1));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,   1, 1, false, 4));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,  64, 1, false, 4));
+    // the replay reads its pending inputs before it stores the state, so a missing decline corrupts only work that
+    // runs after another part's store; the case is sized to need several waves, and a pass does not show the decline
+    // is present
+    test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 16, 128, 1, 16, false, 0, true));
 }
 #ifdef _MSC_VER
 #pragma optimize("", on)

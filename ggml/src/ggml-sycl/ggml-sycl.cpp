@@ -7399,6 +7399,86 @@ static bool ggml_sycl_mul_mat_id_device_sched_eligible(const ggml_tensor * dst) 
            src1->nb[1] == sizeof(float)*src1->ne[0] && dst->nb[1] == sizeof(float)*dst->ne[0];
 }
 
+// The device-scheduled grouped GEMM of dst, and of dst2 when given: a MUL_MAT_ID of the same weight type and
+// shape on the same src1 and ids, which then reuses the schedule and the packed src1. False before any work
+// is queued when the case is not handled.
+static bool ggml_sycl_mul_mat_id_device(ggml_backend_sycl_context & ctx, ggml_tensor * dst, ggml_tensor * dst2) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    const ggml_tensor * ids  = dst->src[2];
+    for (const ggml_tensor * d : { dst, dst2 }) {
+        if (d && (d->src[0]->type == GGML_TYPE_MXFP4 ||
+                  (g_ggml_sycl_dynamic_precision != GGML_SYCL_DYNAMIC_PRECISION_F32 &&
+                   ggml_sycl_xmx_gather_type_enabled(d->src[0]->type)))) {
+            opt_for_reorder_id(&ctx, d->src[0]);
+        }
+    }
+    auto reordered_of = [](const ggml_tensor * w) {
+        return w->extra && ((const ggml_tensor_extra_gpu *) w->extra)->optimized_feature.reorder;
+    };
+    const bool reordered = reordered_of(src0);
+    if (dst2 && reordered_of(dst2->src[0]) != reordered) {
+        return false;
+    }
+    const queue_ptr stream = ctx.stream();
+    const ggml_sycl_grouped_gemm_rows src1_rows = { (char *) src1->data, nullptr, src1->ne[1], src1->nb[1], src1->nb[2] };
+    const ggml_sycl_grouped_gemm_rows dst_rows  = { (char *) dst->data, nullptr, dst->ne[1], dst->nb[1], dst->nb[2] };
+    ggml_sycl_grouped_gemm_rows       dst2_rows = {};
+    if (dst2) {
+        dst2_rows = { (char *) dst2->data, nullptr, dst2->ne[1], dst2->nb[1], dst2->nb[2] };
+    }
+    if (!ggml_sycl_grouped_dequant_gemm_device(src0->type, reordered, src0->data, src0->nb[2], src1_rows,
+            ggml_sycl_src1_prec(dst), dst_rows, (const int32_t *) ids->data, ids->nb[1], src0->ne[2], ids->ne[0],
+            ids->ne[1], src0->ne[1], src0->ne[0], ctx.pool(), stream, dst2 ? dst2->src[0]->data : nullptr,
+            dst2_rows)) {
+        return false;
+    }
+    // the device schedule drops skipped slots (id == -1), so their dst rows are zeroed here
+    const char *  ids_data  = (const char *) ids->data;
+    const size_t  ids_nb1   = ids->nb[1];
+    char *        dst_data  = (char *) dst->data;
+    char *        dst2_data = dst2 ? (char *) dst2->data : nullptr;
+    const size_t  nb1 = dst->nb[1], nb2 = dst->nb[2];
+    const size_t  nb1b = dst2 ? dst2->nb[1] : 0, nb2b = dst2 ? dst2->nb[2] : 0;
+    const int64_t ne0 = dst->ne[0];
+    const int     nth = (int) std::min<int64_t>(ne0, 256);
+    stream->parallel_for(
+        sycl::nd_range<2>(sycl::range<2>(ids->ne[1], ids->ne[0] * nth), sycl::range<2>(1, nth)),
+        [=](sycl::nd_item<2> item) {
+            const int64_t iid1 = item.get_group(0);
+            const int64_t id   = item.get_group(1);
+            if (*(const int32_t *) (ids_data + iid1*ids_nb1 + id*sizeof(int32_t)) != -1) {
+                return;
+            }
+            float * row = (float *) (dst_data + id*nb1 + iid1*nb2);
+            for (int64_t j = item.get_local_id(1); j < ne0; j += nth) {
+                row[j] = 0.0f;
+            }
+            if (dst2_data) {
+                float * row2 = (float *) (dst2_data + id*nb1b + iid1*nb2b);
+                for (int64_t j = item.get_local_id(1); j < ne0; j += nth) {
+                    row2[j] = 0.0f;
+                }
+            }
+        });
+    return true;
+}
+
+// true when b is a MUL_MAT_ID that ggml_sycl_mul_mat_id_device can run with a (the up and gate of a MoE
+// layer): the same weight type and shape, the same src1 and ids, both past the mat-vec path
+static bool ggml_sycl_mul_mat_id_pair_ok(const ggml_tensor * a, const ggml_tensor * b) {
+    auto device_path = [](const ggml_tensor * d) {
+        return ggml_sycl_mul_mat_id_device_sched_eligible(d) && d->src[0]->ne[3] == d->src[1]->ne[3] &&
+               ggml_get_src_scale(d, 0) == nullptr && !ggml_backend_buffer_is_sycl_split(d->src[0]->buffer) &&
+               !(d->src[1]->ne[2] <= MMVQ_MAX_BATCH_SIZE && ggml_sycl_src1_prec_allows(d, GGML_PREC_Q8) &&
+                 ggml_sycl_mul_mat_id_should_use_mmvq(d));
+    };
+    return b->op == GGML_OP_MUL_MAT_ID && (b->flags & GGML_TENSOR_FLAG_COMPUTE) && b->src[1] == a->src[1] &&
+           b->src[2] == a->src[2] && b->src[0]->type == a->src[0]->type && ggml_are_same_shape(a->src[0], b->src[0]) &&
+           a->src[0]->nb[2] == b->src[0]->nb[2] && ggml_are_same_shape(a, b) &&
+           ggml_sycl_src1_prec(a) == ggml_sycl_src1_prec(b) && device_path(a) && device_path(b);
+}
+
 static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
                                  ggml_tensor *dst) try {
     scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/3);
@@ -7426,37 +7506,8 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
         opt_for_reorder_id(&ctx, src0);
     }
 
-    if (ggml_sycl_mul_mat_id_device_sched_eligible(dst)) {
-        if (g_ggml_sycl_dynamic_precision != GGML_SYCL_DYNAMIC_PRECISION_F32 &&
-            ggml_sycl_xmx_gather_type_enabled(src0->type)) {
-            opt_for_reorder_id(&ctx, src0);
-        }
-        const bool reordered = src0->extra && ((const ggml_tensor_extra_gpu *) src0->extra)->optimized_feature.reorder;
-        const ggml_sycl_grouped_gemm_rows src1_rows = { (char *) src1->data, nullptr, ne11, nb11, nb12 };
-        const ggml_sycl_grouped_gemm_rows dst_rows = { (char *) dst->data, nullptr, ne1, nb1, nb2 };
-        if (ggml_sycl_grouped_dequant_gemm_device(src0->type, reordered, src0->data, nb02, src1_rows,
-                ggml_sycl_src1_prec(dst), dst_rows, (const int32_t *) ids->data, ids->nb[1], n_as, n_ids,
-                ids->ne[1], ne01, ne10, ctx.pool(), stream)) {
-            // the device schedule drops skipped slots (id == -1), so their dst rows are zeroed here
-            const char * ids_data = (const char *) ids->data;
-            const size_t ids_nb1  = ids->nb[1];
-            char *       dst_data = (char *) dst->data;
-            const int    nth      = (int) std::min<int64_t>(ne0, 256);
-            stream->parallel_for(
-                sycl::nd_range<2>(sycl::range<2>(ids->ne[1], n_ids * nth), sycl::range<2>(1, nth)),
-                [=](sycl::nd_item<2> item) {
-                    const int64_t iid1 = item.get_group(0);
-                    const int64_t id   = item.get_group(1);
-                    if (*(const int32_t *) (ids_data + iid1*ids_nb1 + id*sizeof(int32_t)) != -1) {
-                        return;
-                    }
-                    float * row = (float *) (dst_data + id*nb1 + iid1*nb2);
-                    for (int64_t j = item.get_local_id(1); j < ne0; j += nth) {
-                        row[j] = 0.0f;
-                    }
-                });
-            return;
-        }
+    if (ggml_sycl_mul_mat_id_device_sched_eligible(dst) && ggml_sycl_mul_mat_id_device(ctx, dst, nullptr)) {
+        return;
     }
 
     std::vector<char> ids_host(ggml_nbytes(ids));
@@ -10851,6 +10902,15 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             ggml_sycl_mul_mat_glu_fused(*sycl_ctx, cgraph, i)) {
             prof.mark(node, cgraph, i, 3);
             i += 2;
+            continue;
+        }
+
+        // the up and gate of a MoE prefill read the same src1 and ids: one schedule and one packed src1
+        if (node->op == GGML_OP_MUL_MAT_ID && g_ggml_sycl_enable_fusion && i + 1 < cgraph->n_nodes &&
+            ggml_sycl_mul_mat_id_pair_ok(node, cgraph->nodes[i + 1]) &&
+            ggml_sycl_mul_mat_id_device(*sycl_ctx, node, cgraph->nodes[i + 1])) {
+            prof.mark(node, cgraph, i, 2);
+            i++;
             continue;
         }
 

@@ -5,6 +5,7 @@
 #include "ggml.h"
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
+#include "moe-weighted-reduction.hpp"
 #include "topk-moe.hpp"
 #include "inkling2.hpp"
 
@@ -550,6 +551,10 @@ int ggml_sycl_fuse(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int i)
     }
 
     if (int n = ggml_sycl_try_fuse_inkling2(ctx, cgraph, i)) {
+        return n;
+    }
+
+    if (const int n = ggml_sycl_fuse_moe_weighted_reduction(ctx, cgraph, i)) {
         return n;
     }
 

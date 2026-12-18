@@ -32,6 +32,7 @@
 #include "im2col.hpp"
 #include "mmq.hpp"
 #include "mmvq.hpp"
+#include "moe-weighted-reduction.hpp"
 #include "norm.hpp"
 #include "outprod.hpp"
 #include "pad.hpp"

@@ -19717,6 +19717,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_moe_reduce(63,   12, 33, true,  true, true));
     test_cases.emplace_back(new test_moe_reduce(2048, 15, 40, false, true));
     test_cases.emplace_back(new test_moe_reduce(2048, 16, 32, false, true));
+    // decode and prefill widths of a 2048-wide, 8-expert model
+    for (int64_t n_tokens : { 1, 3, 6, 512 }) {
+        test_cases.emplace_back(new test_moe_reduce(2048, 8, n_tokens));
+    }
     // BF16 experts (a BF16 MUL_MAT_ID result), with and without the expert scale
     test_cases.emplace_back(new test_moe_reduce(2048, 8, 128, false, false, false, GGML_TYPE_BF16));
     test_cases.emplace_back(new test_moe_reduce(2048, 8, 128, false, true,  false, GGML_TYPE_BF16));

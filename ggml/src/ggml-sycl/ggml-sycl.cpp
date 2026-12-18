@@ -1370,6 +1370,21 @@ inline void * aligned_malloc_host(size_t alignment, size_t size) {
 #endif
 }
 
+static size_t ggml_sycl_host_page_size() {
+    static const size_t page = [] {
+#ifdef _WIN32
+        SYSTEM_INFO info;
+        GetSystemInfo(&info);
+        return (size_t) info.dwPageSize;
+#else
+        const long page = sysconf(_SC_PAGESIZE);
+        GGML_ASSERT(page > 0);
+        return (size_t) page;
+#endif
+    }();
+    return page;
+}
+
 static ggml_backend_buffer_t
 ggml_backend_sycl_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft,
                                            size_t size) try {
@@ -1980,24 +1995,44 @@ static int ggml_backend_sycl_host_buffer_type_device(ggml_backend_buffer_type_t 
     return static_cast<const ggml_backend_sycl_device_context *>(buft->device->context)->device;
 }
 
-//host pinned memory
+// host memory
+// pageable memory registered for device copies instead of USM host memory: the xe driver backs USM host
+// memory with buffer objects whose pages a CPU fault repopulates (12-220 ms bursts in set_inputs);
+// registration is a hint and leaves the range ordinary pageable memory
 static void * ggml_backend_sycl_host_malloc(int device, size_t size) {
     GGML_SYCL_DEBUG("[SYCL] call ggml_backend_sycl_host_malloc of size %.2f MiB on device %d\n", size / 1024.0 / 1024.0, device);
+#if SYCL_EXT_ONEAPI_COPY_OPTIMIZE
+    const size_t page = ggml_sycl_host_page_size();
+    const size_t padded = GGML_PAD(size, page);
+    void * ptr = aligned_malloc_host(page, padded);
+    if (ptr != nullptr) {
+        try {
+            ggml_check_sycl();
+            auto & q = dpct::dev_mgr::instance().get_device(device).default_queue();
+            sycl::ext::oneapi::experimental::prepare_for_device_copy(ptr, padded, q);
+            return ptr;
+        } catch (...) {
+            free_aligned_mem_host(ptr);
+        }
+    }
+    GGML_LOG_WARN("%s: failed to allocate %.2f MiB of host buffer memory\n", __func__,
+            size / 1024.0 / 1024.0);
+    return nullptr;
+#else
     void * ptr = nullptr;
     try {
         ggml_check_sycl();
-        // USM host memory is page-locked and device-accessible by construction
         auto & q = dpct::dev_mgr::instance().get_device(device).default_queue();
         ptr = sycl::malloc_host(size, q, sycl::property_list{});
     } catch (...) {
         ptr = nullptr;
     }
     if (ptr == nullptr) {
-        GGML_LOG_WARN("%s: failed to allocate %.2f MiB of pinned memory\n", __func__,
+        GGML_LOG_WARN("%s: failed to allocate %.2f MiB of host memory\n", __func__,
                 size / 1024.0 / 1024.0);
     }
-
     return ptr;
+#endif
 }
 
 static void ggml_backend_sycl_host_buffer_free_buffer(ggml_backend_buffer_t buffer) {
@@ -2007,10 +2042,14 @@ static void ggml_backend_sycl_host_buffer_free_buffer(ggml_backend_buffer_t buff
     if (g_ggml_sycl_enable_host_pinned_mem) {
         const int device = ggml_backend_sycl_host_buffer_type_device(buffer->buft);
         auto & q = dpct::dev_mgr::instance().get_device(device).default_queue();
+#if SYCL_EXT_ONEAPI_COPY_OPTIMIZE
+        SYCL_CHECK(CHECK_TRY_ERROR(sycl::ext::oneapi::experimental::release_from_device_copy(buffer->context, q)));
+#else
         SYCL_CHECK(CHECK_TRY_ERROR(sycl::free(buffer->context, q)));
-    } else {
-        free_aligned_mem_host((void *) buffer->context);
+        return;
+#endif
     }
+    free_aligned_mem_host((void *) buffer->context);
 }
 
 static ggml_backend_buffer_t ggml_backend_sycl_host_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {

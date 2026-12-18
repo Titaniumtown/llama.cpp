@@ -20,20 +20,18 @@ static void dsv4_hc_pre_f32_sycl(
         int64_t sd0, int64_t sd1,
         float scale,
         queue_ptr stream) {
-    const int64_t nr = n_embd * n_tokens;
-    const int64_t num_blocks = (nr + dsv4_hc_pre_block_size - 1) / dsv4_hc_pre_block_size;
+    // the token is a grid dimension: a 64-bit division per work-item is emulated on Xe and costs more than the loads
+    const int64_t num_blocks = (n_embd + dsv4_hc_pre_block_size - 1) / dsv4_hc_pre_block_size;
 
     stream->parallel_for(
-        sycl::nd_range<1>(sycl::range<1>(num_blocks * dsv4_hc_pre_block_size),
-                          sycl::range<1>(dsv4_hc_pre_block_size)),
-        [=](sycl::nd_item<1> item) {
-            const int64_t ir = item.get_global_id(0);
-            if (ir >= nr) {
+        sycl::nd_range<2>(sycl::range<2>(n_tokens, num_blocks * dsv4_hc_pre_block_size),
+                          sycl::range<2>(1, dsv4_hc_pre_block_size)),
+        [=](sycl::nd_item<2> item) {
+            const int64_t i0 = item.get_global_id(1);
+            const int64_t it = item.get_global_id(0);
+            if (i0 >= n_embd) {
                 return;
             }
-
-            const int64_t i0 = ir % n_embd;
-            const int64_t it = ir / n_embd;
 
             float sum = 0.0f;
             for (int64_t ih = 0; ih < hc; ++ih) {
@@ -167,21 +165,19 @@ static void dsv4_hc_post_f32_sycl(
         int64_t sc0, int64_t sc1, int64_t sc2,
         int64_t sd0, int64_t sd1, int64_t sd2,
         queue_ptr stream) {
-    const int64_t nr = n_embd * hc * n_tokens;
+    // token and stream are grid dimensions, as in the pre kernel
     const int64_t block_size = dsv4_hc_post_block_size;
-    const int64_t num_blocks = (nr + block_size - 1) / block_size;
+    const int64_t num_blocks = (n_embd + block_size - 1) / block_size;
 
     stream->parallel_for(
-        sycl::nd_range<1>(sycl::range<1>(num_blocks * block_size), sycl::range<1>(block_size)),
-        [=](sycl::nd_item<1> item) {
-            const int64_t ir = item.get_global_id(0);
-            if (ir >= nr) {
+        sycl::nd_range<3>(sycl::range<3>(n_tokens, hc, num_blocks * block_size), sycl::range<3>(1, 1, block_size)),
+        [=](sycl::nd_item<3> item) {
+            const int64_t i0   = item.get_global_id(2);
+            const int64_t idst = item.get_global_id(1);
+            const int64_t it   = item.get_global_id(0);
+            if (i0 >= n_embd) {
                 return;
             }
-
-            const int64_t i0   = ir % n_embd;
-            const int64_t idst = (ir / n_embd) % hc;
-            const int64_t it   = ir / (n_embd * hc);
 
             float sum = x[i0*sx0 + it*sx1] * post[idst*sp0 + it*sp1];
             if constexpr (has_comb) {

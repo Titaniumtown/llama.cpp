@@ -5486,6 +5486,13 @@ void add_perf_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
         test_cases.emplace_back(new test_dsv4_hc_post(2048, n_tokens, true, true, false)); // Qwen4-35B-A3B, sigmoid -> scale gate chain
         test_cases.emplace_back(new test_dsv4_hc_post(2560, n_tokens, true));       // synthetic, Qwen4-Exp kernel without the gate chain
     }
+
+    // Qwen4-35B-A3B decode widths (1, 3, 6 columns) and its 512-token ubatch
+    for (int64_t n_tokens : {1, 3, 6, 512}) {
+        test_cases.emplace_back(new test_dsv4_hc_pre(2048, 4, n_tokens, true));
+        test_cases.emplace_back(new test_dsv4_hc_post(2048, n_tokens, true, true, false, GGML_TYPE_F32, true));
+    }
+
     // SWIGLU at a 27B-class FFN width, fused [gate|up] vs split operands
     // note: same bytes either way, so a backend that indexes them differently shows it here
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16}) {

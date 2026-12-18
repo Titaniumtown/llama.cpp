@@ -4296,40 +4296,123 @@ if (ggml_is_contiguous(src0)) {
 
 // SCALE -> SILU of a row range of the scaled rows: the hyper-connection mix scales its merged down projection,
 // whose first rows go through SiLU and whose last rows stay live as the combine weights.
-static void scale_silu_f32_sycl(const float * x, float * scaled, float * act, const float scale, const float bias,
-                                const int64_t ne0, const int64_t nrows, const int64_t act_off, const int64_t act_ne0,
-                                dpct::queue_ptr stream) {
-    constexpr int wg_size   = 64;
-    const size_t  ncols_pad = (size_t) ((ne0 + wg_size - 1) / wg_size) * wg_size;
+// MIRROR and Q8 also write the f16 copy or the padded q8_1 rows (SoA) the next mat-mul would make. A work-item
+// holds the values a quantize_q8_1 lane holds, so the q8_1 blocks have that kernel's bits.
+template <bool MIRROR, bool Q8>
+static void scale_silu_f32_sycl(const float * x, float * scaled, float * act, sycl::half * mir, char * q8,
+                                const float scale, const float bias, const int64_t ne0, const int64_t nrows,
+                                const int64_t act_off, const int64_t act_ne0, dpct::queue_ptr stream) {
+    constexpr int epw        = QK8_1 / WARP_SIZE;
+    constexpr int wg_size    = 64;
+    const int64_t kx_pad     = GGML_PAD(act_ne0, MATRIX_ROW_PADDING);
+    const int64_t row_bytes  = kx_pad / QK8_1 * (int64_t) sizeof(block_q8_1);
+    const int64_t tail0      = act_ne0 + act_ne0 / QK8_1 * (int64_t) sizeof(sycl::half2);
+    const int64_t ncols      = Q8 ? std::max(ne0, act_off + kx_pad) : ne0;
+    const int64_t nlanes     = (ncols + epw - 1) / epw;
+    const size_t  nlanes_pad = (size_t) ((nlanes + wg_size - 1) / wg_size) * wg_size;
     stream->parallel_for(
-        sycl::nd_range<2>(sycl::range<2>((size_t) nrows, ncols_pad), sycl::range<2>(1, wg_size)),
+        sycl::nd_range<2>(sycl::range<2>((size_t) nrows, nlanes_pad), sycl::range<2>(1, wg_size)),
         [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
             const int64_t row = it.get_global_id(0);
-            const int64_t i0  = it.get_global_id(1);
-            if (i0 >= ne0) {
-                return;
+            const int64_t c0  = (int64_t) it.get_global_id(1) * epw;
+            float         a[epw];
+#pragma unroll
+            for (int e = 0; e < epw; ++e) {
+                const int64_t i0 = c0 + e;
+                const int64_t j  = i0 - act_off;
+                a[e]             = 0.0f;
+                if (i0 < ne0) {
+                    const float v = scale * x[row * ne0 + i0] + bias;
+                    if (scaled != nullptr) {
+                        scaled[row * ne0 + i0] = v;
+                    }
+                    if (j >= 0 && j < act_ne0) {
+                        a[e]                   = op_silu(v);
+                        act[row * act_ne0 + j] = a[e];
+                        if constexpr (MIRROR) {
+                            mir[row * act_ne0 + j] = sycl::half(a[e]);
+                        }
+                    }
+                }
             }
-            const float v = scale * x[row * ne0 + i0] + bias;
-            if (scaled != nullptr) {
-                scaled[row * ne0 + i0] = v;
-            }
-            const int64_t j = i0 - act_off;
-            if (j >= 0 && j < act_ne0) {
-                act[row * act_ne0 + j] = op_silu(v);
+            if constexpr (Q8) {
+                const int64_t j0   = c0 - act_off;
+                char *        rowp = q8 + row * row_bytes;
+                if (j0 >= 0 && j0 < act_ne0) {
+                    // quantize_q8_1_impl's accumulation and reduction order
+                    float sum  = 0.0f;
+                    float amax = 0.0f;
+#pragma unroll
+                    for (int e = 0; e < epw; ++e) {
+                        sum += a[e];
+                        amax = sycl::fmax(amax, sycl::fabs(a[e]));
+                    }
+                    const auto sg = it.get_sub_group();
+                    sum           = sycl::reduce_over_group(sg, sum, sycl::plus<float>());
+                    amax          = sycl::reduce_over_group(sg, amax, sycl::maximum<float>());
+                    const float d = amax == 0 ? 1 : amax / 127;
+#pragma unroll
+                    for (int e = 0; e < epw; ++e) {
+                        rowp[j0 + e] = (int8_t) sycl::round(a[e] / d);
+                    }
+                    if (sg.get_local_linear_id() == 0) {
+                        *(sycl::half2 *) (rowp + act_ne0 + j0 / QK8_1 * (int64_t) sizeof(sycl::half2)) =
+                            sycl::half2(sycl::half(amax == 0 ? 0 : d), sycl::half(sum));
+                    }
+                } else if (j0 >= act_ne0) {
+                    // the padded tail the consumer's memset clears
+#pragma unroll
+                    for (int e = 0; e < epw; ++e) {
+                        const int64_t w = tail0 + (j0 - act_ne0 + e) * (int64_t) sizeof(int32_t);
+                        if (w < row_bytes) {
+                            *(int32_t *) (rowp + w) = 0;
+                        }
+                    }
+                }
             }
         });
 }
+
+static char * q8_emit_for_next_matvec(ggml_backend_sycl_context & ctx, const ggml_tensor * dst, int * kx,
+                                      bool self_reading, bool pad_rows);
 
 static void ggml_sycl_op_scale_silu_fused(ggml_backend_sycl_context & ctx, ggml_tensor * scale_node,
                                           ggml_tensor * silu) {
     scope_op_debug_print scope_dbg_print(__func__, silu, /*num_src=*/1, " : fused with SCALE");
     const ggml_tensor * act_src = silu->src[0];
     // the SiLU reading the whole SCALE output is its only reader, so the scaled rows need no store
-    const bool whole = act_src == scale_node;
-    scale_silu_f32_sycl((const float *) scale_node->src[0]->data, whole ? nullptr : (float *) scale_node->data,
-                        (float *) silu->data, ggml_get_op_params_f32(scale_node, 0),
-                        ggml_get_op_params_f32(scale_node, 1), scale_node->ne[0], ggml_nrows(scale_node),
-                        whole ? 0 : (int64_t) (act_src->view_offs / sizeof(float)), silu->ne[0], ctx.stream());
+    const bool          whole   = act_src == scale_node;
+    const int64_t       act_off = whole ? 0 : (int64_t) (act_src->view_offs / sizeof(float));
+    const int64_t       act_ne0 = silu->ne[0];
+
+    sycl::half * mir = ggml_sycl_f16_mirror_for_next_matmul(ctx, silu, (size_t) ggml_nelements(silu));
+    char *       q8  = nullptr;
+    // one sub-group writes one q8_1 block, so the SiLU rows start and end on block boundaries; the emitted rows
+    // must be the consumer's own src1 rows, not those of a view between them
+    const ggml_cgraph * g   = ctx.cur_graph;
+    const int           nxt = ctx.cur_node + (whole ? 2 : 3);
+    if (mir == nullptr && act_off % QK8_1 == 0 && act_ne0 % QK8_1 == 0 && g != nullptr && nxt < g->n_nodes &&
+        g->nodes[nxt]->op == GGML_OP_MUL_MAT && g->nodes[nxt]->src[1] == silu) {
+        int kx = 0;
+        q8     = q8_emit_for_next_matvec(ctx, silu, &kx, /*self_reading=*/false, /*pad_rows=*/true);
+    }
+
+    const auto launch = [&](auto mirror, auto emit) {
+        scale_silu_f32_sycl<decltype(mirror)::value, decltype(emit)::value>(
+            (const float *) scale_node->src[0]->data, whole ? nullptr : (float *) scale_node->data,
+            (float *) silu->data, mir, q8, ggml_get_op_params_f32(scale_node, 0),
+            ggml_get_op_params_f32(scale_node, 1), scale_node->ne[0], ggml_nrows(scale_node), act_off, act_ne0,
+            ctx.stream());
+    };
+    if (mir != nullptr) {
+        launch(std::true_type{}, std::false_type{});
+    } else if (q8 != nullptr) {
+        launch(std::false_type{}, std::true_type{});
+        ggml_sycl_q8_emit_record(silu, (uint64_t) ggml_nrows(silu) * GGML_PAD(act_ne0, MATRIX_ROW_PADDING) / QK8_1 *
+                                           sizeof(block_q8_1));
+    } else {
+        launch(std::false_type{}, std::false_type{});
+    }
 }
 
 static void ggml_sycl_set_peer_access(const int n_tokens, [[maybe_unused]] int main_device) {
@@ -6551,9 +6634,10 @@ bool ggml_sycl_elide_f32_arm(ggml_backend_sycl_context & ctx, const ggml_tensor 
 // rendezvous: emit the SoA q8_1 copy from the producer and register it under the src1 float
 // pointer; the consumer's src1_q8_lookup compares variant and simply misses on any mismatch.
 // Off switch: GGML_SYCL_GLU_EMIT_Q8=0.
-char * ggml_sycl_q8_emit_for_next_matvec(ggml_backend_sycl_context & ctx,
-                                         const ggml_tensor * dst, int * kx,
-                                         bool self_reading) {
+// pad_rows: the producer writes rows padded to MATRIX_ROW_PADDING, zero tail included, as the consumer's quantize
+// and memset would. The other producers write unpadded rows, so they keep declining a row that needs padding.
+static char * q8_emit_for_next_matvec(ggml_backend_sycl_context & ctx, const ggml_tensor * dst, int * kx,
+                                      bool self_reading, bool pad_rows) {
     static const int emit  = ggml_sycl_get_env("GGML_SYCL_GLU_EMIT_Q8", 1);
     *kx = 0;
     if (emit == 0 || !ggml_sycl_src1_cache_enabled()) { return nullptr; }
@@ -6595,9 +6679,8 @@ char * ggml_sycl_q8_emit_for_next_matvec(ggml_backend_sycl_context & ctx,
     const char * why = nullptr;
     // The consumer must take the quantizing mat-vec path: not DMMV (reads f32 directly), and a
     // width can_use_mul_mat_vec_q admits -- wider rows take the GEMM path and never look up the
-    // q8_1 cache. MATRIX_ROW_PADDING-aligned ne00 makes the padded q8_1 row
-    // stride equal the natural one, which the emission's flat row math assumes (17408 and
-    // 5120 both qualify).
+    // q8_1 cache. Producers that write unpadded rows need a MATRIX_ROW_PADDING-aligned ne00, where the padded
+    // q8_1 row stride equals the natural one; a pad_rows producer writes the padded rows and their zero tail.
     // can_use_dequantize_mul_mat_vec being true does NOT mean DMMV runs: the dispatcher masks
     // it off whenever the reorder-MMVQ path is available and GGML_SYCL_PRIORITIZE_DMMV is
     // unset (the production state). The first cut of this gate declined on can_use_* and
@@ -6610,17 +6693,23 @@ char * ggml_sycl_q8_emit_for_next_matvec(ggml_backend_sycl_context & ctx,
     else if (tgt->ne[1] < 1)                                        { why = "rows"; }
     else if (tgt->ne[2] != 1 || tgt->ne[3] != 1)                    { why = "dims23"; }
     else if (!ggml_is_contiguous(tgt))                              { why = "noncontig"; }
-    else if (tgt->ne[0] % MATRIX_ROW_PADDING != 0)                  { why = "ne00%pad"; }
+    else if (!pad_rows && tgt->ne[0] % MATRIX_ROW_PADDING != 0)     { why = "ne00%pad"; }
     if (why != nullptr) {
         return nullptr;
     }
 
-    const size_t bytes  = (size_t) tgt->ne[1] * tgt->ne[0] * sizeof(block_q8_1) / QK8_1;
+    const size_t bytes  = (size_t) tgt->ne[1] * GGML_PAD(tgt->ne[0], MATRIX_ROW_PADDING) * sizeof(block_q8_1) / QK8_1;
     const size_t src_ne = (size_t) ggml_nelements(tgt);
     char * p = ggml_sycl_src1_q8_store_ext(ctx, (const void *) tgt->data, (const void *) ctx.stream(),
                                            bytes, src_ne, (size_t) tgt->ne[0], /*SoA=*/1, tgt, self_reading);
     *kx = (int) tgt->ne[0];
     return p;
+}
+
+char * ggml_sycl_q8_emit_for_next_matvec(ggml_backend_sycl_context & ctx,
+                                         const ggml_tensor * dst, int * kx,
+                                         bool self_reading) {
+    return q8_emit_for_next_matvec(ctx, dst, kx, self_reading, /*pad_rows=*/false);
 }
 
 // The f32 short-row mat-vec routing predicate, named so the dispatch site and the

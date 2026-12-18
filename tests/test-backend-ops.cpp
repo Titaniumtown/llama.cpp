@@ -19900,6 +19900,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_dsv4_hc_post(2560, n_tokens, true));       // synthetic, Qwen4-Exp kernel without the gate chain
     }
 
+    // Qwen4-35B-A3B decode widths (1, 3, 6 columns) and its 512-token ubatch
+    for (int64_t n_tokens : {1, 3, 6, 512}) {
+        test_cases.emplace_back(new test_dsv4_hc_pre(2048, 4, n_tokens, true));
+        test_cases.emplace_back(new test_dsv4_hc_post(2048, n_tokens, true, true, false, GGML_TYPE_F32, true));
+    }
+
     // Qwen3.8-Flash-Next pooled indexer prefill.
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 1088, 1024, 1, 1, GGML_TYPE_F32));
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 1088, 1024, 1, 1, GGML_TYPE_Q4_0));

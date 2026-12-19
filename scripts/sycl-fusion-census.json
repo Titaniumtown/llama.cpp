@@ -1,0 +1,24 @@
+{
+  "model": "Qwen4 35B-A3B IQ3_XXS (qwen4exp), MTP draft depth 2, -ub 512, q4_0 KV, q8_0 draft KV",
+  "classes_note": "cols is the column count of a graph's first quantized mat-mul: tokens for the 40-layer graph, 4 x tokens (hyper-connection streams) for the MTP graph",
+  "classes": [
+    {"name": "prefill", "nodes": [1000, 1000000], "cols": 512},
+    {"name": "verify", "nodes": [1000, 1000000], "cols": 3},
+    {"name": "verify2", "nodes": [1000, 1000000], "cols": 6},
+    {"name": "mtp_prefill", "nodes": [1, 999], "cols": 2048},
+    {"name": "draft", "nodes": [1, 189], "cols": 4},
+    {"name": "draft2", "nodes": [1, 189], "cols": 8},
+    {"name": "catchup", "nodes": [190, 999], "cols": 12},
+    {"name": "catchup2", "nodes": [190, 999], "cols": 24}
+  ],
+  "expected": {
+    "prefill": {"add_add": 120, "add_rms_norm_mul": 1, "add_unary_mul": 30, "elide_f32": 80, "f16_mirror": 159, "gdn_cache": 30, "rms_norm_mul": 152, "rms_norm_scale": 60, "src1_f16_hit": 199, "ssm_conv_silu": 30, "topk_moe": 40, "unary_mul": 40},
+    "verify": {"add_add": 120, "add_rms_norm_mul": 1, "add_unary_mul": 30, "gdn_cache": 30, "q8_emit": 169, "rms_norm_mul": 153, "rms_norm_scale": 60, "src1_q8_hit": 199, "ssm_conv_silu": 30, "topk_moe": 40, "unary_mul": 41},
+    "verify2": {"add_add": 120, "add_rms_norm_mul": 1, "add_unary_mul": 30, "gdn_cache": 30, "q8_emit": 169, "rms_norm_mul": 153, "rms_norm_scale": 60, "src1_q8_hit": 199, "ssm_conv_silu": 30, "topk_moe": 40, "unary_mul": 41},
+    "mtp_prefill": {"add_add": 3, "elide_f32": 2, "f16_mirror": 4, "rms_norm_mul": 8, "src1_f16_hit": 7, "topk_moe": 1, "unary_mul": 1},
+    "draft": {"add_add": 3, "glu": 1, "mul_mat_pair": 1, "q8_emit": 7, "rms_norm_mul": 9, "src1_q8_hit": 1, "topk_moe": 1, "unary_mul": 1},
+    "draft2": {"add_add": 3, "q8_emit": 8, "rms_norm_mul": 9, "src1_q8_hit": 8, "topk_moe": 1, "unary_mul": 1},
+    "catchup": {"add_add": 3, "q8_emit": 7, "rms_norm_mul": 8, "src1_q8_hit": 7, "topk_moe": 1, "unary_mul": 1},
+    "catchup2": {"add_add": 3, "q8_emit": 7, "rms_norm_mul": 8, "src1_q8_hit": 7, "topk_moe": 1, "unary_mul": 1}
+  }
+}

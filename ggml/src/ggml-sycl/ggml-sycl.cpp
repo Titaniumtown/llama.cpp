@@ -3513,6 +3513,80 @@ static inline bool ggml_sycl_op_is_view(enum ggml_op op) {
            op == GGML_OP_TRANSPOSE;
 }
 
+// per-graph matcher fires so a matcher whose anchor shape the graph builders stopped producing reads
+// as a missing name instead of a silent unfused fallback: GGML_SYCL_FUSION_CENSUS=1 prints one line
+// per graph, a fire costs one increment
+enum ggml_sycl_fusion_site {
+    GGML_SYCL_FUSE_TOPK_MOE,
+    GGML_SYCL_FUSE_RMS_NORM_MUL,
+    GGML_SYCL_FUSE_RMS_NORM_SCALE,
+    GGML_SYCL_FUSE_RMS_NORM_MUL_ADD,
+    GGML_SYCL_FUSE_ADD_RMS_NORM_MUL,
+    GGML_SYCL_FUSE_ADD_ADD,
+    GGML_SYCL_FUSE_UNARY_MUL,
+    GGML_SYCL_FUSE_ADD_UNARY_MUL,
+    GGML_SYCL_FUSE_ROPE_SET_ROWS,
+    GGML_SYCL_FUSE_SSM_CONV_SILU,
+    GGML_SYCL_FUSE_CONV_WRITEBACK,
+    GGML_SYCL_FUSE_CONV_WINDOW,
+    GGML_SYCL_FUSE_CONV_GATHER,
+    GGML_SYCL_FUSE_CONV_COLLAPSE,
+    GGML_SYCL_FUSE_CONV_PREFILL_FOLD,
+    GGML_SYCL_FUSE_CONV_REPLAY_FOLD,
+    GGML_SYCL_FUSE_GDN_CACHE,
+    GGML_SYCL_FUSE_CPY_BATCH,
+    GGML_SYCL_FUSE_GLU,
+    GGML_SYCL_FUSE_GLU_EPI,
+    GGML_SYCL_FUSE_MUL_MAT_PAIR,
+    GGML_SYCL_FUSE_MUL_MAT_DSA,
+    GGML_SYCL_FUSE_NE2_FOLD,
+    GGML_SYCL_FUSE_F16_MIRROR,
+    GGML_SYCL_FUSE_ELIDE_F32,
+    GGML_SYCL_FUSE_Q8_EMIT,
+    GGML_SYCL_FUSE_SRC1_F16_HIT,
+    GGML_SYCL_FUSE_SRC1_Q8_HIT,
+    GGML_SYCL_FUSE_COUNT
+};
+
+static const char * const ggml_sycl_fusion_site_names[GGML_SYCL_FUSE_COUNT] = {
+    "topk_moe",      "rms_norm_mul",     "rms_norm_scale",   "rms_norm_mul_add", "add_rms_norm_mul",
+    "add_add",       "unary_mul",        "add_unary_mul",    "rope_set_rows",    "ssm_conv_silu",
+    "conv_writeback", "conv_window",     "conv_gather",      "conv_collapse",    "conv_prefill_fold",
+    "conv_replay_fold", "gdn_cache",     "cpy_batch",        "glu",              "glu_epi",
+    "mul_mat_pair",  "mul_mat_dsa",      "ne2_fold",         "f16_mirror",       "elide_f32",
+    "q8_emit",       "src1_f16_hit",     "src1_q8_hit",
+};
+
+// per thread: a graph is dispatched start to end on one thread
+static thread_local uint32_t g_ggml_sycl_fusion_fires[GGML_SYCL_FUSE_COUNT];
+
+static inline void ggml_sycl_fusion_fired(ggml_sycl_fusion_site site) {
+    g_ggml_sycl_fusion_fires[site]++;
+}
+
+static bool ggml_sycl_fusion_census_enabled() {
+    static const bool on = ggml_sycl_get_env("GGML_SYCL_FUSION_CENSUS", 0) != 0;
+    return on;
+}
+
+// cols is the column count of the graph's first quantized mat-mul, the token count of a llama graph
+static void ggml_sycl_fusion_census_print(const ggml_cgraph * g) {
+    int64_t cols = 0;
+    for (int i = 0; i < g->n_nodes && cols == 0; i++) {
+        const ggml_tensor * n = g->nodes[i];
+        if (n->op == GGML_OP_MUL_MAT && ggml_is_quantized(n->src[0]->type)) {
+            cols = n->src[1]->ne[1];
+        }
+    }
+    std::string line = "fusion-census: nodes=" + std::to_string(g->n_nodes) + " cols=" + std::to_string(cols);
+    for (int s = 0; s < GGML_SYCL_FUSE_COUNT; s++) {
+        if (g_ggml_sycl_fusion_fires[s] != 0) {
+            line += std::string(" ") + ggml_sycl_fusion_site_names[s] + "=" + std::to_string(g_ggml_sycl_fusion_fires[s]);
+        }
+    }
+    fprintf(stderr, "%s\n", line.c_str());
+}
+
 // Hit only when the same slice was converted earlier in THIS graph and no node between
 // then and now writes over it. The walk is over graph nodes, which is a superset of what
 // executed, so a fused path that skipped nodes cannot hide a write. Bounded because a
@@ -3538,6 +3612,7 @@ static sycl::half * src1_f16_lookup(ggml_backend_sycl_context & ctx, const void 
             return nullptr;
         }
     }
+    ggml_sycl_fusion_fired(GGML_SYCL_FUSE_SRC1_F16_HIT);
     return c.buf->get();
 }
 
@@ -3597,6 +3672,7 @@ static char * src1_q8_lookup(ggml_backend_sycl_context & ctx, const void * key, 
             return nullptr;
         }
     }
+    ggml_sycl_fusion_fired(GGML_SYCL_FUSE_SRC1_Q8_HIT);
     return c.ext != nullptr ? c.ext : c.buf->get();
 }
 
@@ -3741,6 +3817,7 @@ int ggml_sycl_kv_reorder_seg(const ggml_tensor * t) {
 char * ggml_sycl_src1_q8_store_ext(ggml_backend_sycl_context & ctx, const void * key, const void * strm,
                                    size_t bytes, size_t src_ne, size_t row_ne, int variant,
                                    const ggml_tensor * out, bool self_reading) {
+    ggml_sycl_fusion_fired(GGML_SYCL_FUSE_Q8_EMIT);
     auto & c = ctx.src1_q8;
     // A producer whose OWN kernel reads the current entry (the glu-epi anchor consumes
     // the norm mirror and emits the GLU mirror from one launch) cannot use the pool:
@@ -6425,6 +6502,7 @@ sycl::half * ggml_sycl_f16_mirror_for_next_matmul(ggml_backend_sycl_context & ct
 
     // The lookup re-validates: same graph, bounded node distance, and no node between here
     // and the consumer writing over the f32 source. Storing cannot make a stale hit possible.
+    ggml_sycl_fusion_fired(GGML_SYCL_FUSE_F16_MIRROR);
     return src1_f16_store(ctx, dst->data, (const void *) ctx.stream(), ne, prod);
 }
 
@@ -6662,6 +6740,7 @@ bool ggml_sycl_elide_f32_arm(ggml_backend_sycl_context & ctx, const ggml_tensor 
     ctx.elide_f32.last      = it->second.last;
     ctx.elide_f32.remaining = it->second.n_consumers;
     ggml_sycl_elided_f32_record(dst);
+    ggml_sycl_fusion_fired(GGML_SYCL_FUSE_ELIDE_F32);
     return true;
 }
 
@@ -6793,6 +6872,9 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
     ggml_tensor src1_folded = *src1_in;
     ggml_tensor dst_folded  = *dst_in;
     const bool folded = fold_env && ggml_sycl_fold_ne2_columns(src0, src1_folded, dst_folded);
+    if (folded) {
+        ggml_sycl_fusion_fired(GGML_SYCL_FUSE_NE2_FOLD);
+    }
     // Re-point the copy's own src[1] at the folded operand. Downstream code is not required
     // to use the src1 handed to it -- should_reorder_tensor() ignores its src1 parameter
     // entirely and re-derives it as dst->src[1] -- and a struct copy carries the ORIGINAL
@@ -10328,6 +10410,9 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
     ggml_sycl_conv_window_match conv_window;
     ggml_sycl_op_prof prof;
     prof.begin(sycl_ctx->stream());
+    if (ggml_sycl_fusion_census_enabled()) {
+        std::fill(std::begin(g_ggml_sycl_fusion_fires), std::end(g_ggml_sycl_fusion_fires), 0);
+    }
 
     // KV reorder registration must precede every dispatch: the first graph that writes a
     // q8_0 cache also reads it through FLASH_ATTN_EXT, and the writer consults the
@@ -10463,6 +10548,7 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         // folded reads the cache row itself; the window kernel would read the unwritten gather.
         if (conv_window.concat == nullptr && node->op == GGML_OP_CONCAT && node != concat_fold_gather &&
             ggml_sycl_match_conv_window(cgraph, i, conv_window)) {
+            ggml_sycl_fusion_fired(GGML_SYCL_FUSE_CONV_WINDOW);
             continue;
         }
         if (conv_window.concat != nullptr) {
@@ -10482,6 +10568,7 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         const int nodes_to_skip = ggml_sycl_fuse(*sycl_ctx, cgraph, i);
         prof.mark_cheap("HOST/fuse-scan", 0);
         if (nodes_to_skip != 0) {
+            ggml_sycl_fusion_fired(GGML_SYCL_FUSE_TOPK_MOE);
             prof.mark(node, cgraph, i, nodes_to_skip + 1);
             i += nodes_to_skip;
             continue;
@@ -10496,11 +10583,13 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
 #endif
         if (node->op == GGML_OP_GET_ROWS && g_ggml_sycl_enable_fusion) {
             if (!replay_live && find_conv_replay_fold(cgraph, i, &replay)) {
+                ggml_sycl_fusion_fired(GGML_SYCL_FUSE_CONV_REPLAY_FOLD);
                 replay_live = true;
                 continue;  // no dispatch: the CONCAT reads the cache cells itself
             }
             ggml_tensor * cat_st = find_conv_state_gather(prof, cgraph, i);
             if (ggml_tensor * cat = cat_st) {
+                ggml_sycl_fusion_fired(GGML_SYCL_FUSE_CONV_GATHER);
                 concat_fold_gather = cat;
                 concat_gather_node = node;
                 continue;  // no dispatch: the CONCAT reads the cache row directly
@@ -10517,6 +10606,7 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             ggml_tensor * ccpy  = nullptr;
             ggml_tensor * csilu = nullptr;
             if (find_conv_collapse(cgraph, i, gth, &cconv, &ccpy, &csilu)) {
+                ggml_sycl_fusion_fired(GGML_SYCL_FUSE_CONV_COLLAPSE);
                 ggml_sycl_ssm_conv_collapsed(*sycl_ctx, cconv, csilu, gth, node, ccpy);
                 collapse_cpy  = ccpy;
                 collapse_conv = cconv;
@@ -10531,6 +10621,7 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         if (node->op == GGML_OP_CONCAT && g_ggml_sycl_enable_fusion) {
             conv_prefill_fold f;
             if (find_conv_prefill_fold(cgraph, i, &f)) {
+                ggml_sycl_fusion_fired(GGML_SYCL_FUSE_CONV_PREFILL_FOLD);
                 ggml_sycl_ssm_conv_prefill_fold(*sycl_ctx, node, f.conv, f.silu,
                                                 f.wb_base, f.wb_stride, f.wb_s2, f.wb_count);
                 if (prefill_fold_live) {
@@ -10552,6 +10643,7 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             ggml_sycl_gated_delta_net_fused_cache fused_state_cpy;
             const int gdn_nodes_to_skip = ggml_sycl_try_gdn_cache_fusion(cgraph, i, fused_state_cpy);
             if (gdn_nodes_to_skip > 0) {
+                ggml_sycl_fusion_fired(GGML_SYCL_FUSE_GDN_CACHE);
                 ggml_sycl_op_gated_delta_net_fused_cache(*sycl_ctx, node, fused_state_cpy);
                 prof.mark(node);
                 i += gdn_nodes_to_skip;
@@ -10563,6 +10655,7 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         // rms_norm+mul(+add) fusion below normalizes first and cannot match this order.
         if (node->op == GGML_OP_ADD &&
             ggml_sycl_can_fuse(cgraph, i, { GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL }, {})) {
+            ggml_sycl_fusion_fired(GGML_SYCL_FUSE_ADD_RMS_NORM_MUL);
             ggml_sycl_op_add_rms_norm_mul_fused(*sycl_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
             prof.mark(node, cgraph, i, 3);
             i += 2;
@@ -10571,6 +10664,7 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
 
         if (node->op == GGML_OP_ROPE &&
             ggml_sycl_can_fuse(cgraph, i, { GGML_OP_ROPE, GGML_OP_VIEW, GGML_OP_SET_ROWS }, {})) {
+            ggml_sycl_fusion_fired(GGML_SYCL_FUSE_ROPE_SET_ROWS);
             ggml_sycl_rope_fused(*sycl_ctx, node, cgraph->nodes[i + 2]);
             prof.mark(node, cgraph, i, 3);
             i += 2;
@@ -10579,6 +10673,7 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
 
         if (node->op == GGML_OP_RMS_NORM &&
             ggml_sycl_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD }, {})) {
+            ggml_sycl_fusion_fired(GGML_SYCL_FUSE_RMS_NORM_MUL_ADD);
             ggml_sycl_op_rms_norm_fused_add(*sycl_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
             i += 2;
             continue;
@@ -10626,6 +10721,7 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
                                     ncols >= ggml_sycl_xmx_min_cols(node->src[0]->type) &&
                                     ncols <= g_ggml_sycl_xmx_max_cols;
             if (pattern_ok && !xmx_anchor) {
+                ggml_sycl_fusion_fired(GGML_SYCL_FUSE_GLU_EPI);
                 sycl_ctx->mmvq_glu_epi_out          = glu;
                 sycl_ctx->mmvq_glu_epi_other        = first;
                 sycl_ctx->mmvq_glu_epi_anchor_is_up = glu->src[1] == node;
@@ -10654,6 +10750,7 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             ((ggml_tensor_extra_gpu *) node->src[0]->extra)->optimized_feature.reorder) {
             mul_mat_pair_fusion pf;
             if (find_mul_mat_pair(cgraph, i, pf)) {
+                ggml_sycl_fusion_fired(GGML_SYCL_FUSE_MUL_MAT_PAIR);
                 sycl_ctx->mmvq_pair_other         = pf.other;
                 sycl_ctx->mmvq_pair_anchor_is_dsa = pf.anchor_is_dsa;
                 sycl_ctx->mmvq_dsa_out            = pf.dsa_mul;
@@ -10707,6 +10804,7 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             ggml_sycl_can_fuse(cgraph, i,
                                { GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL },
                                { GGML_UNARY_OP_SOFTPLUS })) {
+            ggml_sycl_fusion_fired(GGML_SYCL_FUSE_MUL_MAT_DSA);
             ggml_tensor * mul        = cgraph->nodes[i + 4];
             sycl_ctx->mmvq_dsa_out   = mul;
             sycl_ctx->mmvq_dsa_bias  = cgraph->nodes[i + 2]->src[1];
@@ -10722,6 +10820,7 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         }
         if (node->op == GGML_OP_RMS_NORM &&
             ggml_sycl_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL }, {})) {
+            ggml_sycl_fusion_fired(GGML_SYCL_FUSE_RMS_NORM_MUL);
             ggml_sycl_op_rms_norm_fused(*sycl_ctx, node, cgraph->nodes[i + 1]);
             prof.mark(node, cgraph, i, 2);
             i++;
@@ -10732,6 +10831,7 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         // them.
         if (node->op == GGML_OP_RMS_NORM &&
             ggml_sycl_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_SCALE }, {})) {
+            ggml_sycl_fusion_fired(GGML_SYCL_FUSE_RMS_NORM_SCALE);
             ggml_sycl_op_rms_norm_scale_fused(*sycl_ctx, node, cgraph->nodes[i + 1]);
             prof.mark(node, cgraph, i, 2);
             i++;
@@ -10739,6 +10839,7 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         }
         if (node->op == GGML_OP_ADD &&
             ggml_sycl_can_fuse(cgraph, i, { GGML_OP_ADD, GGML_OP_ADD }, {})) {
+            ggml_sycl_fusion_fired(GGML_SYCL_FUSE_ADD_ADD);
             ggml_sycl_op_add_add_fused(*sycl_ctx, node, cgraph->nodes[i + 1]);
             prof.mark(node, cgraph, i, 2);
             i++;
@@ -10749,6 +10850,7 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
 
         if (node->op == GGML_OP_CPY && g_ggml_sycl_enable_fusion && ssm_wb_conv == nullptr) {
             if (ggml_tensor * conv = find_ssm_conv_for_writeback(cgraph, i)) {
+                ggml_sycl_fusion_fired(GGML_SYCL_FUSE_CONV_WRITEBACK);
                 // No dispatch: the ssm_conv below stores these bytes straight from the
                 // registers it already loaded to convolve them.
                 ssm_wb_conv = conv;
@@ -10764,6 +10866,7 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
                 ssm_wb_conv = nullptr;
                 ssm_wb_cpy  = nullptr;
                 if (silu) {
+                    ggml_sycl_fusion_fired(GGML_SYCL_FUSE_SSM_CONV_SILU);
                     ggml_sycl_ssm_conv_fused(*sycl_ctx, node, cgraph->nodes[i + 1], wb);
                     prof.mark(node, cgraph, i, 2);
                     i++;
@@ -10794,6 +10897,7 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             (ggml_sycl_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SILU }) ||
              ggml_sycl_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SIGMOID }) ||
              ggml_sycl_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SOFTPLUS }))) {
+            ggml_sycl_fusion_fired(GGML_SYCL_FUSE_UNARY_MUL);
             ggml_sycl_fused_unary_mul(*sycl_ctx, node, cgraph->nodes[i + 1]);
             prof.mark(node, cgraph, i, 2);
             i++;
@@ -10803,6 +10907,7 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             (ggml_sycl_can_fuse(cgraph, i, { GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SILU }) ||
              ggml_sycl_can_fuse(cgraph, i, { GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SIGMOID }) ||
              ggml_sycl_can_fuse(cgraph, i, { GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SOFTPLUS }))) {
+            ggml_sycl_fusion_fired(GGML_SYCL_FUSE_ADD_UNARY_MUL);
             ggml_sycl_fused_add_unary_mul(*sycl_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
             prof.mark(node, cgraph, i, 3);
             i += 2;
@@ -10882,6 +10987,7 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
                 last           = j;
             }
             if (count >= 2) {
+                ggml_sycl_fusion_fired(GGML_SYCL_FUSE_CPY_BATCH);
                 ggml_sycl_cpy_batch(*sycl_ctx, batch, count);
                 prof.mark(node, cgraph, i, last - i + 1);
                 i = last;
@@ -10900,6 +11006,7 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         if (node->op == GGML_OP_MUL_MAT && i + 2 < cgraph->n_nodes &&
             cgraph->nodes[i + 2]->op == GGML_OP_GLU && cgraph->nodes[i + 2]->ne[1] <= fuse_glu_max_ncols &&
             ggml_sycl_mul_mat_glu_fused(*sycl_ctx, cgraph, i)) {
+            ggml_sycl_fusion_fired(GGML_SYCL_FUSE_GLU);
             prof.mark(node, cgraph, i, 3);
             i += 2;
             continue;
@@ -10936,6 +11043,9 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
     // the in-loop check above cannot see a consumer that is the graph's last node
     GGML_ASSERT(sycl_ctx->elide_f32.key == nullptr && "f32 store elided but its consumer never took the mirror");
     prof.flush();
+    if (ggml_sycl_fusion_census_enabled()) {
+        ggml_sycl_fusion_census_print(cgraph);
+    }
 }
 
 #ifdef GGML_SYCL_GRAPH

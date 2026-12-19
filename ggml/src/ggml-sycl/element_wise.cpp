@@ -1319,14 +1319,36 @@ void ggml_sycl_op_add_unary_mul_fused(ggml_backend_sycl_context & ctx, ggml_tens
     dispatch_fused_unary_op(ggml_get_unary_op(unary_node), dispatch_op);
 }
 
+// a column slice of a merged projection (the GDN output gate z, the decay gate alpha) is read through
+// its strides so the fused chain keeps one flat launch instead of falling back to a gather
+struct fused_src_strides {
+    sycl::uint3 ne0, ne1, ne2;
+    size_t      s0, s1, s2, s3;
+};
+
+static fused_src_strides fused_src_strides_of(const ggml_tensor * t) {
+    const size_t ts = ggml_type_size(t->type);
+    return { init_fastdiv_values((uint32_t) t->ne[0]), init_fastdiv_values((uint32_t) t->ne[1]),
+             init_fastdiv_values((uint32_t) t->ne[2]), t->nb[0] / ts, t->nb[1] / ts, t->nb[2] / ts, t->nb[3] / ts };
+}
+
+static __dpct_inline__ size_t fused_src_offset(uint32_t i, const fused_src_strides & s) {
+    sycl::uint2    dm = fast_div_modulo(i, s.ne0);
+    const uint32_t i0 = dm.y();
+    dm                = fast_div_modulo(dm.x(), s.ne1);
+    const uint32_t i1 = dm.y();
+    dm                = fast_div_modulo(dm.x(), s.ne2);
+    return i0 * s.s0 + i1 * s.s1 + dm.y() * s.s2 + dm.x() * s.s3;
+}
+
 // Fused UNARY(silu|sigmoid|softplus) + MUL: dst = op(unary_src) * other_src, with
-// unary_src and other_src separate contiguous same-shape tensors. Elides the
+// other_src contiguous and unary_src contiguous or (STRIDED) read through its strides. Elides the
 // standalone unary launch and its HBM round-trip of the unary output. Mirrors
 // the fused unary+mul path in ggml-cuda.
-template <bool MIRROR, bool Q8, bool ELIDE, typename T, typename Op>
+template <bool MIRROR, bool Q8, bool ELIDE, bool STRIDED, typename T, typename Op>
 static void fused_unary_mul_launch(const T * a, const T * b, T * dst, sycl::half * mir,
                                    char * q8, const int q8_kx,
-                                   const int64_t k, queue_ptr stream, Op op) {
+                                   const int64_t k, queue_ptr stream, Op op, const fused_src_strides sa) {
     static_assert(!ELIDE || MIRROR, "an elided f32 store needs the f16 mirror to exist");
     static_assert(!(ELIDE && Q8), "the q8_1 emission reads dst back out of memory");
     const uint32_t num_blocks = ceil_div((uint32_t) k, SYCL_GLU_BLOCK_SIZE);
@@ -1334,7 +1356,7 @@ static void fused_unary_mul_launch(const T * a, const T * b, T * dst, sycl::half
         sycl::nd_range<1>(num_blocks * sycl::range<1>(SYCL_GLU_BLOCK_SIZE), sycl::range<1>(SYCL_GLU_BLOCK_SIZE)),
         [=](sycl::nd_item<1> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
             SYCL_GLOBAL_ID_LOOP(k, item_ct1) {
-                const T v = op(a[i]) * b[i];
+                const T v = op(a[STRIDED ? fused_src_offset((uint32_t) i, sa) : i]) * b[i];
                 if constexpr (!ELIDE) {
                     dst[i] = v;
                 }
@@ -1354,13 +1376,18 @@ static void fused_unary_mul_launch(const T * a, const T * b, T * dst, sycl::half
 template <typename T, typename Op>
 static void fused_unary_mul_sycl(const T * a, const T * b, T * dst, const int64_t k, queue_ptr stream, Op op,
                                  sycl::half * mir = nullptr, char * q8 = nullptr, int q8_kx = 0,
-                                 bool elide = false) {
-    if (mir != nullptr) {
-        if (elide) { fused_unary_mul_launch<true,  false, true >(a, b, dst, mir, q8, q8_kx, k, stream, op); }
-        else       { fused_unary_mul_launch<true,  false, false>(a, b, dst, mir, q8, q8_kx, k, stream, op); }
-    }
-    else if (q8 != nullptr) { fused_unary_mul_launch<false, true,  false>(a, b, dst, mir, q8, q8_kx, k, stream, op); }
-    else                    { fused_unary_mul_launch<false, false, false>(a, b, dst, mir, q8, q8_kx, k, stream, op); }
+                                 bool elide = false, const fused_src_strides * sa = nullptr) {
+    const auto pick = [&](auto strided) {
+        constexpr bool          S = decltype(strided)::value;
+        const fused_src_strides s = S ? *sa : fused_src_strides{};
+        if (mir != nullptr) {
+            if (elide) { fused_unary_mul_launch<true,  false, true,  S>(a, b, dst, mir, q8, q8_kx, k, stream, op, s); }
+            else       { fused_unary_mul_launch<true,  false, false, S>(a, b, dst, mir, q8, q8_kx, k, stream, op, s); }
+        }
+        else if (q8 != nullptr) { fused_unary_mul_launch<false, true,  false, S>(a, b, dst, mir, q8, q8_kx, k, stream, op, s); }
+        else                    { fused_unary_mul_launch<false, false, false, S>(a, b, dst, mir, q8, q8_kx, k, stream, op, s); }
+    };
+    if (sa != nullptr) { pick(std::true_type{}); } else { pick(std::false_type{}); }
 }
 
 // Fused ADD(bias) + UNARY + MUL(scale) with per-ne0 broadcast of bias and scale:
@@ -1371,16 +1398,22 @@ static void fused_unary_mul_sycl(const T * a, const T * b, T * dst, const int64_
 // recovers that fusion and additionally folds in the standalone bias add.
 template <typename T, typename Op>
 static void fused_add_unary_mul_sycl(const T * a, const T * bias, const T * scale, T * dst,
-                                     const int64_t k, const int ne0, queue_ptr stream, Op op) {
+                                     const int64_t k, const int ne0, queue_ptr stream, Op op,
+                                     const fused_src_strides * sa) {
     const uint32_t num_blocks = ceil_div((uint32_t) k, SYCL_GLU_BLOCK_SIZE);
-    stream->parallel_for(
-        sycl::nd_range<1>(num_blocks * sycl::range<1>(SYCL_GLU_BLOCK_SIZE), sycl::range<1>(SYCL_GLU_BLOCK_SIZE)),
-        [=](sycl::nd_item<1> item_ct1) {
-            SYCL_GLOBAL_ID_LOOP(k, item_ct1) {
-                const int h = (int) (i % ne0);
-                dst[i] = op((T) (a[i] + bias[h])) * scale[h];
-            }
-        });
+    const auto     launch     = [&](auto strided) {
+        constexpr bool          S = decltype(strided)::value;
+        const fused_src_strides s = S ? *sa : fused_src_strides{};
+        stream->parallel_for(
+            sycl::nd_range<1>(num_blocks * sycl::range<1>(SYCL_GLU_BLOCK_SIZE), sycl::range<1>(SYCL_GLU_BLOCK_SIZE)),
+            [=](sycl::nd_item<1> item_ct1) {
+                SYCL_GLOBAL_ID_LOOP(k, item_ct1) {
+                    const int h = (int) (i % ne0);
+                    dst[i] = op((T) (a[S ? fused_src_offset((uint32_t) i, s) : i] + bias[h])) * scale[h];
+                }
+            });
+    };
+    if (sa != nullptr) { launch(std::true_type{}); } else { launch(std::false_type{}); }
 }
 
 // Plain binary MUL with a producer-side q8_1 emission. The GDN gating chain's second
@@ -1412,12 +1445,15 @@ static inline void ggml_sycl_op_fused_unary_mul(ggml_backend_sycl_context & ctx,
     const ggml_tensor * unary_src = unary_node->src[0];
     const ggml_tensor * other_src = (mul_node->src[0] == unary_node) ? mul_node->src[1] : mul_node->src[0];
 
-    GGML_ASSERT(ggml_is_contiguous(unary_src) && ggml_is_contiguous(other_src) && ggml_is_contiguous(mul_node));
+    GGML_ASSERT(ggml_is_contiguous(other_src) && ggml_is_contiguous(mul_node));
     GGML_ASSERT(ggml_are_same_shape(unary_src, other_src) && ggml_are_same_shape(unary_src, mul_node));
 
     const int64_t       k      = ggml_nelements(mul_node);
     queue_ptr           stream = ctx.stream();
     const ggml_unary_op uop    = ggml_get_unary_op(unary_node);
+    const bool                strided = !ggml_is_contiguous(unary_src);
+    const fused_src_strides   sa_v    = strided ? fused_src_strides_of(unary_src) : fused_src_strides{};
+    const fused_src_strides * sa      = strided ? &sa_v : nullptr;
 
     switch (mul_node->type) {
         case GGML_TYPE_F32: {
@@ -1437,9 +1473,9 @@ static inline void ggml_sycl_op_fused_unary_mul(ggml_backend_sycl_context & ctx,
             int          q8_kx  = 0;
             char *       q8_out = mir == nullptr ? ggml_sycl_q8_emit_for_next_matvec(ctx, mul_node, &q8_kx) : nullptr;
             switch (uop) {
-                case GGML_UNARY_OP_SILU:     fused_unary_mul_sycl<float>(a, b, d, k, stream, [](auto x) { return op_silu(x); }, mir, q8_out, q8_kx, elide); break;
-                case GGML_UNARY_OP_SIGMOID:  fused_unary_mul_sycl<float>(a, b, d, k, stream, [](auto x) { return op_sigmoid(x); }, mir, q8_out, q8_kx, elide); break;
-                case GGML_UNARY_OP_SOFTPLUS: fused_unary_mul_sycl<float>(a, b, d, k, stream, [](auto x) { return op_softplus(x); }, mir, q8_out, q8_kx, elide); break;
+                case GGML_UNARY_OP_SILU:     fused_unary_mul_sycl<float>(a, b, d, k, stream, [](auto x) { return op_silu(x); }, mir, q8_out, q8_kx, elide, sa); break;
+                case GGML_UNARY_OP_SIGMOID:  fused_unary_mul_sycl<float>(a, b, d, k, stream, [](auto x) { return op_sigmoid(x); }, mir, q8_out, q8_kx, elide, sa); break;
+                case GGML_UNARY_OP_SOFTPLUS: fused_unary_mul_sycl<float>(a, b, d, k, stream, [](auto x) { return op_softplus(x); }, mir, q8_out, q8_kx, elide, sa); break;
                 default: GGML_ABORT("fused unary+mul: unsupported unary op");
             }
             break;
@@ -1449,9 +1485,9 @@ static inline void ggml_sycl_op_fused_unary_mul(ggml_backend_sycl_context & ctx,
             const sycl::half * b = (const sycl::half *) other_src->data;
             sycl::half *       d = (sycl::half *) mul_node->data;
             switch (uop) {
-                case GGML_UNARY_OP_SILU:     fused_unary_mul_sycl<sycl::half>(a, b, d, k, stream, [](auto x) { return op_silu(x); }); break;
-                case GGML_UNARY_OP_SIGMOID:  fused_unary_mul_sycl<sycl::half>(a, b, d, k, stream, [](auto x) { return op_sigmoid(x); }); break;
-                case GGML_UNARY_OP_SOFTPLUS: fused_unary_mul_sycl<sycl::half>(a, b, d, k, stream, [](auto x) { return op_softplus(x); }); break;
+                case GGML_UNARY_OP_SILU:     fused_unary_mul_sycl<sycl::half>(a, b, d, k, stream, [](auto x) { return op_silu(x); }, nullptr, nullptr, 0, false, sa); break;
+                case GGML_UNARY_OP_SIGMOID:  fused_unary_mul_sycl<sycl::half>(a, b, d, k, stream, [](auto x) { return op_sigmoid(x); }, nullptr, nullptr, 0, false, sa); break;
+                case GGML_UNARY_OP_SOFTPLUS: fused_unary_mul_sycl<sycl::half>(a, b, d, k, stream, [](auto x) { return op_softplus(x); }, nullptr, nullptr, 0, false, sa); break;
                 default: GGML_ABORT("fused unary+mul: unsupported unary op");
             }
             break;
@@ -1467,13 +1503,16 @@ static inline void ggml_sycl_op_fused_add_unary_mul(ggml_backend_sycl_context & 
     const ggml_tensor * bias  = add_node->src[1];
     const ggml_tensor * scale = (mul_node->src[0] == unary_node) ? mul_node->src[1] : mul_node->src[0];
 
-    GGML_ASSERT(ggml_is_contiguous(a) && ggml_is_contiguous(mul_node));
+    GGML_ASSERT(ggml_is_contiguous(mul_node));
     GGML_ASSERT(bias->ne[0] == a->ne[0] && scale->ne[0] == a->ne[0]);
 
     const int64_t       k      = ggml_nelements(mul_node);
     const int           ne0    = (int) a->ne[0];
     queue_ptr           stream = ctx.stream();
     const ggml_unary_op uop    = ggml_get_unary_op(unary_node);
+    const bool                strided = !ggml_is_contiguous(a);
+    const fused_src_strides   sa_v    = strided ? fused_src_strides_of(a) : fused_src_strides{};
+    const fused_src_strides * sa      = strided ? &sa_v : nullptr;
 
     GGML_ASSERT(mul_node->type == GGML_TYPE_F32);
     const float * pa = (const float *) a->data;
@@ -1481,9 +1520,9 @@ static inline void ggml_sycl_op_fused_add_unary_mul(ggml_backend_sycl_context & 
     const float * ps = (const float *) scale->data;
     float *       d  = (float *) mul_node->data;
     switch (uop) {
-        case GGML_UNARY_OP_SILU:     fused_add_unary_mul_sycl<float>(pa, pb, ps, d, k, ne0, stream, [](auto x) { return op_silu(x); }); break;
-        case GGML_UNARY_OP_SIGMOID:  fused_add_unary_mul_sycl<float>(pa, pb, ps, d, k, ne0, stream, [](auto x) { return op_sigmoid(x); }); break;
-        case GGML_UNARY_OP_SOFTPLUS: fused_add_unary_mul_sycl<float>(pa, pb, ps, d, k, ne0, stream, [](auto x) { return op_softplus(x); }); break;
+        case GGML_UNARY_OP_SILU:     fused_add_unary_mul_sycl<float>(pa, pb, ps, d, k, ne0, stream, [](auto x) { return op_silu(x); }, sa); break;
+        case GGML_UNARY_OP_SIGMOID:  fused_add_unary_mul_sycl<float>(pa, pb, ps, d, k, ne0, stream, [](auto x) { return op_sigmoid(x); }, sa); break;
+        case GGML_UNARY_OP_SOFTPLUS: fused_add_unary_mul_sycl<float>(pa, pb, ps, d, k, ne0, stream, [](auto x) { return op_softplus(x); }, sa); break;
         default: GGML_ABORT("fused add+unary+mul: unsupported unary op");
     }
 }

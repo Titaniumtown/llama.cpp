@@ -225,6 +225,27 @@ static bool ggml_sycl_fused_unary_has_kernel(ggml_unary_op unary_op) {
            unary_op == GGML_UNARY_OP_SOFTPLUS;
 }
 
+// the fused unary chains read their activation through whole-element strides at a 32-bit flat index
+// and write dst flat; a strided activation may share storage the allocator freed for dst (its last
+// reader is the unfused unary), and then another work-item's store would overwrite it before its read
+static bool ggml_sycl_fused_src_ok(const ggml_tensor * src, const ggml_tensor * dst) {
+    const size_t ts = ggml_type_size(src->type);
+    if (ggml_nelements(src) >= ((int64_t) 1 << 31) || src->nb[0] % ts != 0 || src->nb[1] % ts != 0 ||
+        src->nb[2] % ts != 0 || src->nb[3] % ts != 0) {
+        return false;
+    }
+    if (ggml_is_contiguous(src)) {
+        return true;
+    }
+    size_t extent = ts;
+    for (int d = 0; d < GGML_MAX_DIMS; d++) {
+        extent += (size_t) (src->ne[d] - 1) * src->nb[d];
+    }
+    const char * s0 = (const char *) src->data;
+    const char * d0 = (const char *) dst->data;
+    return s0 + extent <= d0 || d0 + ggml_nbytes(dst) <= s0;
+}
+
 bool ggml_sycl_can_fuse(const ggml_cgraph * cgraph, int node_idx, std::initializer_list<enum ggml_op> ops,
                         std::initializer_list<enum ggml_unary_op> unary_ops) {
 #ifndef NDEBUG
@@ -482,13 +503,10 @@ bool ggml_sycl_can_fuse(const ggml_cgraph * cgraph, int node_idx, std::initializ
             return false;
         }
 
-        // the kernel indexes both sources and the destination FLAT (a[i], b[i], dst[i]
-        // over nelements), so all three must be fully contiguous and equally shaped.
-        // contiguous_1 is not enough: a permuted tensor keeps contiguous rows while its
-        // higher-dim strides are shuffled, and the flat walk then reads the wrong bytes
-        // -- accepted here, it died on the kernel's assert instead of declining
-        // (test-backend-ops SILU_MUL f16 ne=[5,7,11,13] swap=1).
-        if (!ggml_is_contiguous(unary->src[0]) || !ggml_is_contiguous(other) ||
+        // the kernel indexes the other source and the destination flat, so both must be fully
+        // contiguous and shaped like the unary; the unary source is read through its strides
+        // (at more than one token the GDN output gate is a column slice of the qkvz projection)
+        if (!ggml_sycl_fused_src_ok(unary->src[0], mul) || !ggml_is_contiguous(other) ||
             !ggml_are_same_shape(other, unary) || !ggml_is_contiguous(mul)) {
             return false;
         }
@@ -536,36 +554,6 @@ bool ggml_sycl_can_fuse(const ggml_cgraph * cgraph, int node_idx, std::initializ
         return true;
     }
 
-    if (ops.size() == 2 && ops.begin()[0] == GGML_OP_UNARY && ops.begin()[1] == GGML_OP_MUL &&
-        unary_ops.size() == 1 &&
-        (unary_ops.begin()[0] == GGML_UNARY_OP_SILU || unary_ops.begin()[0] == GGML_UNARY_OP_SIGMOID ||
-         unary_ops.begin()[0] == GGML_UNARY_OP_SOFTPLUS)) {
-        const ggml_tensor * unary = cgraph->nodes[node_idx];
-        const ggml_tensor * mul   = cgraph->nodes[node_idx + 1];
-
-        if (ggml_get_unary_op(unary) != unary_ops.begin()[0]) {
-            return false;
-        }
-        if (unary->type != GGML_TYPE_F32 && unary->type != GGML_TYPE_F16) {
-            return false;
-        }
-        if (unary->type != mul->type) {
-            return false;
-        }
-
-        const ggml_tensor * other = (mul->src[0] == unary) ? mul->src[1] : mul->src[0];
-        if (other->type != unary->type) {
-            return false;
-        }
-        // fused kernel indexes all three tensors flat: require full contiguity
-        if (!ggml_is_contiguous(other) || !ggml_is_contiguous(unary->src[0]) ||
-            !ggml_are_same_shape(other, unary)) {
-            return false;
-        }
-
-        return true;
-    }
-
     // add(bias) + unary + mul(scale): the delta-net alpha-gate softplus(alpha+dt)*a.
     // Linear chain, but bias and scale are ne0 vectors broadcast over the outer dims,
     // which stops the same-shape unary+mul fusion firing once n_tokens>1 (MTP verify).
@@ -594,9 +582,10 @@ bool ggml_sycl_can_fuse(const ggml_cgraph * cgraph, int node_idx, std::initializ
             mul->type != GGML_TYPE_F32) {
             return false;
         }
-        // full activation contiguous, output same shape; bias/scale are ne0 vectors
+        // the activation is read through its strides (at more than one token alpha is a column
+        // slice of the beta/alpha projection), the output flat; bias/scale are ne0 vectors
         // broadcast over the outer dims (a single contiguous row each)
-        if (!ggml_is_contiguous(a) || !ggml_is_contiguous(mul) || !ggml_are_same_shape(a, mul)) {
+        if (!ggml_sycl_fused_src_ok(a, mul) || !ggml_is_contiguous(mul) || !ggml_are_same_shape(a, mul)) {
             return false;
         }
         if (bias->ne[0] != a->ne[0] || scale->ne[0] != a->ne[0] ||

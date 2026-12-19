@@ -4751,12 +4751,20 @@ struct test_unary_mul : public test_case {
             a = ggml_view_4d(ctx, base, ne[0], ne[1], ne[2], ne[3], base->nb[1], base->nb[2], base->nb[3],
                              ne[0] * base->nb[0]);
         } else if (layout == "strided_dim1") {
-            // contiguous rows but a strided dim 1: not ggml_is_contiguous_1, must not fuse
+            // contiguous rows with dim 1 strided: fused through the strided kernel
             std::array<int64_t, 4> ne_w = ne;
             ne_w[1] *= 3;
             ggml_tensor * base = ggml_new_tensor(ctx, type, 4, ne_w.data());
             ggml_set_name(base, "a");
             a = ggml_view_4d(ctx, base, ne[0], ne[1], ne[2], ne[3], base->nb[1], base->nb[2], base->nb[3], 0);
+            b = ggml_new_tensor(ctx, type, 4, ne.data());
+        } else if (layout == "qkvz") {
+            // the GDN output gate past one token: [ne0, ne1] per token, a column slice of the merged
+            // qkvz projection whose rows carry the qkv columns first
+            ggml_tensor * base = ggml_new_tensor_2d(ctx, type, 3 * ne[0] * ne[1], ne[2] * ne[3]);
+            ggml_set_name(base, "qkvz");
+            a = ggml_view_4d(ctx, base, ne[0], ne[1], ne[2], ne[3], ne[0] * base->nb[0], base->nb[1],
+                             base->nb[1] * ne[2], 2 * ne[0] * ne[1] * base->nb[0]);
             b = ggml_new_tensor(ctx, type, 4, ne.data());
         } else if (layout == "bcast") {
             a = ggml_new_tensor(ctx, type, 4, ne.data());
@@ -4858,11 +4866,20 @@ struct test_add_unary_mul : public test_case {
         : op(op), type(type), ne(ne), swap(swap), layout(std::move(layout)), tail(std::move(tail)) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * a = ggml_new_tensor(ctx, type, 4, ne.data());
+        ggml_tensor * a = nullptr;
+        if (layout == "ba_view") {
+            // alpha past one token: the second half of each row of the merged beta/alpha projection
+            ggml_tensor * ba = ggml_new_tensor_4d(ctx, type, 2 * ne[0], ne[1], ne[2], ne[3]);
+            ggml_set_name(ba, "ba");
+            a = ggml_view_4d(ctx, ba, ne[0], ne[1], ne[2], ne[3], ba->nb[1], ba->nb[2], ba->nb[3],
+                             ne[0] * ba->nb[0]);
+        } else {
+            a = ggml_new_tensor(ctx, type, 4, ne.data());
+        }
         ggml_set_name(a, "a");
 
         std::array<int64_t, 4> ne_v = { ne[0], 1, 1, 1 };
-        if (layout == "bcast") {
+        if (layout == "bcast" || layout == "ba_view") {
             // one ne0 row each, broadcast over the outer dims, which is the alpha-gate form
         } else if (layout == "same_shape") {
             // no broadcast at all; fuses only while the activation is a single row
@@ -13819,8 +13836,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_unary_mul(op, type, { 128, 2, 2, 2 }, false, "rep_ne0"));
             test_cases.emplace_back(new test_unary_mul(op, type, { 128, 2, 2, 2 }, false, "view_mid"));
             test_cases.emplace_back(new test_unary_mul(op, type, { 128, 2, 2, 2 }, false, "gate"));
-            // must not fuse
+            // the qwen4exp GDN output gate at the solo and paired verify widths
+            test_cases.emplace_back(new test_unary_mul(op, type, { 128, 48, 3, 1 }, true, "qkvz"));
+            test_cases.emplace_back(new test_unary_mul(op, type, { 128, 48, 3, 2 }, true, "qkvz"));
             test_cases.emplace_back(new test_unary_mul(op, type, { 128, 2, 2, 2 }, false, "strided_dim1"));
+            // must not fuse
             test_cases.emplace_back(new test_unary_mul(op, type, { 128, 2, 2, 2 }, false, "packed", "reuse"));
         }
     }
@@ -13834,6 +13854,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_add_unary_mul(op, GGML_TYPE_F32, { 32, 1, 1, 1 }, false, "same_shape"));
         test_cases.emplace_back(new test_add_unary_mul(op, GGML_TYPE_F32, { 32, 1, 1, 1 }, true, "same_shape"));
         test_cases.emplace_back(new test_add_unary_mul(op, GGML_TYPE_F32, { 32, 7, 1, 1 }, false, "bcast", "consumer"));
+        // the qwen4exp decay gate past one token (solo and paired verify, a prompt ubatch)
+        test_cases.emplace_back(new test_add_unary_mul(op, GGML_TYPE_F32, { 32, 3, 1, 1 }, false, "ba_view"));
+        test_cases.emplace_back(new test_add_unary_mul(op, GGML_TYPE_F32, { 32, 3, 2, 1 }, false, "ba_view"));
+        test_cases.emplace_back(new test_add_unary_mul(op, GGML_TYPE_F32, { 32, 512, 1, 1 }, false, "ba_view"));
         // must not fuse
         test_cases.emplace_back(new test_add_unary_mul(op, GGML_TYPE_F32, { 32, 7, 1, 1 }, false, "same_shape"));
         test_cases.emplace_back(new test_add_unary_mul(op, GGML_TYPE_F32, { 32, 7, 1, 1 }, false, "rep_ne0"));

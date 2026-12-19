@@ -5,6 +5,43 @@
 
 #include "common.hpp"
 
+// per-graph matcher fires so a matcher whose anchor shape the graph builders stopped producing reads
+// as a missing name instead of a silent unfused fallback: GGML_SYCL_FUSION_CENSUS=1 prints one line
+// per graph, a fire costs one increment
+enum ggml_sycl_fusion_site {
+    GGML_SYCL_FUSE_TOPK_MOE,
+    GGML_SYCL_FUSE_RMS_NORM_MUL,
+    GGML_SYCL_FUSE_RMS_NORM_SCALE,
+    GGML_SYCL_FUSE_RMS_NORM_MUL_ADD,
+    GGML_SYCL_FUSE_ADD_RMS_NORM_MUL,
+    GGML_SYCL_FUSE_ADD_ADD,
+    GGML_SYCL_FUSE_UNARY_MUL,
+    GGML_SYCL_FUSE_ADD_UNARY_MUL,
+    GGML_SYCL_FUSE_ROPE_SET_ROWS,
+    GGML_SYCL_FUSE_SSM_CONV_SILU,
+    GGML_SYCL_FUSE_CONV_WRITEBACK,
+    GGML_SYCL_FUSE_CONV_WINDOW,
+    GGML_SYCL_FUSE_CONV_GATHER,
+    GGML_SYCL_FUSE_CONV_COLLAPSE,
+    GGML_SYCL_FUSE_CONV_PREFILL_FOLD,
+    GGML_SYCL_FUSE_CONV_REPLAY_FOLD,
+    GGML_SYCL_FUSE_GDN_CACHE,
+    GGML_SYCL_FUSE_CPY_BATCH,
+    GGML_SYCL_FUSE_GLU,
+    GGML_SYCL_FUSE_GLU_EPI,
+    GGML_SYCL_FUSE_MUL_MAT_PAIR,
+    GGML_SYCL_FUSE_MUL_MAT_DSA,
+    GGML_SYCL_FUSE_NE2_FOLD,
+    GGML_SYCL_FUSE_F16_MIRROR,
+    GGML_SYCL_FUSE_ELIDE_F32,
+    GGML_SYCL_FUSE_Q8_EMIT,
+    GGML_SYCL_FUSE_SRC1_F16_HIT,
+    GGML_SYCL_FUSE_SRC1_Q8_HIT,
+    GGML_SYCL_FUSE_COUNT
+};
+
+void ggml_sycl_record_fusion_fire(ggml_sycl_fusion_site site);
+
 // Backend-side fusability test. `ops` names a candidate op sequence starting at cgraph node
 // `node_idx`, and `unary_ops` the GGML_UNARY_OP each GGML_OP_UNARY in `ops` must carry, in
 // order; the result is true only if ggml considers that subgraph fusable *and* the SYCL

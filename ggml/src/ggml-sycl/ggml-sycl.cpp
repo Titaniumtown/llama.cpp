@@ -12573,9 +12573,18 @@ bool ggml_backend_sycl_comm_allreduce_tensor(void * comm_ctx_v, struct ggml_tens
         return true;
     }
 
-    // BF16 large path: 6 SYCL submissions per allreduce, but the
-    // cross-device memcpy is HALF the bytes. Pure bit-shift
-    // conversion (no rounding) — matches ggml's truncating fp32->bf16.
+    // BF16 large path: 6 SYCL submissions per allreduce, halving cross-device
+    // bytes using round-to-nearest-even (matching ggml_compute_fp32_to_bf16) and
+    // adding both compressed halves in the same order on both devices so replicas
+    // stay bit-identical.
+    auto fp32_to_bf16_rte = [](float f) -> uint16_t {
+        const uint32_t u = sycl::bit_cast<uint32_t>(f);
+        if ((u & 0x7fffffffu) > 0x7f800000u) {
+            return (uint16_t) ((u >> 16) | 64);
+        }
+        return (uint16_t) ((u + (0x7fffu + ((u >> 16) & 1u))) >> 16);
+    };
+
     uint16_t * outbox0 = (uint16_t *) buf0;
     uint16_t * inbox0  = outbox0 + nelem;
     uint16_t * outbox1 = (uint16_t *) buf1;
@@ -12583,29 +12592,31 @@ bool ggml_backend_sycl_comm_allreduce_tensor(void * comm_ctx_v, struct ggml_tens
 
     // Phase A: compress each device's local partial in parallel.
     q0->parallel_for(sycl::range<1>(nelem), [=](sycl::id<1> i) {
-        outbox0[i] = (uint16_t) (sycl::bit_cast<uint32_t>(out0[i]) >> 16);
+        outbox0[i] = fp32_to_bf16_rte(out0[i]);
     });
 
     q1->parallel_for(sycl::range<1>(nelem), [=](sycl::id<1> i) {
-        outbox1[i] = (uint16_t) (sycl::bit_cast<uint32_t>(out1[i]) >> 16);
+        outbox1[i] = fp32_to_bf16_rte(out1[i]);
     });
 
     // Phase B: exchange the compressed bytes (in-order queues keep this after the compress kernels).
     const size_t bf16_bytes = nelem * sizeof(uint16_t);
     ggml_sycl_comm_xchg x = comm_ctx->comm_exchange(comm_ctx, q0, q1, inbox0, outbox1, inbox1, outbox0, bf16_bytes);
 
-    // Phase C: decompress + add into local FP32 partial.
+    // Phase C: decompress and add device0 + device1 in canonical order on both devices.
     q0->submit([&](sycl::handler & h) {
         if (x.fast) { h.depends_on(x.e[0]); }
         h.parallel_for(sycl::range<1>(nelem), [=](sycl::id<1> i) {
-            out0[i] += sycl::bit_cast<float>(((uint32_t) inbox0[i]) << 16);
+            out0[i] = sycl::bit_cast<float>(((uint32_t) outbox0[i]) << 16)
+                    + sycl::bit_cast<float>(((uint32_t) inbox0[i]) << 16);
         });
     });
 
     q1->submit([&](sycl::handler & h) {
         if (x.fast) { h.depends_on(x.e[1]); }
         h.parallel_for(sycl::range<1>(nelem), [=](sycl::id<1> i) {
-            out1[i] += sycl::bit_cast<float>(((uint32_t) inbox1[i]) << 16);
+            out1[i] = sycl::bit_cast<float>(((uint32_t) inbox1[i]) << 16)
+                    + sycl::bit_cast<float>(((uint32_t) outbox1[i]) << 16);
         });
     });
 

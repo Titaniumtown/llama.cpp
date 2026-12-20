@@ -31,6 +31,7 @@ int test_parallel_workers(int default_workers);
 // and the default, so a suite run without --seed is byte-for-byte the run that
 // produced every measurement recorded in this series. Set by --seed only.
 extern int64_t g_test_seed;
+extern int g_test_replay_runs;
 
 // splitmix64: the mixer. The point of using one and not `seed + slice` is that
 // adjacent integers make std::default_random_engine's first outputs correlated --

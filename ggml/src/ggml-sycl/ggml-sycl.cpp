@@ -366,12 +366,6 @@ static ggml_sycl_device_info ggml_sycl_init() {
     GGML_ASSERT(info.device_count <= GGML_SYCL_MAX_DEVICES);
 
     int64_t total_vram = 0;
-/* This is a bit misleading;  reserved for later */
-// #if defined(GGML_SYCL_SUPPORT_XMX) && !defined(GGML_SYCL_FORCE_MMQ)
-//     GGML_LOG_INFO("%s: GGML_SYCL_SUPPORT_XMX: yes\n", __func__);
-// #else
-//     GGML_LOG_INFO("%s: GGML_SYCL_SUPPORT_XMX: no\n", __func__);
-// #endif
     for (int i = 0; i < info.device_count; ++i) {
         dpct::device_info prop;
         auto & device = dpct::dev_mgr::instance().get_device(i);
@@ -649,11 +643,7 @@ static void ggml_check_sycl() try {
         g_ggml_sycl_xmx_glu_max_cols =
             std::clamp(ggml_sycl_get_env("GGML_SYCL_XMX_GLU_MAX_COLS", GGML_SYCL_XMX_GLU_MAX_COLS), 0, GGML_SYCL_XMX_GLU_MAX_COLS);
         g_ggml_sycl_prioritize_dmmv = ggml_sycl_get_env("GGML_SYCL_PRIORITIZE_DMMV", 0);
-#ifdef GGML_SYCL_FORCE_MMQ
-        g_ggml_sycl_force_mmq = ggml_sycl_get_env("GGML_SYCL_FORCE_MMQ", 1);
-#else
         g_ggml_sycl_force_mmq = ggml_sycl_get_env("GGML_SYCL_FORCE_MMQ", 0);
-#endif
         g_ggml_sycl_graph_eviction_timeout = ggml_sycl_get_env("GGML_SYCL_GRAPH_EVICTION_TIMEOUT", 10);
         g_ggml_sycl_graph_record_threshold = std::max(1, ggml_sycl_get_env("GGML_SYCL_GRAPH_RECORD_THRESHOLD", 8));
         g_ggml_sycl_xmx_gather_types = ggml_sycl_get_env("GGML_SYCL_XMX_GATHER_TYPES", GGML_SYCL_XMX_GATHER_TYPES_DEFAULT);
@@ -725,12 +715,6 @@ static void ggml_check_sycl() try {
         GGML_LOG_INFO("  GGML_SYCL_XMX_EMULATION: yes (dpas and joint_matrix in software, slow)\n");
 #else
         GGML_LOG_INFO("  GGML_SYCL_XMX_EMULATION: no\n");
-#endif
-
-#if defined(GGML_SYCL_FORCE_MMQ)
-        GGML_LOG_INFO("  GGML_SYCL_FORCE_MMQ: yes\n");
-#else
-        GGML_LOG_INFO("  GGML_SYCL_FORCE_MMQ: no\n");
 #endif
 
 #if defined(GGML_SYCL_SUPPORT_XMX)
@@ -867,13 +851,6 @@ static void ggml_check_sycl() try {
         GGML_LOG_INFO("  GGML_SYCL_SPARSE_FA_DEBUG: %d\n", g_ggml_sycl_debug_sparse_fa);
         GGML_LOG_INFO("  GGML_SYCL_SPARSE_FA_MARGIN: %d\n", g_ggml_sycl_sparse_fa_margin);
 
-/* NOT REMOVE, keep it for next optimize for XMX.
-#if defined(GGML_SYCL_SUPPORT_XMX) && !defined(GGML_SYCL_FORCE_MMQ)
-        fprintf(stderr, "%s: GGML_SYCL_SUPPORT_XMX: yes\n", __func__);
-#else
-        fprintf(stderr, "%s: GGML_SYCL_SUPPORT_XMX: no\n", __func__);
-#endif
-*/
 #ifdef GGML_SYCL_GRAPH
         if (g_ggml_sycl_enable_graph) {
             for (unsigned int i = 0; i < dpct::dev_mgr::instance().device_count(); ++i) {

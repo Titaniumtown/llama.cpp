@@ -11677,8 +11677,10 @@ static bool ggml_sycl_graph_update_required(ggml_sycl_graph * graph, ggml_cgraph
 
     graph->uid = cgraph->uid;
 
+    bool reset_exec = false;
     if ((int) graph->node_props.size() != cgraph->n_nodes) {
-        res = true;
+        res        = true;
+        reset_exec = true;
         graph->node_props.resize(cgraph->n_nodes);
     }
 
@@ -11687,17 +11689,47 @@ static bool ggml_sycl_graph_update_required(ggml_sycl_graph * graph, ggml_cgraph
         memcpy(&prop.node, cgraph->nodes[i], sizeof(ggml_tensor));
 
         for (int j = 0; j < GGML_MAX_SRC; ++j) {
-            if (cgraph->nodes[i]->src[j]) {
-                prop.node_src_data_ptrs[j] = cgraph->nodes[i]->src[j]->data;
-                memcpy(prop.node_src_ne[j], cgraph->nodes[i]->src[j]->ne, sizeof(prop.node_src_ne[j]));
-                memcpy(prop.node_src_nb[j], cgraph->nodes[i]->src[j]->nb, sizeof(prop.node_src_nb[j]));
+            if (const ggml_tensor * src = cgraph->nodes[i]->src[j]) {
+                prop.node_src_data_ptrs[j] = src->data;
+                memcpy(prop.node_src_ne[j], src->ne, sizeof(prop.node_src_ne[j]));
+                memcpy(prop.node_src_nb[j], src->nb, sizeof(prop.node_src_nb[j]));
+                prop.node_src_type[j]      = src->type;
+                prop.node_src_view_offs[j] = src->view_offs;
+                prop.node_src_view_src[j]  = src->view_src;
+                prop.node_src_extra[j]     = src->extra;
+            } else {
+                prop.node_src_type[j] = GGML_TYPE_COUNT;
             }
         }
 
         if (res || memcmp(&graph->node_props[i], &prop, sizeof(prop)) != 0) {
+            const auto & prev = graph->node_props[i];
+            if (!reset_exec &&
+                (prev.node.op != prop.node.op || prev.node.type != prop.node.type ||
+                 prev.node.flags != prop.node.flags ||
+                 prev.node.buffer != prop.node.buffer ||
+                 prev.node.view_offs != prop.node.view_offs ||
+                 prev.node.view_src != prop.node.view_src ||
+                 prev.node.extra != prop.node.extra ||
+                 memcmp(prev.node.src, prop.node.src, sizeof(prop.node.src)) != 0 ||
+                 memcmp(prev.node.ne, prop.node.ne, sizeof(prop.node.ne)) != 0 ||
+                 memcmp(prev.node.nb, prop.node.nb, sizeof(prop.node.nb)) != 0 ||
+                 memcmp(prev.node.op_params, prop.node.op_params, sizeof(prop.node.op_params)) != 0 ||
+                 memcmp(prev.node_src_ne, prop.node_src_ne, sizeof(prop.node_src_ne)) != 0 ||
+                 memcmp(prev.node_src_nb, prop.node_src_nb, sizeof(prop.node_src_nb)) != 0 ||
+                 memcmp(prev.node_src_type, prop.node_src_type, sizeof(prop.node_src_type)) != 0 ||
+                 memcmp(prev.node_src_view_offs, prop.node_src_view_offs, sizeof(prop.node_src_view_offs)) != 0 ||
+                 memcmp(prev.node_src_view_src, prop.node_src_view_src, sizeof(prop.node_src_view_src)) != 0 ||
+                 memcmp(prev.node_src_extra, prop.node_src_extra, sizeof(prop.node_src_extra)) != 0)) {
+                reset_exec = true;
+            }
             graph->node_props[i] = prop;
             res = true;
         }
+    }
+
+    if (reset_exec) {
+        graph->exec_graph.reset();
     }
 
     return res;

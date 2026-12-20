@@ -566,6 +566,10 @@ struct ggml_sycl_graph {
         void *      node_src_data_ptrs[GGML_MAX_SRC];
         int64_t     node_src_ne[GGML_MAX_SRC][GGML_MAX_DIMS];
         size_t      node_src_nb[GGML_MAX_SRC][GGML_MAX_DIMS];
+        ggml_type   node_src_type[GGML_MAX_SRC];
+        size_t      node_src_view_offs[GGML_MAX_SRC];
+        void *      node_src_view_src[GGML_MAX_SRC];
+        void *      node_src_extra[GGML_MAX_SRC];
     };
 
     std::unique_ptr<sycl_ex::command_graph<sycl_ex::graph_state::executable>> exec_graph = nullptr;

@@ -5333,7 +5333,7 @@ static void ggml_sycl_mul_mat_batched_sycl(ggml_backend_sycl_context & ctx, cons
                                                         src1_f16, dpct::library_data_t::real_half, s11, smb, beta, dst_ddf,
                                                         mkl_data_type, ne0, ne1 * ne0, ne12 * ne13, mkl_compute_type)));
         } else {
-            const int ne23 = ne12 * ne13;
+            const int64_t ne23 = ne12 * ne13;
 
             ggml_sycl_pool_alloc<const void *> ptrs_src(ctx.pool(), 2 * ne23);
             ggml_sycl_pool_alloc<void *>       ptrs_dst(ctx.pool(), 1 * ne23);
@@ -5345,13 +5345,14 @@ static void ggml_sycl_mul_mat_batched_sycl(ggml_backend_sycl_context & ctx, cons
             matrix_info_t<float> * const matrix_info      = acquired.first;
             const size_t                 matrix_info_slot = acquired.second;
 
-            sycl::range<3> block_dims(1, ne12, ne13);
+            const sycl::range<3> local_dims(1, 16, 16);
+            const sycl::range<3> global_dims(1, ((size_t) ne12 + 15) / 16 * 16, ((size_t) ne13 + 15) / 16 * 16);
             queue->submit([&](sycl::handler & cgh) {
                 const void ** ptrs_src_get = ptrs_src.get();
                 void **       ptrs_dst_get = ptrs_dst.get();
                 size_t        nb12_scaled  = src1->type == GGML_TYPE_F16 ? nb12 : s12 * sizeof(sycl::half);
                 size_t        nb13_scaled  = src1->type == GGML_TYPE_F16 ? nb13 : s13 * sizeof(sycl::half);
-                cgh.parallel_for(sycl::nd_range<3>(block_dims, block_dims), [=](sycl::nd_item<3> item_ct1) {
+                cgh.parallel_for(sycl::nd_range<3>(global_dims, local_dims), [=](sycl::nd_item<3> item_ct1) {
                     k_compute_batched_ptrs(src0_f16, src1_f16, dst_ddf, ptrs_src_get, ptrs_dst_get, ne12, ne13, ne23, nb02,
                                            nb03, nb12_scaled, nb13_scaled, nbd2, nbd3, r2, r3, item_ct1);
                 });

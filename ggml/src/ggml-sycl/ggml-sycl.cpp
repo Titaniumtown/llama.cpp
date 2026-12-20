@@ -1142,7 +1142,7 @@ static void ggml_backend_sycl_buffer_set_tensor(ggml_backend_buffer_t buffer,
 
 
     auto stream = &(dpct::dev_mgr::instance().get_device(ctx->device).default_queue());
-    SYCL_CHECK(CHECK_TRY_ERROR(dpct::dev_mgr::instance().get_device(ctx->device).queues_wait_and_throw()));
+    SYCL_CHECK(CHECK_TRY_ERROR(ggml_sycl_wait_device_queues(ctx->device)));
     // Note: the data is copied to a host buffer first, then to the device. It's workaround for mmap() issue on PVC GPU.
     // This function will be called during load model from disk.
     SYCL_CHECK(CHECK_TRY_ERROR(ggml_sycl_copy_host_to_device(ctx->device, *stream, (char *) tensor->data + offset, (const char *) data, size)));
@@ -1188,6 +1188,7 @@ static void ggml_backend_sycl_buffer_get_tensor(ggml_backend_buffer_t buffer,
 
     ggml_sycl_set_device(ctx->device);
     auto stream = dpct::dev_mgr::instance().get_device(ctx->device).default_queue();
+    SYCL_CHECK(CHECK_TRY_ERROR(ggml_sycl_wait_device_queues(ctx->device)));
 
     SYCL_CHECK(CHECK_TRY_ERROR(
         stream.memcpy(data, (const char *)tensor->data + offset, size)
@@ -1278,21 +1279,9 @@ ggml_backend_sycl_buffer_cpy_tensor(ggml_backend_buffer_t buffer,
         ggml_backend_sycl_buffer_context * dst_ctx = (ggml_backend_sycl_buffer_context *)dst->buffer->context;
 
         ggml_sycl_set_device(src_ctx->device);
-        /*
-        DPCT1009:198: SYCL uses exceptions to report errors and does not use the
-        error codes. The original code was commented out and a warning string
-        was inserted. You need to rewrite this code.
-        */
-        SYCL_CHECK(CHECK_TRY_ERROR(
-            dpct::dev_mgr::instance().get_device(src_ctx->device).queues_wait_and_throw()));
+        SYCL_CHECK(CHECK_TRY_ERROR(ggml_sycl_wait_device_queues(src_ctx->device)));
         ggml_sycl_set_device(dst_ctx->device);
-        /*
-        DPCT1009:199: SYCL uses exceptions to report errors and does not use the
-        error codes. The original code was commented out and a warning string
-        was inserted. You need to rewrite this code.
-        */
-        SYCL_CHECK(CHECK_TRY_ERROR(
-            dpct::dev_mgr::instance().get_device(dst_ctx->device).queues_wait_and_throw()));
+        SYCL_CHECK(CHECK_TRY_ERROR(ggml_sycl_wait_device_queues(dst_ctx->device)));
         /*
         DPCT1009:200: SYCL uses exceptions to report errors and does not use the
         error codes. The original code was commented out and a warning string
@@ -1337,8 +1326,7 @@ static void ggml_backend_sycl_buffer_clear(ggml_backend_buffer_t buffer,
 
     ggml_sycl_set_device(ctx->device);
     queue_ptr stream = ctx->stream;
-    SYCL_CHECK(
-        CHECK_TRY_ERROR(dpct::get_current_device().queues_wait_and_throw()));
+    SYCL_CHECK(CHECK_TRY_ERROR(ggml_sycl_wait_device_queues(ctx->device)));
 
     constexpr size_t MAX_CHUNK = 2ULL << 30;  // 2 GiB
     for (size_t off = 0; off < buffer->size; off += MAX_CHUNK) {
@@ -1371,6 +1359,7 @@ static void ggml_backend_sycl_buffer_memset_tensor(ggml_backend_buffer_t buffer,
         GGML_ABORT("Error: Tensor data pointer is null.\n");
     }
     ggml_sycl_elided_f32_purge_overwrite(tensor, offset, size);
+    SYCL_CHECK(CHECK_TRY_ERROR(ggml_sycl_wait_device_queues(ctx->device)));
     void * target_ptr = static_cast<char *>(tensor->data) + offset;
     SYCL_CHECK(CHECK_TRY_ERROR((*stream).memset(target_ptr, value, size)));
     SYCL_CHECK(CHECK_TRY_ERROR((*stream).wait()));
@@ -6198,6 +6187,27 @@ static bool should_reorder_tensor(ggml_backend_sycl_context& ctx, const ggml_ten
            ggml_sycl_mmvq_chunks(ctx.device, dst->src[0], dst->src[1], dst);
 }
 
+static void ggml_sycl_commit_reorder(ggml_backend_sycl_context * ctx, const ggml_tensor * src0,
+                                     ggml_tensor_extra_gpu * extra) {
+    static std::mutex reorder_mutex;
+    std::lock_guard<std::mutex> lock(reorder_mutex);
+    if (__atomic_load_n(&extra->optimized_feature.reorder, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    if (reorder_qw(src0, ctx->stream())) {
+        // Wait for async reorder kernels to complete on this context's queue before publishing
+        // the flag so another context's queue cannot read partially rewritten weights.
+#ifdef GGML_SYCL_GRAPH
+        if (ctx->stream()->ext_oneapi_get_state() != sycl_ex::queue_state::recording) {
+            SYCL_CHECK(CHECK_TRY_ERROR(ctx->stream()->wait()));
+        }
+#else
+        SYCL_CHECK(CHECK_TRY_ERROR(ctx->stream()->wait()));
+#endif
+        __atomic_store_n(&extra->optimized_feature.reorder, true, __ATOMIC_RELEASE);
+    }
+}
+
 static void opt_for_reorder(ggml_backend_sycl_context * ctx, const ggml_tensor * src0, const ggml_tensor * /* src1 */,
                             ggml_tensor * dst, mul_mat_algo mm_algorithm) {
     if (!should_reorder_tensor(*ctx, dst, mm_algorithm)) {
@@ -6205,7 +6215,7 @@ static void opt_for_reorder(ggml_backend_sycl_context * ctx, const ggml_tensor *
     }
 
     ggml_tensor_extra_gpu * extra = static_cast<ggml_tensor_extra_gpu *>(src0->extra);
-    if (!extra || extra->optimized_feature.reorder) {
+    if (!extra || __atomic_load_n(&extra->optimized_feature.reorder, __ATOMIC_ACQUIRE)) {
         return;  // Skip permutations and already reordered tensors
     }
 
@@ -6227,9 +6237,7 @@ static void opt_for_reorder(ggml_backend_sycl_context * ctx, const ggml_tensor *
             break;
     }
 
-    if (reorder_qw(src0, ctx->stream())) {
-        extra->optimized_feature.reorder = true;  // Used to decode/dequan in next steps and avoid re-reordering
-    }
+    ggml_sycl_commit_reorder(ctx, src0, extra);
 }
 
 // Lazily reorder supported MoE expert weights once their fused path is used.
@@ -6276,12 +6284,10 @@ static void opt_for_reorder_id(ggml_backend_sycl_context * ctx, const ggml_tenso
         return;
     }
     ggml_tensor_extra_gpu * extra = static_cast<ggml_tensor_extra_gpu *>(src0->extra);
-    if (!extra || extra->optimized_feature.reorder) {
+    if (!extra || __atomic_load_n(&extra->optimized_feature.reorder, __ATOMIC_ACQUIRE)) {
         return;
     }
-    if (reorder_qw(src0, ctx->stream())) {
-        extra->optimized_feature.reorder = true;
-    }
+    ggml_sycl_commit_reorder(ctx, src0, extra);
 }
 
 

@@ -685,13 +685,11 @@ namespace dpct
 
       void queues_wait_and_throw() {
         std::unique_lock<mutex_type> lock(m_mutex);
+        std::vector<sycl::queue> queues = _queues;
         lock.unlock();
-        for (auto &q : _queues) {
+        for (auto &q : queues) {
             q.wait_and_throw();
         }
-        // Guard the destruct of current_queues to make sure the ref count is
-        // safe.
-        lock.lock();
       }
 
       sycl::queue create_queue(bool enable_exception_handler = false) {

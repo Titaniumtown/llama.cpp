@@ -515,10 +515,19 @@ struct ggml_sycl_dnnl_ctx_deleter {
 };
 #endif
 
+void ggml_sycl_register_context_queue(int device, const sycl::queue & q);
+void ggml_sycl_unregister_context_queue(int device, const sycl::queue & q);
+void ggml_sycl_wait_device_queues(int device);
+
 struct ggml_backend_sycl_context {
     int device;
     std::string name;
     optimize_feature opt_feature;
+
+    // Destroyed last (declared before pools, caches, oneDNN handles, and SYCL graphs),
+    // giving each backend instance its own in-order queue in the device's context so
+    // contexts never share synchronization or graph-recording state.
+    std::unique_ptr<sycl::queue> own_queues[GGML_SYCL_MAX_DEVICES];
 
     // Set while dispatching a mat-vec whose per-row epilogue has been folded in:
     //     out[row] = softplus(dot(row) + bias[row]) * scale[row]
@@ -692,12 +701,28 @@ struct ggml_backend_sycl_context {
         src1_q8.variant = -1;
     }
 
-    queue_ptr qptrs[GGML_SYCL_MAX_DEVICES] = { nullptr };
+    static std::unique_ptr<sycl::queue> make_context_queue(int dev) {
+        auto & base_q = dpct::get_device(dev).default_queue();
+        std::unique_ptr<sycl::queue> q;
+        if (base_q.has_property<sycl::property::queue::enable_profiling>()) {
+            q = std::make_unique<sycl::queue>(
+                base_q.get_context(), base_q.get_device(), dpct::exception_handler,
+                sycl::property_list(sycl::property::queue::in_order(),
+                                    sycl::property::queue::enable_profiling()));
+        } else {
+            q = std::make_unique<sycl::queue>(
+                base_q.get_context(), base_q.get_device(), dpct::exception_handler,
+                sycl::property_list(sycl::property::queue::in_order()));
+        }
+        ggml_sycl_register_context_queue(dev, *q);
+        return q;
+    }
 
     explicit ggml_backend_sycl_context(int device) :
         device(device),
         name(GGML_SYCL_NAME + std::to_string(device)) {
         opt_feature = ggml_sycl_info().devices[device].opt_feature;
+        own_queues[device] = make_context_queue(device);
     }
 
     // src1_f16.buf is owned by src1_pools, and members are destroyed in REVERSE declaration
@@ -710,6 +735,16 @@ struct ggml_backend_sycl_context {
     // populates the cache. The results had already been printed by then, which is exactly what
     // makes it easy to miss.
     ~ggml_backend_sycl_context() {
+        for (int i = 0; i < GGML_SYCL_MAX_DEVICES; ++i) {
+            if (own_queues[i] != nullptr) {
+                try {
+                    own_queues[i]->wait_and_throw();
+                } catch (const std::exception & exc) {
+                    GGML_LOG_ERROR("%s: exception waiting on device %d queue: %s\n", __func__, i, exc.what());
+                }
+                ggml_sycl_unregister_context_queue(i, *own_queues[i]);
+            }
+        }
         src1_f16_reset();
         src1_q8_reset();
         if (src1_q8_ext_buf != nullptr) {
@@ -718,10 +753,10 @@ struct ggml_backend_sycl_context {
     }
 
     queue_ptr stream(int dev) {
-        if (qptrs[dev] == nullptr) {
-            qptrs[dev] = &(dpct::get_device(dev).default_queue());
+        if (own_queues[dev] == nullptr) {
+            own_queues[dev] = make_context_queue(dev);
         }
-        return qptrs[dev];
+        return own_queues[dev].get();
     }
 
     queue_ptr stream() {

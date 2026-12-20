@@ -179,7 +179,30 @@ static void rwkv_wkv7_f32_kernel(
     }
 }
 
+static bool rwkv_wkv_supported(const ggml_tensor * dst, const int n_srcs) {
+    if (dst == nullptr || dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst)) {
+        return false;
+    }
+    for (int i = 0; i < n_srcs; ++i) {
+        if (dst->src[i] == nullptr || dst->src[i]->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst->src[i])) {
+            return false;
+        }
+    }
+    const int64_t C = dst->ne[0];
+    const int64_t H = dst->src[0]->ne[1];
+    return H > 0 && C > 0 && C % H == 0 && (C / H == WKV_BLOCK_SIZE || C / H == WKV_BLOCK_SIZE * 2);
+}
+
+bool ggml_sycl_rwkv_wkv6_supported(const ggml_tensor * dst) {
+    return rwkv_wkv_supported(dst, 6);
+}
+
+bool ggml_sycl_rwkv_wkv7_supported(const ggml_tensor * dst) {
+    return rwkv_wkv_supported(dst, 7);
+}
+
 void ggml_sycl_op_rwkv_wkv6(ggml_backend_sycl_context& ctx, ggml_tensor* dst) {
+    GGML_ASSERT(ggml_sycl_rwkv_wkv6_supported(dst));
     const float* k_d = (const float*)dst->src[0]->data;
     const float* v_d = (const float*)dst->src[1]->data;
     const float* r_d = (const float*)dst->src[2]->data;
@@ -235,6 +258,7 @@ void ggml_sycl_op_rwkv_wkv6(ggml_backend_sycl_context& ctx, ggml_tensor* dst) {
 }
 
 void ggml_sycl_op_rwkv_wkv7(ggml_backend_sycl_context& ctx, ggml_tensor* dst) {
+    GGML_ASSERT(ggml_sycl_rwkv_wkv7_supported(dst));
     const float* r_d = (const float*)dst->src[0]->data;
     const float* w_d = (const float*)dst->src[1]->data;
     const float* k_d = (const float*)dst->src[2]->data;

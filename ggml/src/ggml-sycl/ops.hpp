@@ -48,6 +48,7 @@ bool ggml_sycl_fwht_supported(const ggml_tensor * src, const ggml_tensor * dst);
 void ggml_sycl_op_get_rows(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
 void ggml_sycl_op_get_rows_back(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
 
+bool ggml_sycl_gated_linear_attn_supported(const ggml_tensor * dst);
 void ggml_sycl_op_gated_linear_attn(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
 
 void ggml_sycl_op_im2col(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
@@ -105,6 +106,8 @@ void ggml_sycl_op_top_k_rows(ggml_backend_sycl_context & ctx, ggml_tensor * dst)
 void ggml_sycl_op_timestep_embedding(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
 void ggml_sycl_upscale(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
 
+bool ggml_sycl_rwkv_wkv6_supported(const ggml_tensor * dst);
+bool ggml_sycl_rwkv_wkv7_supported(const ggml_tensor * dst);
 void ggml_sycl_op_rwkv_wkv6(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
 void ggml_sycl_op_rwkv_wkv7(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
 

@@ -16,6 +16,8 @@ struct ggml_sycl_gated_delta_net_fused_cache {
     int64_t in_nb3[4] = {}; // seq stride in elements
 };
 
+bool ggml_sycl_gated_delta_net_supported(const ggml_tensor * dst);
+
 void ggml_sycl_op_gated_delta_net(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
 
 // XMX combination of the chunked prompt kernel on this device (GGML_SYCL_GDN_CHUNKED and F16 operands), -1: the

@@ -13,45 +13,50 @@
 #include "ops.hpp"
 
 static void timestep_embedding_f32(
-        const float * timesteps, float * dst, const int nb1,
+        const float * timesteps, float * dst, const int64_t ne00, const size_t nb1,
         const int dim, const int max_period, const sycl::nd_item<3> &item_ct1) {
     // item_ct1.get_group(1)(blockIDx.y): idx of timesteps->ne[0]
     // item_ct1.get_group(2) (blockIDx.x): idx of ((dim + 1) / 2) / BLOCK_SIZE
-    int i = item_ct1.get_group(1);
-    int j = item_ct1.get_local_id(2) + item_ct1.get_group(2) * item_ct1.get_local_range(2);
-    float * embed_data = (float *)((char *)dst +  i*nb1);
+    const int j = item_ct1.get_local_id(2) + item_ct1.get_group(2) * item_ct1.get_local_range(2);
+    const int half = dim / 2;
+    for (int64_t i = (int64_t)item_ct1.get_group(1); i < ne00; i += (int64_t)item_ct1.get_group_range(1)) {
+        float * embed_data = (float *)((char *)dst + (size_t)i * nb1);
 
-    int half = dim / 2;
+        if (dim % 2 != 0 && j == half) {
+            embed_data[2 * half] = 0.f;
+        }
 
-    if (dim % 2 != 0 && j == half) {
-        embed_data[2 * half] = 0.f;
+        if (j >= half) {
+            continue;
+        }
+
+        float timestep = timesteps[i];
+        float freq = (float)sycl::native::exp(-(sycl::log((float)max_period)) * j / half);
+        float arg = timestep * freq;
+        embed_data[j] = sycl::cos(arg);
+        embed_data[j + half] = sycl::sin(arg);
     }
-
-    if (j >= half) {
-        return;
-    }
-
-    float timestep = timesteps[i];
-    float freq = (float)sycl::native::exp(-(sycl::log((float)max_period)) * j / half);
-    float arg = timestep * freq;
-    embed_data[j] = sycl::cos(arg);
-    embed_data[j + half] = sycl::sin(arg);
 }
 
 static void timestep_embedding_f32_sycl(
-        const float * x, float * dst, const int ne00, const int nb1,
+        const float * x, float * dst, const int64_t ne00, const size_t nb1,
         const int dim, const int max_period, const queue_ptr& stream) {
-    // As the kernel returns when thread.idx is larger than dim/2, the half_ceil does not need to pad
-    int half_ceil = dim / 2;
+    int half_ceil = (dim + 1) / 2;
     int num_blocks = (half_ceil + SYCL_TIMESTEP_EMBEDDING_BLOCK_SIZE - 1) / SYCL_TIMESTEP_EMBEDDING_BLOCK_SIZE;
+    if (ne00 <= 0 || num_blocks <= 0) {
+        return;
+    }
+    constexpr int64_t max_groups = INT32_MAX / SYCL_TIMESTEP_EMBEDDING_BLOCK_SIZE;
+    const int64_t gx = std::min<int64_t>(num_blocks, max_groups);
+    const int64_t gy = std::min<int64_t>(ne00, std::max<int64_t>(1, max_groups / gx));
     sycl::range<3> block_dims(1, 1, SYCL_TIMESTEP_EMBEDDING_BLOCK_SIZE);
-    sycl::range<3> gridDim(1, ne00, num_blocks);
+    sycl::range<3> gridDim(1, (size_t)gy, (size_t)gx);
     stream->parallel_for(
         sycl::nd_range<3>(
             gridDim * block_dims, block_dims),
         [=](sycl::nd_item<3> item_ct1) {
             timestep_embedding_f32(
-                x, dst, nb1, dim, max_period, item_ct1
+                x, dst, ne00, nb1, dim, max_period, item_ct1
             );
         });
 }
@@ -69,6 +74,7 @@ void ggml_sycl_op_timestep_embedding(ggml_backend_sycl_context & ctx, ggml_tenso
     // asserts exactly this (ggml-cpu/ops.cpp:8430), so a strided src0 is
     // valid to ggml and wrong here.
     GGML_ASSERT(src0->nb[0] == sizeof(float));
+    GGML_ASSERT(dst->nb[0] == sizeof(float));
 
     const int dim = dst->op_params[0];
     const int max_period = dst->op_params[1];

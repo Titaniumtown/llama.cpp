@@ -889,17 +889,12 @@ device_index: device index from 0 to n (continue numbers).
     It is used for device select/set in SYCL backend internal data structure.
 */
 inline void check_allow_gpu_index(const int device_index) {
-  if (device_index >= ggml_sycl_info().device_count) {
-    char error_buf[256];
-    snprintf(
-        error_buf,
-        sizeof(error_buf),
+  if (device_index < 0 || device_index >= ggml_sycl_info().device_count) {
+    GGML_ABORT(
         "%s error: device_index:%d is out of range: [0-%d]",
         __func__,
         device_index,
         ggml_sycl_info().device_count - 1);
-    GGML_LOG_ERROR("%s\n", error_buf);
-    assert(false);
   }
 }
 

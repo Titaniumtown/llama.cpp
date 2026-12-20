@@ -1795,6 +1795,8 @@ static void xmx_mul_mat_ncols(const void *       vx,
     case N:                                                                                                              \
         if constexpr (!T::short_rows && (!FUSED || N <= XMX_FUSED_CHUNK)) {                                              \
             xmx_mul_mat_launch<HW, T, N, FUSED>(vx, vg, y, d, ncols, nrows, n, stride_y_bytes, ldd, glu_op, rp, stream); \
+        } else {                                                                                                         \
+            GGML_ABORT("unsupported XMX MMV config (short_rows=%d fused=%d ncols_dst=%d)", T::short_rows, FUSED, n);    \
         }                                                                                                                \
         break
             XMX_CASE_WIDE(16);

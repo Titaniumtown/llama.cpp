@@ -1590,8 +1590,18 @@ ESIMD_INLINE void xmx_mul_mat(const void *     vx,
         simd<float, 8 * RC> d8f[NB];
 #pragma unroll
         for (int b = 0; b < NB; ++b) {
-            simd<uint32_t, 8 * RC> ds =
-                xmx::load_2d<HW, uint32_t, 8, RC, 1, false, false>(yd, ydw, yh, yp, sb * 8, b * RC);
+            simd<uint32_t, 8 * RC> ds;
+            if constexpr (T::short_rows) {
+                // 2D block loads require rows of at least 64 bytes; at ncols=256 (ydw+1=32B) read row by row
+#pragma unroll
+                for (int r = 0; r < RC; ++r) {
+                    const unsigned row = b * RC + r < (int) yh ? b * RC + r : yh;
+                    const char *   p   = (const char *) yd + (size_t) row * (yp + 1);
+                    ds.template select<8, 1>(r * 8) = block_load<uint32_t, 8>((const uint32_t *) p + sb * 8);
+                }
+            } else {
+                ds = xmx::load_2d<HW, uint32_t, 8, RC, 1, false, false>(yd, ydw, yh, yp, sb * 8, b * RC);
+            }
             simd<sycl::half, 16 * RC> dh = ds.template bit_cast_view<sycl::half>();
             d8f[b]                       = convert<float>(simd<sycl::half, 8 * RC>(dh.template select<8 * RC, 2>(0)));
         }

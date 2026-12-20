@@ -619,6 +619,37 @@ struct test_mul_mat : public test_case {
     }
 };
 
+// Row-split weights allocated through ggml_backend_split_buffer_type across >= 2 devices.
+struct test_mul_mat_split : public test_mul_mat {
+    test_mul_mat_split(ggml_type type_a = GGML_TYPE_F32, int64_t m = 512, int64_t n = 1, int64_t k = 512)
+        : test_mul_mat(type_a, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true) {}
+
+    test_group group(ggml_tensor *) override { return TEST_GROUP_GEMM; }
+    bool use_weight_context() override { return true; }
+    bool use_split_weights() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR4(type_a, m, n, k);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_SPLIT";
+    }
+
+    using test_mul_mat::build_graph;
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_context * ctx_a = ctx_weights != nullptr ? ctx_weights : ctx;
+        ggml_tensor * a = ::ggml_new_tensor_2d(ctx_a, type_a, k, m);
+        ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_set_name(a, "a");
+        ggml_set_name(b, "b");
+        ggml_tensor * out = ggml_mul_mat(ctx, a, b);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // MUL_MAT with the result type set by ggml_set_compute_type, then changed by ggml_set_type if set_type is given
 struct test_mul_mat_compute_type : public test_mul_mat {
     const ggml_type type_dst;
@@ -1955,6 +1986,16 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         for (int n : { 1, 17, 64 }) {
             test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 1000, n, 1024, { 1, 1 }, { 1, 1 },
                                                      { 0, 1, 2, 3 }, 0, 1, false, 0, 0, 0, false, 0, false, true));
+        }
+    }
+
+    // Row-split matmul across multi-device split buffer type (aligned 512 + unaligned 500 for get_row_rounding)
+    for (ggml_type type_a : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0,
+                              GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_XS }) {
+        for (int64_t m : { 500, 512 }) {
+            for (int64_t n : { 1, 5, 16, 64 }) {
+                test_cases.emplace_back(new test_mul_mat_split(type_a, m, n, 512));
+            }
         }
     }
     // prefill-shape GEMMs (the f16 GEMM library path) on the production weights: every DPAS on the

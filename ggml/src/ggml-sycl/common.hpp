@@ -456,8 +456,7 @@ struct ggml_sycl_pool_alloc {
 struct ggml_tensor_extra_gpu {
   void* data_device[GGML_SYCL_MAX_DEVICES]; // 1 pointer for each device for split
                                        // tensors
-  dpct::event_ptr events[GGML_SYCL_MAX_DEVICES]
-                        [GGML_SYCL_MAX_STREAMS]; // events for synchronizing multiple GPUs
+  dpct::event_ptr events[GGML_SYCL_MAX_DEVICES]; // event per device for synchronizing multiple GPUs
   optimize_feature optimized_feature;
 };
 
@@ -646,7 +645,7 @@ struct ggml_backend_sycl_context {
 
     ggml_sycl_pool & src1_pool(int device) {
         if (src1_pools[device] == nullptr) {
-            src1_pools[device] = new_pool_for_device(stream(device, 0), device);
+            src1_pools[device] = new_pool_for_device(stream(device), device);
         }
         return *src1_pools[device];
     }
@@ -661,7 +660,7 @@ struct ggml_backend_sycl_context {
 
     ggml_sycl_pool & src1q_pool(int device) {
         if (src1q_pools[device] == nullptr) {
-            src1q_pools[device] = new_pool_for_device(stream(device, 0), device);
+            src1q_pools[device] = new_pool_for_device(stream(device), device);
         }
         return *src1q_pools[device];
     }
@@ -693,7 +692,7 @@ struct ggml_backend_sycl_context {
         src1_q8.variant = -1;
     }
 
-    queue_ptr qptrs[GGML_SYCL_MAX_DEVICES][GGML_SYCL_MAX_STREAMS] = { { nullptr } };
+    queue_ptr qptrs[GGML_SYCL_MAX_DEVICES] = { nullptr };
 
     explicit ggml_backend_sycl_context(int device) :
         device(device),
@@ -718,15 +717,15 @@ struct ggml_backend_sycl_context {
         }
     }
 
-    queue_ptr stream(int device, int stream) {
-        if (qptrs[device][stream] == nullptr) {
-            qptrs[device][stream] = &(dpct::get_device(device).default_queue());
+    queue_ptr stream(int dev) {
+        if (qptrs[dev] == nullptr) {
+            qptrs[dev] = &(dpct::get_device(dev).default_queue());
         }
-        return qptrs[device][stream];
+        return qptrs[dev];
     }
 
     queue_ptr stream() {
-        return stream(device, 0);
+        return stream(device);
     }
 
 #if GGML_SYCL_DNNL
@@ -748,7 +747,7 @@ struct ggml_backend_sycl_context {
 
     ggml_sycl_pool & pool(int device) {
         if (pools[device] == nullptr) {
-            pools[device] = new_pool_for_device(stream(device,0), device);
+            pools[device] = new_pool_for_device(stream(device), device);
         }
         return *pools[device];
     }
@@ -792,7 +791,7 @@ struct ggml_backend_sycl_context {
 
     ggml_sycl_pool & host_pool(int device) {
         if (host_pools[device] == nullptr) {
-            host_pools[device] = new_pool_for_host(stream(device, 0), device);
+            host_pools[device] = new_pool_for_host(stream(device), device);
         }
         return *host_pools[device];
     }

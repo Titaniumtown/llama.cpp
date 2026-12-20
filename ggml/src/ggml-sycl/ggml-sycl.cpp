@@ -1757,15 +1757,7 @@ ggml_backend_sycl_split_buffer_init_tensor(ggml_backend_buffer_t buffer,
 
         extra->data_device[i] = buf;
 
-        for (int64_t is = 0; is < GGML_SYCL_MAX_STREAMS; ++is) {
-            /*
-            DPCT1009:210: SYCL uses exceptions to report errors and does not use
-            the error codes. The original code was commented out and a warning
-            string was inserted. You need to rewrite this code.
-            */
-            SYCL_CHECK(
-                CHECK_TRY_ERROR(extra->events[i][is] = new sycl::event()));
-        }
+        SYCL_CHECK(CHECK_TRY_ERROR(extra->events[i] = new sycl::event()));
     }
     ctx->tensor_extras.push_back(extra);
     tensor->extra = extra;
@@ -4735,7 +4727,7 @@ static void ggml_sycl_op_mul_mat(ggml_backend_sycl_context & ctx, const ggml_ten
         const bool  dst_on_device = i == ctx.device;
 
         ggml_sycl_set_device(i);
-        queue_ptr stream = ctx.stream(i, 0);
+        queue_ptr stream = ctx.stream(i);
 
         if (src0_is_contiguous) {
             // a split tensor keeps its rows in the per-device slices of the tensor extra
@@ -4829,13 +4821,12 @@ static void ggml_sycl_op_mul_mat(ggml_backend_sycl_context & ctx, const ggml_ten
     if (split && used_devices > 1) {
         ggml_sycl_set_device(ctx.device);
         SYCL_CHECK(CHECK_TRY_ERROR(
-            *src0_extra->events[ctx.device][0] =
+            *src0_extra->events[ctx.device] =
                 ctx.stream()->ext_oneapi_submit_barrier()));
     }
 
     const int64_t src1_col_stride = split && used_devices > 1 ? MUL_MAT_SRC1_COL_STRIDE : ne11;
     for (int64_t src1_col_0 = 0; src1_col_0 < ne11; src1_col_0 += src1_col_stride) {
-        const int64_t is = split ? (src1_col_0/src1_col_stride) % GGML_SYCL_MAX_STREAMS : 0;
         const int64_t src1_ncols = src1_col_0 + src1_col_stride > ne11 ? ne11 - src1_col_0 : src1_col_stride;
         for (int i = 0; i < ggml_sycl_info().device_count; ++i) {
             if ((!split && i != ctx.device) || dev[i].row_low == dev[i].row_high) {
@@ -4847,12 +4838,12 @@ static void ggml_sycl_op_mul_mat(ggml_backend_sycl_context & ctx, const ggml_ten
             const int64_t row_diff = dev[i].row_high - dev[i].row_low;
 
             ggml_sycl_set_device(i);
-            queue_ptr stream = ctx.stream(i, is);
+            queue_ptr stream = ctx.stream(i);
 
-            // wait for main GPU data if necessary
-            if (split && (i != ctx.device || is != 0)) {
+            // wait for main GPU data if necessary (once per device; stream is in-order)
+            if (split && used_devices > 1 && i != ctx.device && src1_col_0 == 0) {
                 SYCL_CHECK(CHECK_TRY_ERROR(stream->ext_oneapi_submit_barrier(
-                    {*src0_extra->events[ctx.device][0]})));
+                    {*src0_extra->events[ctx.device]})));
             }
 
             for (int64_t i0 = 0; i0 < ne13*ne12; ++i0) {
@@ -4963,31 +4954,29 @@ static void ggml_sycl_op_mul_mat(ggml_backend_sycl_context & ctx, const ggml_ten
                     }
                 }
 
-                // add event for the main device to wait on until other device is done
-                if (split && (i != ctx.device || is != 0)) {
-                    SYCL_CHECK(CHECK_TRY_ERROR(
-                        *src0_extra->events[i][is] =
-                            stream->ext_oneapi_submit_barrier()));
-                }
             }
         }
     }
 
     // main device waits for all other devices to be finished
     if (split && ggml_sycl_info().device_count > 1) {
-        int64_t is_max = (ne11 + MUL_MAT_SRC1_COL_STRIDE - 1) / MUL_MAT_SRC1_COL_STRIDE;
-        is_max = is_max <= GGML_SYCL_MAX_STREAMS ? is_max : GGML_SYCL_MAX_STREAMS;
-
-        ggml_sycl_set_device(ctx.device);
         for (int i = 0; i < ggml_sycl_info().device_count; ++i) {
-            if (dev[i].row_low == dev[i].row_high) {
+            if (i == ctx.device || dev[i].row_low == dev[i].row_high) {
                 continue;
             }
-            for (int64_t is = 0; is < is_max; ++is) {
-                SYCL_CHECK(CHECK_TRY_ERROR(
-                    ctx.stream()->ext_oneapi_submit_barrier(
-                        {*src0_extra->events[i][is]})));
+            ggml_sycl_set_device(i);
+            SYCL_CHECK(CHECK_TRY_ERROR(
+                *src0_extra->events[i] =
+                    ctx.stream(i)->ext_oneapi_submit_barrier()));
+        }
+        ggml_sycl_set_device(ctx.device);
+        for (int i = 0; i < ggml_sycl_info().device_count; ++i) {
+            if (i == ctx.device || dev[i].row_low == dev[i].row_high) {
+                continue;
             }
+            SYCL_CHECK(CHECK_TRY_ERROR(
+                ctx.stream()->ext_oneapi_submit_barrier(
+                    {*src0_extra->events[i]})));
         }
     }
 }
@@ -8451,7 +8440,7 @@ static void ggml_backend_sycl_set_tensor_async(ggml_backend_t backend,
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
     GGML_ASSERT(buf->buft == ggml_backend_sycl_buffer_type(sycl_ctx->device) && "unsupported buffer type");
-    const queue_ptr stream = sycl_ctx->stream(sycl_ctx->device, 0);
+    const queue_ptr stream = sycl_ctx->stream();
     if (size > ggml_sycl_host_staging::chunk_size) {
         // pageable copies are erratic above the staging chunk size; keep them on the staged path
         SYCL_CHECK(CHECK_TRY_ERROR(ggml_sycl_copy_host_to_device(sycl_ctx->device, *stream,
@@ -8479,7 +8468,7 @@ static void ggml_backend_sycl_get_tensor_async(ggml_backend_t backend,
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
     GGML_ASSERT(buf->buft == ggml_backend_sycl_buffer_type(sycl_ctx->device) && "unsupported buffer type");
-    const queue_ptr stream = sycl_ctx->stream(sycl_ctx->device, 0);
+    const queue_ptr stream = sycl_ctx->stream();
     SYCL_CHECK(CHECK_TRY_ERROR((stream)->memcpy(
         data, (const char *)tensor->data + offset, size)));
 }
@@ -8492,7 +8481,7 @@ catch (sycl::exception const &exc) {
 static void ggml_backend_sycl_synchronize(ggml_backend_t backend) try {
     GGML_SYCL_DEBUG("[SYCL] call %s\n", __func__);
     ggml_backend_sycl_context * sycl_ctx = (ggml_backend_sycl_context *)backend->context;
-    const queue_ptr stream = sycl_ctx->stream(sycl_ctx->device, 0);
+    const queue_ptr stream = sycl_ctx->stream();
     SYCL_CHECK(CHECK_TRY_ERROR((stream)->wait()));
 
     GGML_UNUSED(backend);
@@ -11436,7 +11425,7 @@ try
 
     sycl::event *sycl_event = static_cast<sycl::event *>(event->context);
 
-    const queue_ptr &stream = sycl_ctx->stream(sycl_ctx->device, 0);
+    const queue_ptr &stream = sycl_ctx->stream();
     // Record the current state of the queue
     SYCL_CHECK(CHECK_TRY_ERROR(*sycl_event = stream->ext_oneapi_submit_barrier()));
 }

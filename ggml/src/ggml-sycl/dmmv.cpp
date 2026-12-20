@@ -4,6 +4,8 @@
 #include "presets.hpp"
 #include <type_traits>
 
+#include <type_traits>
+
 #if defined(__INTEL_LLVM_COMPILER)
     #if __has_include(<sycl/ext/oneapi/bfloat16.hpp>)
         #include <sycl/ext/oneapi/bfloat16.hpp>
@@ -62,7 +64,7 @@ static void dequantize_mul_mat_vec(const void * __restrict__ vx, const dfloat * 
         if (col >= ncols) {
             continue;
         }
-        const int ib = (row*ncols + col)/qk; // x block index
+        const int64_t ib = (int64_t) (((uint64_t) row * (uint64_t) ncols + (uint64_t) col) / (uint32_t) qk); // x block index
         const int iqs = (col%qk)/qr; // x quant index
         const int iybs = col - col%qk; // y block start index
 
@@ -137,7 +139,7 @@ static void dequantize_mul_mat_vec_reorder(const void * __restrict__ vx, const d
     int i=0;
     for (i = 0; i < ncols_align; i += iter_stride) {
         const int col = i + vals_per_iter*tid;
-        const int ib = (row*ncols + col)/qk; // x block index
+        const int64_t ib = (int64_t) (((uint64_t) row * (uint64_t) ncols + (uint64_t) col) / (uint32_t) qk); // x block index
         const int iqs = (col%qk)/qr; // x quant index
         const int iybs = col - col%qk; // y block start index
 
@@ -168,7 +170,7 @@ static void dequantize_mul_mat_vec_reorder(const void * __restrict__ vx, const d
     for (; i < ncols; i += iter_stride) {
         const int col = i + vals_per_iter*tid;
         if (col >= ncols) continue;
-        const int ib = (row*ncols + col)/qk; // x block index
+        const int64_t ib = (int64_t) (((uint64_t) row * (uint64_t) ncols + (uint64_t) col) / (uint32_t) qk); // x block index
         const int iqs = (col%qk)/qr; // x quant index
         const int iybs = col - col%qk; // y block start index
 
@@ -213,11 +215,12 @@ static void dequantize_mul_mat_vec_reorder(const void * __restrict__ vx, const d
 }
 
 static void convert_mul_mat_vec_f16_sycl(const void *vx, const dfloat *y,
-                                         float *dst, const int ncols,
-                                         const int nrows,
+                                         float *dst, const int64_t ncols,
+                                         const int64_t nrows,
                                          dpct::queue_ptr stream) {
+    GGML_ASSERT(ncols <= INT32_MAX && nrows <= INT32_MAX);
     GGML_ASSERT(ncols % GGML_SYCL_DMMV_X == 0);
-    const int block_num_y = (nrows + GGML_SYCL_MMV_Y - 1) / GGML_SYCL_MMV_Y;
+    const size_t block_num_y = ((size_t) nrows + GGML_SYCL_MMV_Y - 1) / GGML_SYCL_MMV_Y;
     const sycl::range<3> block_nums(1, 1, block_num_y);
     const sycl::range<3> block_dims(1, GGML_SYCL_MMV_Y, WARP_SIZE);
     {
@@ -227,27 +230,28 @@ static void convert_mul_mat_vec_f16_sycl(const void *vx, const dfloat *y,
         stream->parallel_for(
             sycl::nd_range<3>(block_nums * block_dims, block_dims),
             [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-                dequantize_mul_mat_vec<1, 1, convert_f16>(vx, y, dst, ncols,
-                                                          nrows, item_ct1);
+                dequantize_mul_mat_vec<1, 1, convert_f16>(vx, y, dst, (int) ncols,
+                                                          (int) nrows, item_ct1);
             });
     }
 }
 
 #ifdef GGML_SYCL_DMMV_HAS_BF16
 static void convert_mul_mat_vec_bf16_sycl(const void *vx, const dfloat *y,
-                                          float *dst, const int ncols,
-                                          const int nrows,
+                                          float *dst, const int64_t ncols,
+                                          const int64_t nrows,
                                           dpct::queue_ptr stream) {
+    GGML_ASSERT(ncols <= INT32_MAX && nrows <= INT32_MAX);
     GGML_ASSERT(ncols % GGML_SYCL_DMMV_X == 0);
-    const int block_num_y = (nrows + GGML_SYCL_MMV_Y - 1) / GGML_SYCL_MMV_Y;
+    const size_t block_num_y = ((size_t) nrows + GGML_SYCL_MMV_Y - 1) / GGML_SYCL_MMV_Y;
     const sycl::range<3> block_nums(1, 1, block_num_y);
     const sycl::range<3> block_dims(1, GGML_SYCL_MMV_Y, WARP_SIZE);
     {
         stream->parallel_for(
             sycl::nd_range<3>(block_nums * block_dims, block_dims),
             [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-                dequantize_mul_mat_vec<1, 1, convert_bf16>(vx, y, dst, ncols,
-                                                           nrows, item_ct1);
+                dequantize_mul_mat_vec<1, 1, convert_bf16>(vx, y, dst, (int) ncols,
+                                                           (int) nrows, item_ct1);
             });
     }
 }
@@ -266,7 +270,7 @@ static void dequantize_mul_mat_vec_q2_k(const void *__restrict__ vx,
     if (row >= nrows) return;
 
     const int num_blocks_per_row = ncols / QK_K;
-    const int ib0 = row*num_blocks_per_row;
+    const int64_t ib0 = (int64_t) row * num_blocks_per_row;
 
     const block_q2_K * x = (const block_q2_K *)vx + ib0;
 
@@ -387,11 +391,11 @@ static void dequantize_mul_mat_vec_q2_k_reorder(const void *__restrict__ vx,
     if (row >= nrows) return;
 
     const int num_blocks_per_row = ncols / QK_K;
-    const int ib0 = row*num_blocks_per_row;
+    const int64_t ib0 = (int64_t) row * num_blocks_per_row;
 
     // SOA base pointers for the reordered layout:
     //   [qs: nb * (QK_K/4)] [scales: nb * (QK_K/16)] [dm: nb * sizeof(half2)]
-    const int nb = nrows * num_blocks_per_row;
+    const int64_t nb = (int64_t) nrows * num_blocks_per_row;
     const uint8_t     * qs_base     = (const uint8_t *)vx;
     const uint8_t     * scales_base = qs_base + (size_t)nb * (QK_K / 4);
     const sycl::half2 * dm_base     = (const sycl::half2 *)(scales_base + (size_t)nb * (QK_K / 16));
@@ -415,7 +419,7 @@ static void dequantize_mul_mat_vec_q2_k_reorder(const void *__restrict__ vx,
     const uint8_t * m = (const uint8_t *)(aux + 2);
 
     for (int i = ix; i < num_blocks_per_row; i += K_QUANTS_PER_ITERATION) {
-        const int bi = ib0 + i;
+        const int64_t bi = ib0 + i;
 
         const sycl::half2 dm_val = dm_base[bi];
         const float dall = dm_val[0];
@@ -483,7 +487,7 @@ static void dequantize_mul_mat_vec_q3_k(const void *__restrict__ vx,
     if (row >= nrows) return;
 
     const int num_blocks_per_row = ncols / QK_K;
-    const int ib0 = row*num_blocks_per_row;
+    const int64_t ib0 = (int64_t) row * num_blocks_per_row;
 
     const block_q3_K * x = (const block_q3_K *)vx + ib0;
 
@@ -595,11 +599,11 @@ static void dequantize_mul_mat_vec_q3_k_reorder(const void *__restrict__ vx,
     if (row >= nrows) return;
 
     const int num_blocks_per_row = ncols / QK_K;
-    const int ib0 = row*num_blocks_per_row;
+    const int64_t ib0 = (int64_t) row * num_blocks_per_row;
 
     // SOA base pointers for the reordered layout:
     //   [qs: nb * (QK_K/4)] [hmask: nb * (QK_K/8)] [scales: nb * 12] [d: nb * sizeof(half)]
-    const int nb = nrows * num_blocks_per_row;
+    const int64_t nb = (int64_t) nrows * num_blocks_per_row;
     const uint8_t   * qs_base     = (const uint8_t *)vx;
     const uint8_t   * hmask_base  = qs_base + (size_t)nb * (QK_K / 4);
     const uint8_t   * scales_base = hmask_base + (size_t)nb * (QK_K / 8);
@@ -627,7 +631,7 @@ static void dequantize_mul_mat_vec_q3_k_reorder(const void *__restrict__ vx,
     const int8_t * s = (const int8_t *)utmp;
 
     for (int i = ix; i < num_blocks_per_row; i += K_QUANTS_PER_ITERATION) {
-        const int bi = ib0 + i;
+        const int64_t bi = ib0 + i;
 
         const uint8_t * h  = hmask_base + bi * (QK_K / 8) + l0;
 
@@ -692,7 +696,7 @@ static void dequantize_mul_mat_vec_q4_k(const void *__restrict__ vx,
                     item_ct1.get_local_id(1);
     if (row >= nrows) return;
     const int num_blocks_per_row = ncols / QK_K;
-    const int ib0 = row*num_blocks_per_row;
+    const int64_t ib0 = (int64_t) row * num_blocks_per_row;
 
     const block_q4_K * x = (const block_q4_K *)vx + ib0;
 
@@ -840,11 +844,11 @@ static void dequantize_mul_mat_vec_q4_k_reorder(const void *__restrict__ vx,
                     item_ct1.get_local_id(1);
     if (row >= nrows) return;
     const int num_blocks_per_row = ncols / QK_K;
-    const int ib0 = row*num_blocks_per_row;
+    const int64_t ib0 = (int64_t) row * num_blocks_per_row;
 
     // SOA base pointers for the reordered layout:
     //   [qs: nb * QK_K/2] [scales: nb * K_SCALE_SIZE] [dm: nb * sizeof(half2)]
-    const int nb = nrows * num_blocks_per_row;
+    const int64_t nb = (int64_t) nrows * num_blocks_per_row;
     const uint8_t     * qs_base     = (const uint8_t *)vx;
     const uint8_t     * scales_base = qs_base + (size_t)nb * (QK_K / 2);
     const sycl::half2 * dm_base     = (const sycl::half2 *)(scales_base + (size_t)nb * K_SCALE_SIZE);
@@ -883,7 +887,7 @@ static void dequantize_mul_mat_vec_q4_k_reorder(const void *__restrict__ vx,
     float tmp = 0; // partial sum for thread in warp
 
     for (int i = ix; i < num_blocks_per_row; i += K_QUANTS_PER_ITERATION) {
-        const int bi = ib0 + i;
+        const int64_t bi = ib0 + i;
 
         const sycl::half2 dm_val = dm_base[bi];
         const float dall = dm_val[0];
@@ -954,7 +958,7 @@ static void dequantize_mul_mat_vec_q4_k_reorder(const void *__restrict__ vx,
     float tmp = 0;
 
     for (int i = ix; i < num_blocks_per_row; i += 2*K_QUANTS_PER_ITERATION) {
-        const int bi = ib0 + i;
+        const int64_t bi = ib0 + i;
 
         const uint8_t * q = qs_base + bi * (QK_K / 2) + step;
         const float   * y = yy + i*QK_K + step;
@@ -998,7 +1002,7 @@ static void dequantize_mul_mat_vec_q5_k(const void *__restrict__ vx,
                     item_ct1.get_local_id(1);
     if (row >= nrows) return;
     const int num_blocks_per_row = ncols / QK_K;
-    const int ib0 = row*num_blocks_per_row;
+    const int64_t ib0 = (int64_t) row * num_blocks_per_row;
 
     const block_q5_K * x = (const block_q5_K *)vx + ib0;
 
@@ -1129,11 +1133,11 @@ static void dequantize_mul_mat_vec_q5_k_reorder(const void *__restrict__ vx,
                     item_ct1.get_local_id(1);
     if (row >= nrows) return;
     const int num_blocks_per_row = ncols / QK_K;
-    const int ib0 = row*num_blocks_per_row;
+    const int64_t ib0 = (int64_t) row * num_blocks_per_row;
 
     // SOA base pointers for the reordered layout:
     //   [qs: nb * QK_K/2] [qh: nb * QK_K/8] [scales: nb * K_SCALE_SIZE] [dm: nb * sizeof(half2)]
-    const int nb = nrows * num_blocks_per_row;
+    const int64_t nb = (int64_t) nrows * num_blocks_per_row;
     const uint8_t     * qs_base     = (const uint8_t *)vx;
     const uint8_t     * qh_base     = qs_base + (size_t)nb * (QK_K / 2);
     const uint8_t     * scales_base = qh_base + (size_t)nb * (QK_K / 8);
@@ -1164,7 +1168,7 @@ static void dequantize_mul_mat_vec_q5_k_reorder(const void *__restrict__ vx,
     const uint8_t * q4 = (const uint8_t *)q16;
 
     for (int i = ix; i < num_blocks_per_row; i += 2) {
-        const int bi = ib0 + i;
+        const int64_t bi = ib0 + i;
 
         const uint8_t * qh  = qh_base + bi * (QK_K / 8) + l0;
         const sycl::half2 dm_val = dm_base[bi];
@@ -1247,7 +1251,7 @@ static void dequantize_mul_mat_vec_q6_k(const void * __restrict__ vx, const floa
     if (row >= nrows) return;
 
     const int num_blocks_per_row = ncols / QK_K;
-    const int ib0 = row*num_blocks_per_row;
+    const int64_t ib0 = (int64_t) row * num_blocks_per_row;
 
     const block_q6_K * x = (const block_q6_K *)vx + ib0;
 
@@ -1364,11 +1368,11 @@ static void dequantize_mul_mat_vec_q6_k_reorder(const void * __restrict__ vx, co
     if (row >= nrows) return;
 
     const int num_blocks_per_row = ncols / QK_K;
-    const int ib0 = row*num_blocks_per_row;
+    const int64_t ib0 = (int64_t) row * num_blocks_per_row;
 
     // SOA base pointers for the reordered layout:
     //   [ql: nb * QK_K/2] [qh: nb * QK_K/4] [scales: nb * QK_K/16] [d: nb * sizeof(half)]
-    const int nb = nrows * num_blocks_per_row;
+    const int64_t nb = (int64_t) nrows * num_blocks_per_row;
     const uint8_t   * ql_base     = (const uint8_t *)vx;
     const uint8_t   * qh_base     = ql_base + (size_t)nb * (QK_K / 2);
     const int8_t    * scales_base = (const int8_t *)(qh_base + (size_t)nb * (QK_K / 4));
@@ -1396,7 +1400,7 @@ static void dequantize_mul_mat_vec_q6_k_reorder(const void * __restrict__ vx, co
     float tmp = 0; // partial sum for thread in warp
 
     for (int i = ix; i < num_blocks_per_row; i += K_QUANTS_PER_ITERATION) {
-        const int bi = ib0 + i;
+        const int64_t bi = ib0 + i;
 
         const float d = d_base[bi];
 
@@ -1445,7 +1449,7 @@ static void dequantize_mul_mat_vec_q6_k_reorder(const void * __restrict__ vx, co
     float tmp = 0; // partial sum for thread in warp
 
     for (int i = ix; i < num_blocks_per_row; i += 2*K_QUANTS_PER_ITERATION) {
-        const int bi = ib0 + i;
+        const int64_t bi = ib0 + i;
 
         const float   * y  = yy + i * QK_K + step;
         const uint8_t * ql = ql_base + bi * (QK_K / 2) + step;
@@ -1481,10 +1485,11 @@ static void dequantize_mul_mat_vec_q6_k_reorder(const void * __restrict__ vx, co
 
 template <int qk, int qr, dequantize_kernel_t dequantize_kernel>
 static void launch_dequantize_mul_mat_vec(const void *vx, const dfloat *y, float *dst,
-                                          const int ncols, const int nrows,
+                                          const int64_t ncols, const int64_t nrows,
                                           dpct::queue_ptr stream) {
+    GGML_ASSERT(ncols <= INT32_MAX && nrows <= INT32_MAX);
     GGML_ASSERT(ncols % GGML_SYCL_DMMV_X == 0);
-    const int block_num_y = (nrows + GGML_SYCL_MMV_Y - 1) / GGML_SYCL_MMV_Y;
+    const size_t block_num_y = ((size_t) nrows + GGML_SYCL_MMV_Y - 1) / GGML_SYCL_MMV_Y;
     // the number of rows may exceed maximum grid size in the y or z dimensions, use the x dimension instead
     const sycl::range<3> block_nums(1, 1, block_num_y);
     const sycl::range<3> block_dims(1, GGML_SYCL_MMV_Y, WARP_SIZE);
@@ -1496,17 +1501,18 @@ static void launch_dequantize_mul_mat_vec(const void *vx, const dfloat *y, float
             sycl::nd_range<3>(block_nums * block_dims, block_dims),
             [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
                 dequantize_mul_mat_vec<qk, qr, dequantize_kernel>(
-                    vx, y, dst, ncols, nrows, item_ct1);
+                    vx, y, dst, (int) ncols, (int) nrows, item_ct1);
             });
     }
 }
 
 template <int qk, int qr, int qbytes, dequantize_kernel_t_reorder dequantize_kernel>
 static void launch_dequantize_mul_mat_vec_reorder(const void *vx, const dfloat *y, float *dst,
-                                                  const int ncols, const int nrows,
+                                                  const int64_t ncols, const int64_t nrows,
                                                   dpct::queue_ptr stream) {
+    GGML_ASSERT(ncols <= INT32_MAX && nrows <= INT32_MAX);
     GGML_ASSERT(ncols % GGML_SYCL_DMMV_X == 0);
-    const int block_num_y = (nrows + GGML_SYCL_MMV_Y - 1) / GGML_SYCL_MMV_Y;
+    const size_t block_num_y = ((size_t) nrows + GGML_SYCL_MMV_Y - 1) / GGML_SYCL_MMV_Y;
     // the number of rows may exceed maximum grid size in the y or z dimensions, use the x dimension instead
     const sycl::range<3> block_nums(1, 1, block_num_y);
     const sycl::range<3> block_dims(1, GGML_SYCL_MMV_Y, WARP_SIZE);
@@ -1518,23 +1524,24 @@ static void launch_dequantize_mul_mat_vec_reorder(const void *vx, const dfloat *
             sycl::nd_range<3>(block_nums * block_dims, block_dims),
             [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
                 dequantize_mul_mat_vec_reorder<qk, qr, qbytes, dequantize_kernel>(
-                    vx, y, dst, ncols, nrows, item_ct1);
+                    vx, y, dst, (int) ncols, (int) nrows, item_ct1);
             });
     }
 }
 
 template <int ny, auto kernel>
 static void launch_dequantize_mul_mat_vec_k(const void *vx, const float *y, float *dst,
-                                            const int ncols, const int nrows,
+                                            const int64_t ncols, const int64_t nrows,
                                             dpct::queue_ptr stream) {
+    GGML_ASSERT(ncols <= INT32_MAX && nrows <= INT32_MAX);
     GGML_ASSERT(ncols % QK_K == 0);
-    const int block_num_y = (nrows + ny - 1) / ny;
+    const size_t block_num_y = ((size_t) nrows + ny - 1) / ny;
     const sycl::range<3> block_nums(1, 1, block_num_y);
     const sycl::range<3> block_dims(1, ny, WARP_SIZE);
     stream->parallel_for(
         sycl::nd_range<3>(block_nums * block_dims, block_dims),
         [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-            kernel(vx, y, dst, ncols, nrows, item_ct1);
+            kernel(vx, y, dst, (int) ncols, (int) nrows, item_ct1);
         });
 }
 
@@ -2372,6 +2379,7 @@ void ggml_sycl_op_dequantize_mul_mat_vec(
 
     const int64_t ne00 = src0->ne[0];
     const int64_t row_diff = row_high - row_low;
+    GGML_ASSERT(ne00 <= INT32_MAX && row_diff <= INT32_MAX);
     GGML_ASSERT(src1->type == GGML_TYPE_F32);
     // on some GPUs it is faster to convert src1 to half and to use half precision intrinsics
 #ifdef GGML_SYCL_F16

@@ -20,7 +20,7 @@
 
 typedef void (*dequantize_kernel_t)(const void * vx, const int64_t ib, const int iqs, dfloat2 & v);
 typedef void (*dequantize_kernel_t_reorder)(const void *d, const int64_t ib, const void *qs,
-                                            const int iqs, dfloat2 &v);
+                                            const int64_t iqs, dfloat2 &v);
 typedef void (*dequantize_kernel_f32_t)(const void * vx, const int64_t ib, const int iqs, float & v0, float & v1);
 
 static_assert(QK_K == 256, "K-quant and IQ dequant assumes QK_K == 256");
@@ -73,7 +73,7 @@ static __dpct_inline__ void dequantize_q4_0(const void *vx, const int64_t ib,
 }
 
 static __dpct_inline__ void dequantize_q4_0_reorder(const void *d_ptr, const int64_t ib, const void *qs,
-                                            const int iqs, dfloat2 &v) {
+                                            const int64_t iqs, dfloat2 &v) {
     // const block_q4_0 * x = (const block_q4_0 *) vx;
 
     const dfloat d = (const dfloat)*((const sycl::half*)d_ptr+ib);
@@ -602,7 +602,7 @@ static __dpct_inline__ void dequantize_iq4_nl(const void *vx, const int64_t ib,
 }
 
 static __dpct_inline__ void dequantize_iq4_nl_reorder(const void * d_ptr, const int64_t ib, const void * qs,
-                                                      const int iqs, dfloat2 & v) {
+                                                      const int64_t iqs, dfloat2 & v) {
     const float   d = (float) ((const sycl::half *) d_ptr)[ib];
     const uint8_t q = ((const uint8_t *) qs)[iqs];
 
@@ -685,7 +685,7 @@ static __dpct_inline__ void dequantize_q5_1(const void *vx, const int64_t ib,
 }
 
 static __dpct_inline__ void dequantize_q8_0_reorder(const void *d_ptr, const int64_t ib, const void *qs,
-                                            const int iqs, dfloat2 &v) {
+                                            const int64_t iqs, dfloat2 &v) {
     const dfloat d = (const dfloat)*((const sycl::half*)d_ptr + ib);
 
     v.x() = ((const int8_t *)qs)[iqs + 0];

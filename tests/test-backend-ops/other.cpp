@@ -963,16 +963,18 @@ struct test_argmax : public test_case {
     const std::array<int64_t, 4> ne;
     const bool neg_inf;
     const bool non_cont;
+    const bool ties;
 
     std::string vars() override {
-        return VARS_TO_STR4(type, ne, neg_inf, non_cont);
+        return ties ? VARS_TO_STR5(type, ne, neg_inf, non_cont, ties) : VARS_TO_STR4(type, ne, neg_inf, non_cont);
     }
 
     test_argmax(ggml_type type = GGML_TYPE_F32,
             std::array<int64_t, 4> ne = {10, 100, 1, 1},
             bool neg_inf = false,
-            bool non_cont = false)
-        : type(type), ne(ne), neg_inf(neg_inf), non_cont(non_cont) {}
+            bool non_cont = false,
+            bool ties = false)
+        : type(type), ne(ne), neg_inf(neg_inf), non_cont(non_cont), ties(ties) {}
 
     bool run_whole_graph() override { return neg_inf; }
 
@@ -1003,6 +1005,25 @@ struct test_argmax : public test_case {
             if (neg_inf && strcmp(t->name, "a") == 0) {
                 std::vector<float> data(ggml_nelements(t), -INFINITY);
                 ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(float));
+            } else if (ties && strcmp(t->name, "a") == 0) {
+                const int64_t ncols = ne[0];
+                for (int64_t r = 0; r < ggml_nrows(t); r++) {
+                    std::vector<float> data(t->ne[0], (r % 4 == 1) ? -INFINITY : 0.0f);
+                    if (r % 4 == 0 && ncols > 0) {
+                        for (int64_t i = 0; i < ncols; i++) {
+                            data[i] = (float)(i % 7);
+                        }
+                        data[std::min<int64_t>(50, ncols - 1)] = 100.0f;
+                        data[std::min<int64_t>(300, ncols - 1)] = 100.0f;
+                        if (ncols > 400) {
+                            data[ncols - 17] = 100.0f;
+                        }
+                    } else if (r % 4 == 2 && ncols > 1) {
+                        data[0] = 10.0f;
+                        data[1] = 10.0f;
+                    }
+                    ggml_backend_tensor_set(t, data.data(), r * t->nb[1], t->ne[0] * sizeof(float));
+                }
             } else if (t->type == GGML_TYPE_F32) {
                 // initialize with unique values to avoid ties
                 for (int64_t r = 0; r < ggml_nrows(t); r++) {
@@ -4539,6 +4560,8 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {5438,  3, 1, 1}, true));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {100,  10, 1, 1}, false, true));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {5438,  3, 1, 1}, false, true));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {512,   4, 1, 1}, false, false, true));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {5438,  4, 1, 1}, false, true, true));
 
     for (int ne3 : {1, 3}) { // CUDA backward pass only supports ne3 == 1
         test_cases.emplace_back(new test_repeat(GGML_TYPE_F32, {10, 5, 4, ne3}, {1, 1, 1, 1}));

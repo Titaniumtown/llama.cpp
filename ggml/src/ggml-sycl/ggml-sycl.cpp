@@ -3451,54 +3451,66 @@ static void top_k_f32_sycl(
     });
 }
 
-static void argmax_f32_i32_sycl(const float *x, int *dst, const int ncols,
-                               const int nrows, queue_ptr stream) {
+static void argmax_f32_i32_sycl(const float *x, int *dst, const int64_t ncols,
+                               const int64_t nrows, const int64_t s00,
+                               const int64_t s01, queue_ptr stream) {
+    if (ncols <= 0 || nrows <= 0) {
+        return;
+    }
+    constexpr int64_t max_rows = INT32_MAX / SYCL_ARGMAX_BLOCK_SIZE;
+    const size_t grid_rows = (size_t) std::min<int64_t>(nrows, max_rows);
     const sycl::range<3> block_dims(1, 1, SYCL_ARGMAX_BLOCK_SIZE);
-    const sycl::range<3> block_nums(1, nrows, 1);
-    const size_t shared_mem = 256 * sizeof(float);
+    const sycl::range<3> block_nums(1, grid_rows, 1);
 
     stream->submit([&](sycl::handler &cgh) {
         sycl::local_accessor<float, 1> shared_data(
-            sycl::range<1>(shared_mem/sizeof(float)), cgh);
+            sycl::range<1>(SYCL_ARGMAX_BLOCK_SIZE), cgh);
         sycl::local_accessor<int, 1> shared_indices(
-            sycl::range<1>(shared_mem/sizeof(float)), cgh);
+            sycl::range<1>(SYCL_ARGMAX_BLOCK_SIZE), cgh);
 
         cgh.parallel_for(
             sycl::nd_range<3>(block_nums * block_dims, block_dims),
             [=](sycl::nd_item<3> item_ct1) {
                 const int tid = item_ct1.get_local_id(2);
-                const int row = item_ct1.get_global_id(1);
+                const int64_t row_stride = (int64_t) item_ct1.get_group_range(1);
+                for (int64_t row = (int64_t) item_ct1.get_global_id(1); row < nrows; row += row_stride) {
+                    const float * rowx = x + row * s01;
 
-                float max_val = -INFINITY;
-                int max_idx = -1;
+                    float max_val = -INFINITY;
+                    int max_idx = 0;
 
-                for (int col = tid; col < ncols; col += 256) {
-                    float val = x[row * ncols + col];
-                    if (val > max_val) {
-                        max_val = val;
-                        max_idx = col;
-                    }
-                }
-
-                shared_data[tid] = max_val;
-                shared_indices[tid] = max_idx;
-                sycl::group_barrier(item_ct1.get_group());
-
-                for (int stride = 256/2; stride > 0; stride >>= 1) {
-                    if (tid < stride) {
-                        float val1 = shared_data[tid];
-                        float val2 = shared_data[tid + stride];
-                        if (val2 > val1) {
-                            shared_data[tid] = val2;
-                            shared_indices[tid] = shared_indices[tid + stride];
+                    for (int64_t col = tid; col < ncols; col += SYCL_ARGMAX_BLOCK_SIZE) {
+                        float val = rowx[col * s00];
+                        if (val > max_val || (val == max_val && (int) col > max_idx)) {
+                            max_val = val;
+                            max_idx = (int) col;
                         }
                     }
+
+                    shared_data[tid] = max_val;
+                    shared_indices[tid] = max_idx;
                     sycl::group_barrier(item_ct1.get_group());
-                }
 
+                    for (int stride = SYCL_ARGMAX_BLOCK_SIZE / 2; stride > 0; stride >>= 1) {
+                        if (tid < stride) {
+                            float val1 = shared_data[tid];
+                            float val2 = shared_data[tid + stride];
+                            int idx1 = shared_indices[tid];
+                            int idx2 = shared_indices[tid + stride];
+                            if (val2 > val1 || (val2 == val1 && idx2 > idx1)) {
+                                shared_data[tid] = val2;
+                                shared_indices[tid] = idx2;
+                            }
+                        }
+                        sycl::group_barrier(item_ct1.get_group());
+                    }
 
-                if (tid == 0) {
-                    dst[row] = shared_indices[0];
+                    if (tid == 0) {
+                        dst[row] = shared_indices[0];
+                    }
+                    if (row + row_stride < nrows) {
+                        sycl::group_barrier(item_ct1.get_group());
+                    }
                 }
             });
     });
@@ -4412,9 +4424,10 @@ static void ggml_sycl_op_top_k(ggml_backend_sycl_context & ctx, ggml_tensor * ds
 }
 
 inline void ggml_sycl_op_argmax(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
-    GGML_ASSERT(ggml_is_contiguous(dst->src[0]));
     GGML_ASSERT(dst->src[0]->type == GGML_TYPE_F32);
     GGML_ASSERT( dst->type == GGML_TYPE_I32);
+    GGML_ASSERT(ggml_is_matrix(dst->src[0]));
+    GGML_ASSERT(ggml_is_contiguous(dst));
 
     dpct::queue_ptr main_stream = ctx.stream();
     SYCL_CHECK(ggml_sycl_set_device(ctx.device));
@@ -4423,10 +4436,12 @@ inline void ggml_sycl_op_argmax(ggml_backend_sycl_context & ctx, ggml_tensor * d
 
     const int64_t ncols = dst->src[0]->ne[0];
     const int64_t nrows = ggml_nrows(dst->src[0]);
-    // the kernel indexes in 32-bit
-    GGML_ASSERT(ncols * nrows <= INT32_MAX);
+    GGML_ASSERT(ncols <= INT32_MAX);
 
-    argmax_f32_i32_sycl(src0_dd, dst_dd, ncols, nrows, main_stream);
+    const int64_t s00 = dst->src[0]->nb[0] / sizeof(float);
+    const int64_t s01 = dst->src[0]->nb[1] / sizeof(float);
+
+    argmax_f32_i32_sycl(src0_dd, dst_dd, ncols, nrows, s00, s01, main_stream);
 }
 
 static void tri_f32_sycl(

@@ -5759,20 +5759,20 @@ static bool reorder_qw_planar(const char * name, uint8_t * data_device, size_t s
     return true;
 }
 
-static bool reorder_qw_q4_0(uint8_t * data_device, const int ncols, const int nrows, size_t size, size_t offset,
+static bool reorder_qw_q4_0(uint8_t * data_device, const size_t ncols, const size_t nrows, size_t size, size_t offset,
                             dpct::queue_ptr stream) {
     GGML_ASSERT(offset == 0);
-    GGML_ASSERT((size_t) ncols * nrows / 2 == size / sizeof(block_q4_0) * (QK4_0 / 2));
+    GGML_ASSERT(ncols * nrows / 2 == size / sizeof(block_q4_0) * (QK4_0 / 2));
     return reorder_qw_planar<block_q4_0>(__func__, data_device, size, offsetof(block_q4_0, qs), QK4_0 / 2,
         [](const block_q4_0 & x, int64_t ib, uint8_t * tail, int64_t) {
             ((sycl::half *) tail)[ib] = x.d;
         }, stream);
 }
 
-static bool reorder_qw_q8_0(uint8_t * data_device, const int ncols, const int nrows, size_t size, size_t offset,
+static bool reorder_qw_q8_0(uint8_t * data_device, const size_t ncols, const size_t nrows, size_t size, size_t offset,
                             dpct::queue_ptr stream) {
     GGML_ASSERT(offset == 0);
-    GGML_ASSERT((size_t) ncols * nrows == size / sizeof(block_q8_0) * QK8_0);
+    GGML_ASSERT(ncols * nrows == size / sizeof(block_q8_0) * QK8_0);
     return reorder_qw_planar<block_q8_0>(__func__, data_device, size, offsetof(block_q8_0, qs), QK8_0,
         [](const block_q8_0 & x, int64_t ib, uint8_t * tail, int64_t) {
             ((sycl::half *) tail)[ib] = x.d;
@@ -5794,7 +5794,7 @@ static bool reorder_qw_q4_k(uint8_t * data_device, size_t size, size_t offset, d
 // Reorder each Q8_0 expert slice into a self-contained [qs][d] SoA layout, a few experts at a time.
 static bool reorder_qw_q8_0_moe(uint8_t * data_device, size_t expert_bytes, int64_t n_expert, dpct::queue_ptr stream) {
     GGML_ASSERT(expert_bytes % sizeof(block_q8_0) == 0);
-    const int     blocks_per_expert = (int) (expert_bytes / sizeof(block_q8_0));
+    const int64_t blocks_per_expert = (int64_t) (expert_bytes / sizeof(block_q8_0));
     const size_t  max_chunk_bytes   = 32u << 20;
     const int64_t chunk_experts     = std::max<int64_t>(1, std::min<int64_t>(n_expert, (int64_t) (max_chunk_bytes / expert_bytes)));
 
@@ -5816,11 +5816,11 @@ static bool reorder_qw_q8_0_moe(uint8_t * data_device, size_t expert_bytes, int6
             copy_event.wait();
         }
 
-        const int total_blocks = blocks_per_expert * (int) n_chunk;
+        const size_t total_blocks = (size_t) blocks_per_expert * (size_t) n_chunk;
         auto reorder_event = stream->parallel_for(total_blocks, [=](auto gb_) {
-            const int          gb   = gb_;
-            const int          e    = gb / blocks_per_expert;
-            const int          ib   = gb % blocks_per_expert;
+            const size_t       gb   = gb_;
+            const int64_t      e    = (int64_t) (gb / (size_t) blocks_per_expert);
+            const int64_t      ib   = (int64_t) (gb % (size_t) blocks_per_expert);
             const block_q8_0 * x    = (const block_q8_0 *) (tmp_buf + (size_t) e * expert_bytes);
             uint8_t *          base = chunk + (size_t) e * expert_bytes;
 
@@ -5844,7 +5844,7 @@ static bool reorder_qw_q8_0_moe(uint8_t * data_device, size_t expert_bytes, int6
 // a whole-tensor temporary (GBs for large MoE models) can exceed the VRAM left on a nearly full card.
 static bool reorder_qw_q4_k_moe(uint8_t * data_device, size_t expert_bytes, int64_t n_expert, dpct::queue_ptr stream) {
     GGML_ASSERT(expert_bytes % sizeof(block_q4_K) == 0);
-    const int     blocks_per_expert = (int) (expert_bytes / sizeof(block_q4_K));
+    const int64_t blocks_per_expert = (int64_t) (expert_bytes / sizeof(block_q4_K));
     const size_t  max_chunk_bytes   = 32u << 20;
     const int64_t chunk_experts     = std::max<int64_t>(1, std::min<int64_t>(n_expert, (int64_t) (max_chunk_bytes / expert_bytes)));
 
@@ -5867,17 +5867,17 @@ static bool reorder_qw_q4_k_moe(uint8_t * data_device, size_t expert_bytes, int6
             copy_event.wait();
         }
 
-        const int total_blocks = blocks_per_expert * (int) n_chunk;
+        const size_t total_blocks = (size_t) blocks_per_expert * (size_t) n_chunk;
         auto reorder_event = stream->parallel_for(total_blocks, [=](auto gb_) {
-            const int          gb   = gb_;
-            const int          e    = gb / blocks_per_expert;
-            const int          ib   = gb % blocks_per_expert;
+            const size_t       gb   = gb_;
+            const int64_t      e    = (int64_t) (gb / (size_t) blocks_per_expert);
+            const int64_t      ib   = (int64_t) (gb % (size_t) blocks_per_expert);
             const block_q4_K * x    = (const block_q4_K *) (tmp_buf + (size_t) e * expert_bytes);
             uint8_t *          base = chunk + (size_t) e * expert_bytes;
 
             auto * qs_ptr     = base;
-            auto * scales_ptr = qs_ptr + QK_K / 2 * blocks_per_expert;
-            auto * dm_ptr     = (sycl::half2 *) (scales_ptr + K_SCALE_SIZE * blocks_per_expert);
+            auto * scales_ptr = qs_ptr + (size_t) (QK_K / 2) * blocks_per_expert;
+            auto * dm_ptr     = (sycl::half2 *) (scales_ptr + (size_t) K_SCALE_SIZE * blocks_per_expert);
 
             for (int j = 0; j < QK_K / 2; ++j) {
                 qs_ptr[ib * (QK_K / 2) + j] = x[ib].qs[j];
@@ -5897,7 +5897,7 @@ static bool reorder_qw_q4_k_moe(uint8_t * data_device, size_t expert_bytes, int6
 // Reorder each Q5_K expert slice into [qs][qh][scales][dm], a few experts at a time (see Q4_K above).
 static bool reorder_qw_q5_k_moe(uint8_t * data_device, size_t expert_bytes, int64_t n_expert, dpct::queue_ptr stream) {
     GGML_ASSERT(expert_bytes % sizeof(block_q5_K) == 0);
-    const int     blocks_per_expert = (int) (expert_bytes / sizeof(block_q5_K));
+    const int64_t blocks_per_expert = (int64_t) (expert_bytes / sizeof(block_q5_K));
     const size_t  max_chunk_bytes   = 32u << 20;
     const int64_t chunk_experts     = std::max<int64_t>(1, std::min<int64_t>(n_expert, (int64_t) (max_chunk_bytes / expert_bytes)));
 
@@ -5919,18 +5919,18 @@ static bool reorder_qw_q5_k_moe(uint8_t * data_device, size_t expert_bytes, int6
             copy_event.wait();
         }
 
-        const int total_blocks = blocks_per_expert * (int) n_chunk;
+        const size_t total_blocks = (size_t) blocks_per_expert * (size_t) n_chunk;
         auto reorder_event = stream->parallel_for(total_blocks, [=](auto gb_) {
-            const int          gb   = gb_;
-            const int          e    = gb / blocks_per_expert;
-            const int          ib   = gb % blocks_per_expert;
+            const size_t       gb   = gb_;
+            const int64_t      e    = (int64_t) (gb / (size_t) blocks_per_expert);
+            const int64_t      ib   = (int64_t) (gb % (size_t) blocks_per_expert);
             const block_q5_K * x    = (const block_q5_K *) (tmp_buf + (size_t) e * expert_bytes);
             uint8_t *          base = chunk + (size_t) e * expert_bytes;
 
             auto * qs_ptr     = base;
-            auto * qh_ptr     = qs_ptr + (QK_K / 2) * blocks_per_expert;
-            auto * scales_ptr = qh_ptr + (QK_K / 8) * blocks_per_expert;
-            auto * dm_ptr     = (sycl::half2 *) (scales_ptr + K_SCALE_SIZE * blocks_per_expert);
+            auto * qh_ptr     = qs_ptr + (size_t) (QK_K / 2) * blocks_per_expert;
+            auto * scales_ptr = qh_ptr + (size_t) (QK_K / 8) * blocks_per_expert;
+            auto * dm_ptr     = (sycl::half2 *) (scales_ptr + (size_t) K_SCALE_SIZE * blocks_per_expert);
 
             for (int j = 0; j < QK_K / 2; ++j) {
                 qs_ptr[ib * (QK_K / 2) + j] = x[ib].qs[j];
@@ -5953,7 +5953,7 @@ static bool reorder_qw_q5_k_moe(uint8_t * data_device, size_t expert_bytes, int6
 // Reorder each Q6_K expert slice into [ql][qh][scales][d], a few experts at a time (see Q4_K above).
 static bool reorder_qw_q6_k_moe(uint8_t * data_device, size_t expert_bytes, int64_t n_expert, dpct::queue_ptr stream) {
     GGML_ASSERT(expert_bytes % sizeof(block_q6_K) == 0);
-    const int     blocks_per_expert = (int) (expert_bytes / sizeof(block_q6_K));
+    const int64_t blocks_per_expert = (int64_t) (expert_bytes / sizeof(block_q6_K));
     const size_t  max_chunk_bytes   = 32u << 20;
     const int64_t chunk_experts     = std::max<int64_t>(1, std::min<int64_t>(n_expert, (int64_t) (max_chunk_bytes / expert_bytes)));
 
@@ -5975,18 +5975,18 @@ static bool reorder_qw_q6_k_moe(uint8_t * data_device, size_t expert_bytes, int6
             copy_event.wait();
         }
 
-        const int total_blocks = blocks_per_expert * (int) n_chunk;
+        const size_t total_blocks = (size_t) blocks_per_expert * (size_t) n_chunk;
         auto reorder_event = stream->parallel_for(total_blocks, [=](auto gb_) {
-            const int          gb   = gb_;
-            const int          e    = gb / blocks_per_expert;
-            const int          ib   = gb % blocks_per_expert;
+            const size_t       gb   = gb_;
+            const int64_t      e    = (int64_t) (gb / (size_t) blocks_per_expert);
+            const int64_t      ib   = (int64_t) (gb % (size_t) blocks_per_expert);
             const block_q6_K * x    = (const block_q6_K *) (tmp_buf + (size_t) e * expert_bytes);
             uint8_t *          base = chunk + (size_t) e * expert_bytes;
 
             auto * ql_ptr     = base;
-            auto * qh_ptr     = ql_ptr + (QK_K / 2) * blocks_per_expert;
-            auto * scales_ptr = qh_ptr + (QK_K / 4) * blocks_per_expert;
-            auto * d_ptr      = (sycl::half *) (scales_ptr + (QK_K / 16) * blocks_per_expert);
+            auto * qh_ptr     = ql_ptr + (size_t) (QK_K / 2) * blocks_per_expert;
+            auto * scales_ptr = qh_ptr + (size_t) (QK_K / 4) * blocks_per_expert;
+            auto * d_ptr      = (sycl::half *) (scales_ptr + (size_t) (QK_K / 16) * blocks_per_expert);
 
             for (int j = 0; j < QK_K / 2; ++j) {
                 ql_ptr[ib * (QK_K / 2) + j] = x[ib].ql[j];

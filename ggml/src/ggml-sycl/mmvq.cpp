@@ -86,14 +86,14 @@ static void mul_mat_vec_q_reorder(const void * __restrict__ vx, const void * __r
     const int     blocks_per_row              = ncols / block_traits::qk;
     constexpr int blocks_per_subgroup         = ceil_div(block_traits::vdr_mmvq * WARP_SIZE, block_traits::qi);
     constexpr int block_elements_per_subgroup = block_traits::qi / block_traits::vdr_mmvq;
-    const int     nblocks                     = nrows * (ncols / block_traits::qk);
+    const int64_t nblocks                     = (int64_t) nrows * (ncols / block_traits::qk);
 
     static_assert(blocks_per_subgroup > 0);
     static_assert(block_elements_per_subgroup > 0);
 
     float partial_sum = 0.0f;
     for (int i = sg.get_local_linear_id() / block_elements_per_subgroup; i < blocks_per_row; i += blocks_per_subgroup) {
-        const int ibx = row * blocks_per_row + i;  // x block index
+        const int64_t ibx = (int64_t) row * blocks_per_row + i;  // x block index
 
         const auto         bx_offset      = block_type::get_block_offset(ibx, nblocks);
         const auto         d_offset       = block_type::get_d_offset(nrows, ncols, ibx);
@@ -162,7 +162,7 @@ static void mul_mat_vec_q_reorder_grouped2(const void * __restrict__ vx1, float 
     const int     blocks_per_row              = ncols / block_traits::qk;
     constexpr int blocks_per_subgroup         = ceil_div(block_traits::vdr_mmvq * WARP_SIZE, block_traits::qi);
     constexpr int block_elements_per_subgroup = block_traits::qi / block_traits::vdr_mmvq;
-    const int     nblocks                     = nrows * (ncols / block_traits::qk);
+    const int64_t nblocks                     = (int64_t) nrows * (ncols / block_traits::qk);
 
     static_assert(blocks_per_subgroup > 0);
     static_assert(block_elements_per_subgroup > 0);
@@ -170,7 +170,7 @@ static void mul_mat_vec_q_reorder_grouped2(const void * __restrict__ vx1, float 
     float partial_sum = 0.0f;
 #pragma unroll(4)
     for (int i = sg.get_local_linear_id() / block_elements_per_subgroup; i < blocks_per_row; i += blocks_per_subgroup) {
-        const int ibx = row * blocks_per_row + i;  // x block index
+        const int64_t ibx = (int64_t) row * blocks_per_row + i;  // x block index
 
         const auto bx_offset = block_type::get_block_offset(ibx, nblocks);
         const auto d_offset  = block_type::get_d_offset(nrows, ncols, ibx);
@@ -223,7 +223,7 @@ static void mul_mat_vec_q_reorder_ncols(const void * __restrict__ vx, const void
     const int     blocks_per_row              = ncols / block_traits::qk;
     constexpr int blocks_per_subgroup         = ceil_div(block_traits::vdr_mmvq * WARP_SIZE, block_traits::qi);
     constexpr int block_elements_per_subgroup = block_traits::qi / block_traits::vdr_mmvq;
-    const int     nblocks                     = nrows * (ncols / block_traits::qk);
+    const int64_t nblocks                     = (int64_t) nrows * (ncols / block_traits::qk);
 
     static_assert(blocks_per_subgroup > 0);
     static_assert(block_elements_per_subgroup > 0);
@@ -245,7 +245,7 @@ static void mul_mat_vec_q_reorder_ncols(const void * __restrict__ vx, const void
 #pragma unroll
                 for (int r = 0; r < rows_per_sg; ++r) {
                     const int row = sycl::min(row0 + r, nrows - 1);
-                    const int ibx = row * blocks_per_row + i;
+                    const int64_t ibx = (int64_t) row * blocks_per_row + i;
                     const auto bx_offset = block_type::get_block_offset(ibx, nblocks);
                     const auto d_offset  = block_type::get_d_offset(nrows, ncols, ibx);
                     wx[r] = reorder_vec_dot_q_sycl::load(vx, bx_offset, d_offset, iqs);
@@ -255,7 +255,7 @@ static void mul_mat_vec_q_reorder_ncols(const void * __restrict__ vx, const void
                 }
 #pragma unroll
                 for (int j = 0; j < ncols_dst; ++j) {
-                    const char        * vy_j           = (const char *) vy + j * stride_col_y_bytes;
+                    const char        * vy_j           = (const char *) vy + (size_t) j * stride_col_y_bytes;
                     const int8_t      * q8_1_quant_ptr = (const int8_t *) vy_j + iby * QK8_1;
                     const sycl::half2 * q8_1_ds_ptr =
                         (const sycl::half2 *) (vy_j + ncols + iby * sizeof(sycl::half2));
@@ -269,7 +269,7 @@ static void mul_mat_vec_q_reorder_ncols(const void * __restrict__ vx, const void
                     }
                 }
             } else if constexpr (shared_weights) {
-                const int ibx = row0 * blocks_per_row + i;
+                const int64_t ibx = (int64_t) row0 * blocks_per_row + i;
                 const auto bx_offset = block_type::get_block_offset(ibx, nblocks);
                 const auto d_offset  = block_type::get_d_offset(nrows, ncols, ibx);
                 const auto wx = reorder_vec_dot_q_sycl::load(vx, bx_offset, d_offset, iqs);
@@ -278,7 +278,7 @@ static void mul_mat_vec_q_reorder_ncols(const void * __restrict__ vx, const void
 
 #pragma unroll
                     for (int j = 0; j < ncols_dst; ++j) {
-                        const char        * vy_j           = (const char *) vy + j * stride_col_y_bytes;
+                        const char        * vy_j           = (const char *) vy + (size_t) j * stride_col_y_bytes;
                         const int8_t      * q8_1_quant_ptr = (const int8_t *) vy_j + iby * QK8_1;
                         const sycl::half2 * q8_1_ds_ptr =
                             (const sycl::half2 *) (vy_j + ncols + iby * sizeof(sycl::half2));
@@ -292,7 +292,7 @@ static void mul_mat_vec_q_reorder_ncols(const void * __restrict__ vx, const void
                 } else {
 #pragma unroll
                     for (int j = 0; j < ncols_dst; ++j) {
-                        const char        * vy_j           = (const char *) vy + j * stride_col_y_bytes;
+                        const char        * vy_j           = (const char *) vy + (size_t) j * stride_col_y_bytes;
                         const int8_t      * q8_1_quant_ptr = (const int8_t *) vy_j + iby * QK8_1;
                         const sycl::half2 * q8_1_ds_ptr =
                             (const sycl::half2 *) (vy_j + ncols + iby * sizeof(sycl::half2));
@@ -301,12 +301,12 @@ static void mul_mat_vec_q_reorder_ncols(const void * __restrict__ vx, const void
                     }
                 }
             } else {
-                const int ibx = row0 * blocks_per_row + i;
+                const int64_t ibx = (int64_t) row0 * blocks_per_row + i;
                 const auto bx_offset = block_type::get_block_offset(ibx, nblocks);
                 const auto d_offset  = block_type::get_d_offset(nrows, ncols, ibx);
 #pragma unroll
                 for (int j = 0; j < ncols_dst; ++j) {
-                    const char        * vy_j           = (const char *) vy + j * stride_col_y_bytes;
+                    const char        * vy_j           = (const char *) vy + (size_t) j * stride_col_y_bytes;
                     const int8_t      * q8_1_quant_ptr = (const int8_t *) vy_j + iby * QK8_1;
                     const sycl::half2 * q8_1_ds_ptr =
                         (const sycl::half2 *) (vy_j + ncols + iby * sizeof(sycl::half2));
@@ -337,7 +337,7 @@ static void mul_mat_vec_q_reorder_ncols(const void * __restrict__ vx, const void
             }
 
             if (sg.leader() && row0 + r < nrows) {
-                dst[j * stride_col_dst + row0 + r] = sum;
+                dst[(int64_t) j * stride_col_dst + row0 + r] = sum;
             }
         }
     }
@@ -364,7 +364,7 @@ static void mul_mat_vec_q(const void * __restrict__ vx, const void * __restrict_
     const block_q8_1 * y = (const block_q8_1 *) vy;
 
     for (int i = item_ct1.get_local_id(2) / (qi / vdr); i < blocks_per_row; i += blocks_per_warp) {
-        const int ibx = row * blocks_per_row + i;  // x block index
+        const int64_t ibx = (int64_t) row * blocks_per_row + i;  // x block index
 
         const int iby = i * (qk / QK8_1);          // y block index that aligns with ibx
 
@@ -419,7 +419,7 @@ static void mul_mat_vec_q_ncols(
          i < blocks_per_row;
          i += blocks_per_warp) {
 
-        const int ibx = row * blocks_per_row + i;
+        const int64_t ibx = (int64_t) row * blocks_per_row + i;
         const int iby = i * (qk / QK8_1);
 
         // read weight block once, dot against all columns
@@ -428,7 +428,7 @@ static void mul_mat_vec_q_ncols(
 
 #pragma unroll
             for (int j = 0; j < ncols_dst; ++j) {
-                tmp[j] += vec_dot_q_sycl(&x[ibx], &y[j * stride_col_y + iby], iqs);
+                tmp[j] += vec_dot_q_sycl(&x[ibx], &y[(int64_t) j * stride_col_y + iby], iqs);
             }
         }
     }
@@ -446,7 +446,7 @@ static void mul_mat_vec_q_ncols(
     if (item_ct1.get_local_id(2) == 0) {
 #pragma unroll
         for (int j = 0; j < ncols_dst; ++j) {
-            dst[j * stride_col_dst + row] = tmp[j];
+            dst[(int64_t) j * stride_col_dst + row] = tmp[j];
         }
     }
 }
@@ -515,7 +515,7 @@ static void mul_mat_vec_q_iq2_xxs_q8_1(const void *__restrict__ vx,
 
     for (int i = item_ct1.get_local_id(2) / (qi / vdr); i < blocks_per_row;
          i += blocks_per_warp) {
-        const int ibx = row*blocks_per_row + i; // x block index
+        const int64_t ibx = (int64_t) row * blocks_per_row + i; // x block index
 
         const int iby = i * (qk/QK8_1); // y block index that aligns with ibx
 
@@ -563,7 +563,7 @@ static void mul_mat_vec_q_iq2_xs_q8_1(const void *__restrict__ vx,
 
     for (int i = item_ct1.get_local_id(2) / (qi / vdr); i < blocks_per_row;
          i += blocks_per_warp) {
-        const int ibx = row*blocks_per_row + i; // x block index
+        const int64_t ibx = (int64_t) row * blocks_per_row + i; // x block index
 
         const int iby = i * (qk/QK8_1); // y block index that aligns with ibx
 
@@ -611,7 +611,7 @@ static void mul_mat_vec_q_iq2_s_q8_1(const void *__restrict__ vx,
 
     for (int i = item_ct1.get_local_id(2) / (qi / vdr); i < blocks_per_row;
          i += blocks_per_warp) {
-        const int ibx = row*blocks_per_row + i; // x block index
+        const int64_t ibx = (int64_t) row * blocks_per_row + i; // x block index
 
         const int iby = i * (qk/QK8_1); // y block index that aligns with ibx
 
@@ -659,7 +659,7 @@ static void mul_mat_vec_q_iq3_xxs_q8_1(const void *__restrict__ vx,
 
     for (int i = item_ct1.get_local_id(2) / (qi / vdr); i < blocks_per_row;
          i += blocks_per_warp) {
-        const int ibx = row*blocks_per_row + i; // x block index
+        const int64_t ibx = (int64_t) row * blocks_per_row + i; // x block index
 
         const int iby = i * (qk/QK8_1); // y block index that aligns with ibx
 
@@ -712,7 +712,7 @@ static void mul_mat_vec_q_iq3_s_q8_1(const void *__restrict__ vx,
 
     for (int i = item_ct1.get_local_id(2) / (qi / vdr); i < blocks_per_row;
          i += blocks_per_warp) {
-        const int ibx = row*blocks_per_row + i; // x block index
+        const int64_t ibx = (int64_t) row * blocks_per_row + i; // x block index
 
         const int iby = i * (qk/QK8_1); // y block index that aligns with ibx
 
@@ -760,7 +760,7 @@ static void mul_mat_vec_q_iq1_s_q8_1(const void *__restrict__ vx,
 
     for (int i = item_ct1.get_local_id(2) / (qi / vdr); i < blocks_per_row;
          i += blocks_per_warp) {
-        const int ibx = row*blocks_per_row + i; // x block index
+        const int64_t ibx = (int64_t) row * blocks_per_row + i; // x block index
 
         const int iby = i * (qk/QK8_1); // y block index that aligns with ibx
 
@@ -808,7 +808,7 @@ static void mul_mat_vec_q_iq1_m_q8_1(const void *__restrict__ vx,
 
     for (int i = item_ct1.get_local_id(2) / (qi / vdr); i < blocks_per_row;
          i += blocks_per_warp) {
-        const int ibx = row*blocks_per_row + i; // x block index
+        const int64_t ibx = (int64_t) row * blocks_per_row + i; // x block index
 
         const int iby = i * (qk/QK8_1); // y block index that aligns with ibx
 
@@ -856,7 +856,7 @@ static void mul_mat_vec_q_iq4_nl_q8_1(const void *__restrict__ vx,
 
     for (int i = item_ct1.get_local_id(2) / (qi / vdr); i < blocks_per_row;
          i += blocks_per_warp) {
-        const int ibx = row*blocks_per_row + i; // x block index
+        const int64_t ibx = (int64_t) row * blocks_per_row + i; // x block index
 
         const int iby = i * (qk/QK8_1); // y block index that aligns with ibx
 
@@ -905,7 +905,7 @@ static void mul_mat_vec_q_iq4_xs_q8_1(const void *__restrict__ vx,
 
     for (int i = item_ct1.get_local_id(2) / (qi / vdr); i < blocks_per_row;
          i += blocks_per_warp) {
-        const int ibx = row*blocks_per_row + i; // x block index
+        const int64_t ibx = (int64_t) row * blocks_per_row + i; // x block index
 
         const int iby = i * (qk/QK8_1); // y block index that aligns with ibx
 
@@ -1613,7 +1613,7 @@ static __dpct_inline__ void mmvq_glu_q8_emit(const float * glu_dst, char * q8_ou
         float sum = 0.0f, amax = 0.0f;
 #pragma unroll
         for (int e = 0; e < EPW; e++) {
-            vv[e] = glu_dst[col * stride_col_dst + wg_base + lane * EPW + e];
+            vv[e] = glu_dst[(int64_t) col * stride_col_dst + wg_base + lane * EPW + e];
             sum  += vv[e];
             amax  = sycl::fmax(amax, sycl::fabs(vv[e]));
         }
@@ -1657,8 +1657,8 @@ static void mul_mat_vec_q4_K_reorder_wide(const void * __restrict__ vx, const vo
         return;
     }
 
-    const int blocks_per_row  = ncols / QK_K;
-    const int nblocks         = nrows * blocks_per_row;
+    const int     blocks_per_row  = ncols / QK_K;
+    const int64_t nblocks         = (int64_t) nrows * blocks_per_row;
     const int lane            = sg.get_local_linear_id();
     const int blocks_per_wave = WARP_SIZE / 8;   // 8 lanes cover one 128-byte block
     const int lb              = lane / 8;         // block within the wave
@@ -1674,7 +1674,7 @@ static void mul_mat_vec_q4_K_reorder_wide(const void * __restrict__ vx, const vo
     float partial = 0.0f;
 
     for (int blk = lb; blk < blocks_per_row; blk += blocks_per_wave) {
-        const int  ibx     = row * blocks_per_row + blk;
+        const int64_t ibx  = (int64_t) row * blocks_per_row + blk;
         const auto ibx_off = q4_k_block::get_block_offset(ibx, nblocks);
         const auto d_off   = q4_k_block::get_d_offset(nrows, ncols, ibx);
 
@@ -1776,8 +1776,8 @@ static void mul_mat_vec_q4_K_reorder_wide_glu(const void * __restrict__ vx, cons
         return;
     }
 
-    const int blocks_per_row  = ncols / QK_K;
-    const int nblocks         = nrows * blocks_per_row;
+    const int     blocks_per_row  = ncols / QK_K;
+    const int64_t nblocks         = (int64_t) nrows * blocks_per_row;
     const int lane            = sg.get_local_linear_id();
     const int blocks_per_wave = WARP_SIZE / 8;
     const int lb              = lane / 8;
@@ -1794,7 +1794,7 @@ static void mul_mat_vec_q4_K_reorder_wide_glu(const void * __restrict__ vx, cons
     float partial_gate = 0.0f;
 
     for (int blk = lb; blk < blocks_per_row; blk += blocks_per_wave) {
-        const int  ibx     = row * blocks_per_row + blk;
+        const int64_t ibx  = (int64_t) row * blocks_per_row + blk;
         const auto ibx_off = q4_k_block::get_block_offset(ibx, nblocks);
         const auto d_off   = q4_k_block::get_d_offset(nrows, ncols, ibx);
 
@@ -1862,8 +1862,8 @@ static void mul_mat_vec_q4_K_reorder_wide_pair_dsa(const void * __restrict__ vx,
     const int second = gid >= nrows;  // 0 -> vx, 1 -> vx2
     const int row    = gid - second * nrows;
 
-    const int blocks_per_row  = ncols / QK_K;
-    const int nblocks         = nrows * blocks_per_row;
+    const int     blocks_per_row  = ncols / QK_K;
+    const int64_t nblocks         = (int64_t) nrows * blocks_per_row;
     const int lane            = sg.get_local_linear_id();
     const int blocks_per_wave = WARP_SIZE / 8;
     const int lb              = lane / 8;
@@ -1878,7 +1878,7 @@ static void mul_mat_vec_q4_K_reorder_wide_pair_dsa(const void * __restrict__ vx,
     float partial = 0.0f;
 
     for (int blk = lb; blk < blocks_per_row; blk += blocks_per_wave) {
-        const int  ibx     = row * blocks_per_row + blk;
+        const int64_t ibx  = (int64_t) row * blocks_per_row + blk;
         const auto ibx_off = q4_k_block::get_block_offset(ibx, nblocks);
         const auto d_off   = q4_k_block::get_d_offset(nrows, ncols, ibx);
 
@@ -1953,8 +1953,8 @@ static void mul_mat_vec_q4_K_reorder_wide_dsa(const void * __restrict__ vx, cons
         return;
     }
 
-    const int blocks_per_row  = ncols / QK_K;
-    const int nblocks         = nrows * blocks_per_row;
+    const int     blocks_per_row  = ncols / QK_K;
+    const int64_t nblocks         = (int64_t) nrows * blocks_per_row;
     const int lane            = sg.get_local_linear_id();
     const int blocks_per_wave = WARP_SIZE / 8;
     const int lb              = lane / 8;
@@ -1969,7 +1969,7 @@ static void mul_mat_vec_q4_K_reorder_wide_dsa(const void * __restrict__ vx, cons
     float partial = 0.0f;
 
     for (int blk = lb; blk < blocks_per_row; blk += blocks_per_wave) {
-        const int  ibx     = row * blocks_per_row + blk;
+        const int64_t ibx  = (int64_t) row * blocks_per_row + blk;
         const auto ibx_off = q4_k_block::get_block_offset(ibx, nblocks);
         const auto d_off   = q4_k_block::get_d_offset(nrows, ncols, ibx);
 
@@ -2163,8 +2163,8 @@ static void mul_mat_vec_q4_K_reorder_wide_ncols(const void * __restrict__ vx, co
         return;
     }
 
-    const int blocks_per_row  = ncols / QK_K;
-    const int nblocks         = nrows * blocks_per_row;
+    const int     blocks_per_row  = ncols / QK_K;
+    const int64_t nblocks         = (int64_t) nrows * blocks_per_row;
     const int lane            = sg.get_local_linear_id();
     const int blocks_per_wave = WARP_SIZE / 8;
     const int lb              = lane / 8;
@@ -2182,7 +2182,7 @@ static void mul_mat_vec_q4_K_reorder_wide_ncols(const void * __restrict__ vx, co
     float partial[ncols_dst] = { 0.0f };
 
     for (int blk = lb; blk < blocks_per_row; blk += blocks_per_wave) {
-        const int  ibx     = row * blocks_per_row + blk;
+        const int64_t ibx  = (int64_t) row * blocks_per_row + blk;
         const auto ibx_off = q4_k_block::get_block_offset(ibx, nblocks);
         const auto d_off   = q4_k_block::get_d_offset(nrows, ncols, ibx);
 
@@ -2251,7 +2251,7 @@ static void mul_mat_vec_q4_K_reorder_wide_ncols(const void * __restrict__ vx, co
                     break;
                 }
             }
-            const int off = col * stride_col_y_bytes;
+            const size_t off = (size_t) col * stride_col_y_bytes;
 
             const sycl::half2 * vyds = reinterpret_cast<const sycl::half2 *>(reinterpret_cast<const char *>(p_ds) + off);
             const sycl::half2   ds0  = vyds[0];
@@ -2276,12 +2276,12 @@ static void mul_mat_vec_q4_K_reorder_wide_ncols(const void * __restrict__ vx, co
                 // already wrote this column; fold silu(gate)*up into the store and
                 // skip the standalone GLU kernel. Both siblings and the GLU output
                 // share nrows, so stride_col_dst indexes all three.
-                const float other = glu_other[col * stride_col_dst + row];
+                const float other = glu_other[(int64_t) col * stride_col_dst + row];
                 const float g     = glu_anchor_is_up ? other : sum;
                 const float u     = glu_anchor_is_up ? sum : other;
-                glu_dst[col * stride_col_dst + row] = g / (1.0f + sycl::exp(-g)) * u;
+                glu_dst[(int64_t) col * stride_col_dst + row] = g / (1.0f + sycl::exp(-g)) * u;
             } else {
-                dst[col * stride_col_dst + row] = sum;
+                dst[(int64_t) col * stride_col_dst + row] = sum;
             }
         }
     }
@@ -2325,8 +2325,8 @@ static void mul_mat_vec_q4_K_reorder_wide_ncols_split(const void * __restrict__ 
     // No early return anywhere in this kernel: every subgroup must reach the barrier.
     const bool active = row < nrows && row_local < rows_per_group;
 
-    const int blocks_per_row  = ncols / QK_K;
-    const int nblocks         = nrows * blocks_per_row;
+    const int     blocks_per_row  = ncols / QK_K;
+    const int64_t nblocks         = (int64_t) nrows * blocks_per_row;
     const int lane            = sg.get_local_linear_id();
     const int blocks_per_wave = WARP_SIZE / 8;
     const int lb              = lane / 8;
@@ -2346,7 +2346,7 @@ static void mul_mat_vec_q4_K_reorder_wide_ncols_split(const void * __restrict__ 
         // interleave by whole block-waves, so each subgroup keeps the 8-lane/128-byte
         // coalescing of the unsplit kernel exactly
         for (int blk = lb + part * blocks_per_wave; blk < blocks_per_row; blk += SPLIT * blocks_per_wave) {
-        const int  ibx     = row * blocks_per_row + blk;
+        const int64_t ibx  = (int64_t) row * blocks_per_row + blk;
         const auto ibx_off = q4_k_block::get_block_offset(ibx, nblocks);
         const auto d_off   = q4_k_block::get_d_offset(nrows, ncols, ibx);
 
@@ -2402,7 +2402,7 @@ static void mul_mat_vec_q4_K_reorder_wide_ncols_split(const void * __restrict__ 
                     break;
                 }
             }
-            const int           off  = col * stride_col_y_bytes;
+            const size_t        off  = (size_t) col * stride_col_y_bytes;
             const sycl::half2 * vyds = reinterpret_cast<const sycl::half2 *>(reinterpret_cast<const char *>(p_ds) + off);
             const sycl::half2   ds0  = vyds[0];
             const sycl::half2   ds1  = vyds[1];
@@ -2444,7 +2444,7 @@ static void mul_mat_vec_q4_K_reorder_wide_ncols_split(const void * __restrict__ 
                 total += slm[(row_local * SPLIT + pt) * ncols_dst + col];
             }
             if (sg.leader()) {
-                dst[col * stride_col_dst + row] = total;
+                dst[(int64_t) col * stride_col_dst + row] = total;
             }
         }
     }
@@ -2669,8 +2669,8 @@ static void mul_mat_vec_q4_K_reorder_wide_ncols_glu(const void * __restrict__ vx
         return;
     }
 
-    const int blocks_per_row  = ncols / QK_K;
-    const int nblocks         = nrows * blocks_per_row;
+    const int     blocks_per_row  = ncols / QK_K;
+    const int64_t nblocks         = (int64_t) nrows * blocks_per_row;
     const int lane            = sg.get_local_linear_id();
     const int blocks_per_wave = WARP_SIZE / 8;
     const int lb              = lane / 8;
@@ -2686,7 +2686,7 @@ static void mul_mat_vec_q4_K_reorder_wide_ncols_glu(const void * __restrict__ vx
     float partial_gate[ncols_dst] = { 0.0f };
 
     for (int blk = lb; blk < blocks_per_row; blk += blocks_per_wave) {
-        const int  ibx     = row * blocks_per_row + blk;
+        const int64_t ibx  = (int64_t) row * blocks_per_row + blk;
         const auto ibx_off = q4_k_block::get_block_offset(ibx, nblocks);
         const auto d_off   = q4_k_block::get_d_offset(nrows, ncols, ibx);
         const int  gq8     = blk * (QK_K / QK8_1) + 2 * g;
@@ -2719,7 +2719,7 @@ static void mul_mat_vec_q4_K_reorder_wide_ncols_glu(const void * __restrict__ vx
 
 #pragma unroll
         for (int col = 0; col < ncols_dst; ++col) {
-            const int           off  = col * stride_col_y_bytes;
+            const size_t        off  = (size_t) col * stride_col_y_bytes;
             const sycl::half2 * vyds = reinterpret_cast<const sycl::half2 *>(reinterpret_cast<const char *>(p_ds) + off);
             const sycl::half2   ds0  = vyds[0];
             const sycl::half2   ds1  = vyds[1];
@@ -2737,7 +2737,7 @@ static void mul_mat_vec_q4_K_reorder_wide_ncols_glu(const void * __restrict__ vx
         const float gate_sum = sycl::reduce_over_group(sg, partial_gate[col], std::plus<>());
         if (sg.leader()) {
             const float silu              = gate_sum / (1.0f + sycl::exp(-gate_sum));
-            dst[col * stride_col_dst + row] = silu * up_sum;
+            dst[(int64_t) col * stride_col_dst + row] = silu * up_sum;
         }
     }
 }
@@ -2928,8 +2928,8 @@ static void mul_mat_vec_q5_K_reorder_wide_ncols(const void * __restrict__ vx, co
     const int half            = c & 1;
     const int uoff            = half ? 4 : 0;
 
-    const int blocks_per_row = ncols / block_traits::qk;
-    const int nblocks        = nrows * blocks_per_row;
+    const int     blocks_per_row = ncols / block_traits::qk;
+    const int64_t nblocks        = (int64_t) nrows * blocks_per_row;
 
     const uint8_t * vbq = static_cast<const uint8_t *>(vx);
 
@@ -2938,7 +2938,7 @@ static void mul_mat_vec_q5_K_reorder_wide_ncols(const void * __restrict__ vx, co
 
     float partial[ncols_dst] = { 0.0f };
     for (int blk = lb; blk < blocks_per_row; blk += blocks_per_wave) {
-        const int  ibx       = row * blocks_per_row + blk;
+        const int64_t ibx    = (int64_t) row * blocks_per_row + blk;
         const auto bx_offset = block_type::get_block_offset(ibx, nblocks);
         const auto d_offset  = block_type::get_d_offset(nrows, ncols, ibx);
         const int  iby       = blk * block_type::block_to_q8_1_ratio();
@@ -3022,7 +3022,7 @@ static void mul_mat_vec_q5_K_reorder_wide_ncols(const void * __restrict__ vx, co
                     break;
                 }
             }
-            const int           off  = col * stride_col_y_bytes;
+            const size_t        off  = (size_t) col * stride_col_y_bytes;
             const sycl::half2 * vyds = reinterpret_cast<const sycl::half2 *>(reinterpret_cast<const char *>(p_ds) + off);
             const sycl::float2  ds0  = vyds[0].convert<float, sycl::rounding_mode::automatic>();
             const sycl::float2  ds1  = vyds[1].convert<float, sycl::rounding_mode::automatic>();
@@ -3057,12 +3057,12 @@ static void mul_mat_vec_q5_K_reorder_wide_ncols(const void * __restrict__ vx, co
                 // already wrote this column; fold silu(gate)*up into the store and
                 // skip the standalone GLU kernel. Both siblings and the GLU output
                 // share nrows, so stride_col_dst indexes all three.
-                const float other = glu_other[col * stride_col_dst + row];
+                const float other = glu_other[(int64_t) col * stride_col_dst + row];
                 const float g     = glu_anchor_is_up ? other : sum;
                 const float u     = glu_anchor_is_up ? sum : other;
-                glu_dst[col * stride_col_dst + row] = g / (1.0f + sycl::exp(-g)) * u;
+                glu_dst[(int64_t) col * stride_col_dst + row] = g / (1.0f + sycl::exp(-g)) * u;
             } else {
-                dst[col * stride_col_dst + row] = sum;
+                dst[(int64_t) col * stride_col_dst + row] = sum;
             }
         }
     }
@@ -3111,8 +3111,8 @@ static void mul_mat_vec_q5_K_reorder_wide_ncols_split(const void * __restrict__ 
     const int half            = c & 1;
     const int uoff            = half ? 4 : 0;
 
-    const int blocks_per_row = ncols / block_traits::qk;
-    const int nblocks        = nrows * blocks_per_row;
+    const int     blocks_per_row = ncols / block_traits::qk;
+    const int64_t nblocks        = (int64_t) nrows * blocks_per_row;
 
     const uint8_t * vbq = static_cast<const uint8_t *>(vx);
 
@@ -3122,7 +3122,7 @@ static void mul_mat_vec_q5_K_reorder_wide_ncols_split(const void * __restrict__ 
     float partial[ncols_dst] = { 0.0f };
     if (active) {
         for (int blk = lb + part * blocks_per_wave; blk < blocks_per_row; blk += SPLIT * blocks_per_wave) {
-            const int  ibx       = row * blocks_per_row + blk;
+            const int64_t ibx    = (int64_t) row * blocks_per_row + blk;
             const auto bx_offset = block_type::get_block_offset(ibx, nblocks);
             const auto d_offset  = block_type::get_d_offset(nrows, ncols, ibx);
             const int  iby       = blk * block_type::block_to_q8_1_ratio();
@@ -3200,7 +3200,7 @@ static void mul_mat_vec_q5_K_reorder_wide_ncols_split(const void * __restrict__ 
                         break;
                     }
                 }
-                const int           off  = col * stride_col_y_bytes;
+                const size_t        off  = (size_t) col * stride_col_y_bytes;
                 const sycl::half2 * vyds = reinterpret_cast<const sycl::half2 *>(reinterpret_cast<const char *>(p_ds) + off);
                 const sycl::float2  ds0  = vyds[0].convert<float, sycl::rounding_mode::automatic>();
                 const sycl::float2  ds1  = vyds[1].convert<float, sycl::rounding_mode::automatic>();
@@ -3251,7 +3251,7 @@ static void mul_mat_vec_q5_K_reorder_wide_ncols_split(const void * __restrict__ 
                 total += slm[(row_local * SPLIT + pt) * ncols_dst + col];
             }
             if (sg.leader()) {
-                dst[col * stride_col_dst + row] = total;
+                dst[(int64_t) col * stride_col_dst + row] = total;
             }
         }
     }
@@ -3332,7 +3332,7 @@ static void mul_mat_vec_q6_K_reorder_wide_ncols(const void * __restrict__ vx, co
                         break;
                     }
                 }
-                dst[col * stride_col_dst + row] = -INFINITY;
+                dst[(int64_t) col * stride_col_dst + row] = -INFINITY;
             }
         }
         return;
@@ -3343,8 +3343,8 @@ static void mul_mat_vec_q6_K_reorder_wide_ncols(const void * __restrict__ vx, co
     // WARP_SIZE/8 blocks per sub-group. ql, qh and the activation quads all load as
     // int4 (fewer, wider, coalesced transactions) and the per-block offset math runs
     // 1/4 as often. Numerically identical to the scalar VDR=1 path.
-    const int blocks_per_row  = ncols / QK_K;
-    const int nblocks         = nrows * blocks_per_row;
+    const int     blocks_per_row  = ncols / QK_K;
+    const int64_t nblocks         = (int64_t) nrows * blocks_per_row;
     const int lane            = sg.get_local_linear_id();
     const int blocks_per_wave = WARP_SIZE / 8;
     const int lb              = lane / 8;
@@ -3361,7 +3361,7 @@ static void mul_mat_vec_q6_K_reorder_wide_ncols(const void * __restrict__ vx, co
 
     float partial[ncols_dst] = { 0.0f };
     for (int blk = lb; blk < blocks_per_row; blk += blocks_per_wave) {
-        const int  ibx       = row * blocks_per_row + blk;
+        const int64_t ibx    = (int64_t) row * blocks_per_row + blk;
         const auto bx_offset = block_type::get_block_offset(ibx, nblocks);
         const auto d_offset  = block_type::get_d_offset(nrows, ncols, ibx);
         const int  iby       = blk * block_type::block_to_q8_1_ratio();
@@ -3397,7 +3397,7 @@ static void mul_mat_vec_q6_K_reorder_wide_ncols(const void * __restrict__ vx, co
                     break;
                 }
             }
-            const int           off  = col * stride_col_y_bytes;
+            const size_t        off  = (size_t) col * stride_col_y_bytes;
             const sycl::half2 * q8ds = reinterpret_cast<const sycl::half2 *>(reinterpret_cast<const char *>(p_ds) + off);
             const sycl::int4    u0   = *reinterpret_cast<const sycl::int4 *>(p_u0 + off);
             const sycl::int4    u1   = *reinterpret_cast<const sycl::int4 *>(p_u1 + off);
@@ -3433,7 +3433,7 @@ static void mul_mat_vec_q6_K_reorder_wide_ncols(const void * __restrict__ vx, co
         }
         const float sum = sycl::reduce_over_group(sg, partial[col], std::plus<>());
         if (sg.leader()) {
-            dst[col * stride_col_dst + row] = sum;
+            dst[(int64_t) col * stride_col_dst + row] = sum;
         }
     }
 }
@@ -3780,8 +3780,8 @@ struct reorder_vec_dot_iq4_xs_slm : reorder_vec_dot_q_sycl<GGML_TYPE_IQ4_XS> {
         nd_item.barrier(sycl::access::fence_space::local_space);
     }
 
-    __dpct_inline__ static weights load(const void * __restrict__ vbq, const std::pair<int, int> ibx_offset,
-                                        const std::pair<int, int> d_offset, const int & iqs) {
+    __dpct_inline__ static weights load(const void * __restrict__ vbq, const std::pair<int64_t, int64_t> ibx_offset,
+                                        const std::pair<int64_t, int64_t> d_offset, const int & iqs) {
         const uint8_t *  base   = static_cast<const uint8_t *>(vbq);
         const sycl::int4 q4     = *reinterpret_cast<const sycl::int4 *>(base + ibx_offset.first + sizeof(int) * iqs);
         const uint8_t *  values = iq4_xs_lut_slm();
@@ -3795,8 +3795,8 @@ struct reorder_vec_dot_iq4_xs_slm : reorder_vec_dot_q_sycl<GGML_TYPE_IQ4_XS> {
         return w;
     }
 
-    __dpct_inline__ float operator()(const void * __restrict__ vbq, const std::pair<int, int> ibx_offset,
-                                     const std::pair<int, int> d_offset, const int8_t * q8_1_quant_ptr,
+    __dpct_inline__ float operator()(const void * __restrict__ vbq, const std::pair<int64_t, int64_t> ibx_offset,
+                                     const std::pair<int64_t, int64_t> d_offset, const int8_t * q8_1_quant_ptr,
                                      const sycl::half2 * q8_1_ds, const int & iqs) {
         return dot(load(vbq, ibx_offset, d_offset, iqs), q8_1_quant_ptr, q8_1_ds, iqs);
     }
@@ -4169,9 +4169,9 @@ static void mul_mat_vec_iq3_s_reorder_flat(const void * __restrict__ vx, const v
         return;
     }
     const int lane = sg.get_local_linear_id();
-    const int bpr  = ncols / QK_K;                     // 256-element superblocks per row
-    const int nb   = nrows * bpr;                      // superblocks in the whole tensor
-    const int units = bpr * (QK_K / 32);               // 32-element planes per row
+    const int     bpr   = ncols / QK_K;                     // 256-element superblocks per row
+    const int64_t nb    = (int64_t) nrows * bpr;            // superblocks in the whole tensor
+    const int     units = bpr * (QK_K / 32);                // 32-element planes per row
 
     // SoA plane bases -- see the table above; these four pointers are the whole contract.
     const uint8_t * qs_ptr    = static_cast<const uint8_t *>(vx);
@@ -4184,7 +4184,7 @@ static void mul_mat_vec_iq3_s_reorder_flat(const void * __restrict__ vx, const v
     // u is the row-local 32-element plane index, so a lane's activation window is
     // [32u, 32u+32) and u is also its q8_1 block index (QK8_1 == 32).
     for (int u = lane; u < units; u += WARP_SIZE) {
-        const int i = row * bpr + u / (QK_K / 32);
+        const int64_t i = (int64_t) row * bpr + u / (QK_K / 32);
         const int p = u % (QK_K / 32);
 
         const sycl::vec<uint8_t, 8> qs = vec_aligned_load<uint8_t, 8>(qs_ptr + (size_t) i * 64 + 8 * p);
@@ -4239,7 +4239,7 @@ static void mul_mat_vec_iq3_s_reorder_flat(const void * __restrict__ vx, const v
     for (int c = 0; c < ncols_dst; ++c) {
         const float sum = sycl::reduce_over_group(sg, acc[c], std::plus<>());
         if (sg.leader()) {
-            dst[c * stride_col_dst + row] = sum;
+            dst[(int64_t) c * stride_col_dst + row] = sum;
         }
     }
 }
@@ -5207,7 +5207,7 @@ void ggml_sycl_op_mul_mat_vec_q(ggml_backend_sycl_context & ctx, const ggml_tens
             const int row_diff       = (int) (row_high - row_low);
             const int stride_col_dst = (int) nrows_dst;
             const int nact           = (int) wide_rem;
-            float *      dst_ptr = dst_dd_i + col0 * stride_col_dst;
+            float *      dst_ptr = dst_dd_i + (size_t) col0 * stride_col_dst;
             const char * vy_ptr  = src1_ddq_i + (size_t) col0 * y_stride_bytes;
 
             const auto by_width = [nact](auto && launch) {
@@ -5327,7 +5327,7 @@ static void mul_mat_vec_q_moe(
     const block_q8_1 * y = (const block_q8_1 *) vy;
 
     for (int i = item_ct1.get_local_id(2) / (qi / vdr); i < blocks_per_row; i += blocks_per_warp) {
-        const int ibx = row * blocks_per_row + i;
+        const int64_t ibx = (int64_t) row * blocks_per_row + i;
         const int iby = i * (qk / QK8_1);
 
         for (size_t elem = 0; elem < qi / vdr; elem += WARP_SIZE) {
@@ -5599,14 +5599,14 @@ static void mul_mat_vec_q_moe_reorder(
     const int     blocks_per_row              = ncols / block_traits::qk;
     constexpr int blocks_per_subgroup         = ceil_div(vdr_mmvq * WARP_SIZE, block_traits::qi);
     constexpr int block_elements_per_subgroup = block_traits::qi / vdr_mmvq;
-    const int     nblocks                     = nrows * (ncols / block_traits::qk);
+    const int64_t nblocks                     = (int64_t) nrows * (ncols / block_traits::qk);
 
     static_assert(blocks_per_subgroup > 0);
     static_assert(block_elements_per_subgroup > 0);
 
     float partial_sum = 0.0f;
     for (int i = sg.get_local_linear_id() / block_elements_per_subgroup; i < blocks_per_row; i += blocks_per_subgroup) {
-        const int ibx = row * blocks_per_row + i;
+        const int64_t ibx = (int64_t) row * blocks_per_row + i;
 
         const auto bx_offset = block_type::get_block_offset(ibx, nblocks);
         const auto d_offset  = block_type::get_d_offset(nrows, ncols, ibx);
@@ -5825,27 +5825,27 @@ static void mul_mat_vec_q_glu(const void * __restrict__ vxg, const void * __rest
     const block_q8_1 * y  = (const block_q8_1 *) vy;
     // sub_g sub-blocks per QK_K super-block: 1 for the 256-wide blocks, 8 for q8_0 (32-wide)
     for (int i = item_ct1.get_local_id(2) / (qi_g / vdr_g); i < blocks_per_row; i += blocks_per_warp_g) {
-        const int ibx = (row * blocks_per_row + i) * sub_g;
+        const int64_t ibx = ((int64_t) row * blocks_per_row + i) * sub_g;
         const int iby = i * (QK_K / QK8_1);
         for (int s = 0; s < sub_g; ++s) {
             for (size_t elem = 0; elem < qi_g / vdr_g; elem += WARP_SIZE) {
                 const int iqs = elem + vdr_g * (item_ct1.get_local_id(2) % (qi_g / vdr_g));
 #pragma unroll
                 for (int j = 0; j < ncols_dst; ++j) {
-                    tmpg[j] += vec_dot_g(&xg[ibx + s], &y[j * stride_col_y + iby + s], iqs);
+                    tmpg[j] += vec_dot_g(&xg[ibx + s], &y[(int64_t) j * stride_col_y + iby + s], iqs);
                 }
             }
         }
     }
     for (int i = item_ct1.get_local_id(2) / (qi_u / vdr_u); i < blocks_per_row; i += blocks_per_warp_u) {
-        const int ibx = (row * blocks_per_row + i) * sub_u;
+        const int64_t ibx = ((int64_t) row * blocks_per_row + i) * sub_u;
         const int iby = i * (QK_K / QK8_1);
         for (int s = 0; s < sub_u; ++s) {
             for (size_t elem = 0; elem < qi_u / vdr_u; elem += WARP_SIZE) {
                 const int iqs = elem + vdr_u * (item_ct1.get_local_id(2) % (qi_u / vdr_u));
 #pragma unroll
                 for (int j = 0; j < ncols_dst; ++j) {
-                    tmpu[j] += vec_dot_u(&xu[ibx + s], &y[j * stride_col_y + iby + s], iqs);
+                    tmpu[j] += vec_dot_u(&xu[ibx + s], &y[(int64_t) j * stride_col_y + iby + s], iqs);
                 }
             }
         }
@@ -5864,7 +5864,7 @@ static void mul_mat_vec_q_glu(const void * __restrict__ vxg, const void * __rest
         for (int j = 0; j < ncols_dst; ++j) {
             // uniform across the launch; the dispatcher only accepts SWIGLU and GEGLU
             const float gate = glu_op == GGML_GLU_OP_SWIGLU ? op_silu(tmpg[j]) : op_gelu(tmpg[j]);
-            dst[j * stride_col_dst + row] = gate * tmpu[j];
+            dst[(int64_t) j * stride_col_dst + row] = gate * tmpu[j];
         }
     }
 }

@@ -34,6 +34,14 @@
 using json = common_json;
 using namespace common_arg_utils;
 
+static double parse_nonneg_finite(const std::string & value, const char * flag) {
+    const double v = std::stod(value);
+    if (!std::isfinite(v) || v < 0.0) {
+        throw std::invalid_argument(string_format("%s must be a finite non-negative number", flag));
+    }
+    return v;
+}
+
 static std::initializer_list<enum llama_example> mmproj_examples = {
     LLAMA_EXAMPLE_MTMD,
     LLAMA_EXAMPLE_SERVER,
@@ -3936,9 +3944,52 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--pool-prefill-tps"}, "N",
         string_format("for router server, prompt tokens per second a replica processes; when > 0 a request waits for its session's replica only as long as re-processing its prompt elsewhere would take, up to --pool-affinity-wait (default: %.0f, 0 = always the full wait)", params.pool_prefill_tps),
         [](common_params & params, const std::string & value) {
-            params.pool_prefill_tps = std::max(0.0, std::stod(value));
+            params.pool_prefill_tps = parse_nonneg_finite(value, "--pool-prefill-tps");
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_POOL_PREFILL_TPS"));
+    add_opt(common_arg(
+        {"--pool-kv-bytes"}, "N",
+        string_format("for router server, KV cache bytes per prompt token for cross-replica copy estimation (default: %.0f, 0 = unset)", params.pool_kv_bytes),
+        [](common_params & params, const std::string & value) {
+            params.pool_kv_bytes = parse_nonneg_finite(value, "--pool-kv-bytes");
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_POOL_KV_BYTES"));
+    add_opt(common_arg(
+        {"--pool-copy-bps"}, "N",
+        string_format("for router server, cross-replica KV copy or restore bandwidth in bytes/s (default: %.0f, 0 = re-prefill)", params.pool_copy_bps),
+        [](common_params & params, const std::string & value) {
+            params.pool_copy_bps = parse_nonneg_finite(value, "--pool-copy-bps");
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_POOL_COPY_BPS"));
+    add_opt(common_arg(
+        {"--pool-decode-tps"}, "N",
+        string_format("for router server, solo decode tokens/s per replica for balance decisions (default: %.0f, 0 = ignore decode contention)", params.pool_decode_tps),
+        [](common_params & params, const std::string & value) {
+            params.pool_decode_tps = parse_nonneg_finite(value, "--pool-decode-tps");
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_POOL_DECODE_TPS"));
+    add_opt(common_arg(
+        {"--pool-contend"}, "F",
+        string_format("for router server, decode contention factor per extra concurrent request on a replica (default: %.2f)", params.pool_contend),
+        [](common_params & params, const std::string & value) {
+            params.pool_contend = parse_nonneg_finite(value, "--pool-contend");
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_POOL_CONTEND"));
+    add_opt(common_arg(
+        {"--pool-expect-gen"}, "N",
+        string_format("for router server, expected decode tokens per request for balance decisions (default: %d, 0 = off)", params.pool_expect_gen),
+        [](common_params & params, int value) {
+            params.pool_expect_gen = std::max(0, value);
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_POOL_EXPECT_GEN"));
+    add_opt(common_arg(
+        {"--pool-balance-hysteresis"}, "MS",
+        string_format("for router server, minimum latency saving in ms required to break affinity onto a freer replica (default: %d)", params.pool_balance_hysteresis_ms),
+        [](common_params & params, int value) {
+            params.pool_balance_hysteresis_ms = std::max(0, value);
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_POOL_BALANCE_HYSTERESIS"));
+
     add_opt(common_arg(
         {"--jinja"},
         {"--no-jinja"},
@@ -5125,6 +5176,18 @@ void common_params_add_preset_options(std::vector<common_arg> & args) {
         "in server router mode, among replicas of a pool that are equally free, the lower N is chosen first (default: 0)",
         [](common_params &, int) { /* unused */ }
     ).set_env(COMMON_ARG_PRESET_POOL_PRIORITY).set_preset_only());
+
+    args.push_back(common_arg(
+        {"replica-decode-tps"}, "N",
+        "in server router mode, solo decode tokens/s of this replica; > 0 overrides --pool-decode-tps for heterogeneous GPUs",
+        [](common_params &, const std::string &) { /* unused */ }
+    ).set_env(COMMON_ARG_PRESET_REPLICA_DECODE_TPS).set_preset_only());
+
+    args.push_back(common_arg(
+        {"replica-prefill-tps"}, "N",
+        "in server router mode, prompt tokens/s of this replica; > 0 overrides --pool-prefill-tps for heterogeneous GPUs",
+        [](common_params &, const std::string &) { /* unused */ }
+    ).set_env(COMMON_ARG_PRESET_REPLICA_PREFILL_TPS).set_preset_only());
 
     args.push_back(common_arg(
         {"child-env"}, "KEY=VALUE[;KEY=VALUE...]",

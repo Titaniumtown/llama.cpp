@@ -8,6 +8,7 @@
 #include "dequantize.hpp"
 #include "ggml-sycl/common.hpp"
 #include "ggml-sycl/presets.hpp"
+#include "ggml-sycl/reorder.hpp"
 #include "ggml.h"
 
 static void cpy_1_f32_f32(const char * cxi, char * cdsti) {
@@ -1147,17 +1148,6 @@ void ggml_sycl_cpy_batch(ggml_backend_sycl_context & ctx, ggml_tensor ** nodes, 
                                 nb11, nb12, nb13, ctx.stream());
 }
 
-// Whether t holds a reordered copy of its own bytes. opt_for_reorder permutes a weight
-// in place and records that in the tensor extra, so a reordered tensor is a DIFFERENT
-// byte order of the same size, and every same-type copy below moves blocks without ever
-// looking at the layout -- correct only when both sides agree. A null extra means "not
-// reordered": a view never gets one (init_tensor returns early on view_src), and neither
-// does a type outside the reorder list.
-static bool cpy_reordered(const ggml_tensor * t) {
-    const ggml_tensor_extra_gpu * extra = static_cast<const ggml_tensor_extra_gpu *>(t->extra);
-    return extra != nullptr && extra->optimized_feature.reorder;
-}
-
 void ggml_sycl_cpy(ggml_backend_sycl_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1) try {
     // Unlike other operators ggml_sycl_cpy takes 2 distinct tensors instead of a dst ggml_tensor and rely on its src field
     GGML_SYCL_DEBUG("ggml_sycl_cpy: src0->type=%s, src1->type=%s\n",
@@ -1170,13 +1160,71 @@ void ggml_sycl_cpy(ggml_backend_sycl_context & ctx, const ggml_tensor * src0, co
     SYCL_CHECK(ggml_sycl_set_device(ctx.device));
     queue_ptr main_stream = ctx.stream();
 
-    char * src0_ddc = (char *) src0->data;
-    char * src1_ddc = (char *) src1->data;
-    if ((src0->type == src1->type) && (ggml_is_contiguous(src0) && ggml_is_contiguous(src1))) {
-        // Same-type contiguous is a raw byte move, so it carries a layout from src0 to
-        // src1 unchecked -- the case a CONT/DUP of a reordered weight lands in.
-        GGML_ASSERT(cpy_reordered(src0) == cpy_reordered(src1) &&
-                    "same-type contiguous copy between reordered and plain layouts");
+    const ggml_tensor * src0_root  = ggml_sycl_reorder_root(src0);
+    ggml_tensor *       dst_root   = ggml_sycl_reorder_root(const_cast<ggml_tensor *>(src1));
+    const auto *        src0_extra = static_cast<const ggml_tensor_extra_gpu *>(src0_root ? src0_root->extra : nullptr);
+    auto *              dst_extra  = static_cast<ggml_tensor_extra_gpu *>(dst_root ? dst_root->extra : nullptr);
+
+    std::unique_lock<std::mutex> lock_src0;
+    std::unique_lock<std::mutex> lock_dst;
+    if (src0_extra && dst_extra && src0_extra != dst_extra) {
+        std::lock(src0_extra->reorder_mutex, dst_extra->reorder_mutex);
+        lock_src0 = std::unique_lock<std::mutex>(src0_extra->reorder_mutex, std::adopt_lock);
+        lock_dst  = std::unique_lock<std::mutex>(dst_extra->reorder_mutex, std::adopt_lock);
+    } else if (src0_extra) {
+        lock_src0 = std::unique_lock<std::mutex>(src0_extra->reorder_mutex);
+    } else if (dst_extra) {
+        lock_dst = std::unique_lock<std::mutex>(dst_extra->reorder_mutex);
+    }
+
+    char *                    src0_ddc = (char *) src0->data;
+    char *                    src1_ddc = (char *) src1->data;
+    ggml_sycl_pool_alloc<char> src0_canon(ctx.pool());
+
+    const bool same_type_contig = (src0->type == src1->type) && ggml_is_contiguous(src0) && ggml_is_contiguous(src1);
+    const bool src0_reordered_init =
+        src0_extra && src0_extra->optimized_feature.reorder.load(std::memory_order_acquire);
+    const bool propagate_reorder =
+        same_type_contig && src0_reordered_init && ggml_are_same_shape(src0, src1) &&
+        src0_root == src0 && dst_root == src1 && dst_extra != nullptr &&
+        ctx.opt_feature.reorder && g_ggml_sycl_enable_optimize && ggml_nbytes(src0) == ggml_nbytes(dst_root) &&
+        src0->ne[2] == src1->ne[2] && src0->nb[2] == src1->nb[2] && ((uintptr_t) src1->data % 16 == 0);
+
+    if (propagate_reorder) {
+        GGML_SYCL_DEBUG("%s: memcpy path (propagating reordered layout)\n", __func__);
+        main_stream->memcpy(src1_ddc, src0_ddc, ggml_nbytes(src0));
+        ggml_sycl_set_reorder_state(dst_extra, true);
+        return;
+    }
+
+    // Any remaining copy writes canonical blocks/elements to src1 (dst_root). Clear full overwrites or
+    // un-reorder partial/view destinations before touching them. Check src0 reorder state afterwards so a
+    // self-copy inside the same root sees the freshly un-reordered state.
+    if (dst_extra && dst_extra->optimized_feature.reorder.load(std::memory_order_acquire)) {
+        const size_t dst_base_off       = (size_t) ((const char *) src1->data - (const char *) dst_root->data);
+        const bool   full_dst_overwrite = ggml_is_contiguous(src1) && dst_root == src1 && dst_base_off == 0 &&
+                                        ggml_nbytes(src1) >= ggml_nbytes(dst_root) && src0_root != dst_root;
+        if (!full_dst_overwrite) {
+            if (!ggml_sycl_unreorder_device_raw(dst_root->type, (uint8_t *) dst_root->data, dst_root->ne[2],
+                                                dst_root->nb[2], ggml_nbytes(dst_root), main_stream)) {
+                GGML_ABORT("%s: failed to un-reorder destination tensor\n", __func__);
+            }
+        }
+        ggml_sycl_set_reorder_state(dst_extra, false);
+    }
+
+    if (src0_extra && src0_extra->optimized_feature.reorder.load(std::memory_order_acquire)) {
+        const size_t src0_root_bytes = ggml_nbytes(src0_root);
+        src0_canon.alloc(src0_root_bytes);
+        SYCL_CHECK(CHECK_TRY_ERROR(main_stream->memcpy(src0_canon.get(), src0_root->data, src0_root_bytes)));
+        if (!ggml_sycl_unreorder_device_raw(src0_root->type, (uint8_t *) src0_canon.get(), src0_root->ne[2],
+                                            src0_root->nb[2], src0_root_bytes, main_stream)) {
+            GGML_ABORT("%s: failed to un-reorder source tensor\n", __func__);
+        }
+        src0_ddc = src0_canon.get() + ((const char *) src0->data - (const char *) src0_root->data);
+    }
+
+    if (same_type_contig) {
         GGML_SYCL_DEBUG("%s: memcpy path\n", __func__);
         main_stream->memcpy(src1_ddc, src0_ddc, ggml_nbytes(src0));
     } else if (src0->type == GGML_TYPE_F32 && ggml_sycl_is_quantized_type(src1->type)) {
@@ -1287,18 +1335,12 @@ void ggml_sycl_cpy(ggml_backend_sycl_context & ctx, const ggml_tensor * src0, co
         // Byte-level row copies are layout-agnostic only when both sides agree.
         GGML_ASSERT(ggml_sycl_kv_reorder_seg(src0) == ggml_sycl_kv_reorder_seg(src1) &&
                     "q8_0 copy between reordered and plain layouts");
-        // The KV registry above says nothing about a reordered q8_0 WEIGHT: the in-place
-        // weight permutation is a second, independent layout with its own bookkeeping.
-        GGML_ASSERT(cpy_reordered(src0) == cpy_reordered(src1) &&
-                    "q8_0 weight copy between reordered and plain layouts");
         ggml_cpy_q8_0_q8_0(src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
     } else if (src0->type == GGML_TYPE_Q5_0 && src1->type == GGML_TYPE_Q5_0) {
         ggml_cpy_q5_0_q5_0(src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
     } else if (src0->type == GGML_TYPE_Q5_1 && src1->type == GGML_TYPE_Q5_1) {
         ggml_cpy_q5_1_q5_1(src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
     } else if (src0->type == GGML_TYPE_Q4_0 && src1->type == GGML_TYPE_Q4_0) {
-        GGML_ASSERT(cpy_reordered(src0) == cpy_reordered(src1) &&
-                    "q4_0 copy between reordered and plain layouts");
         ggml_cpy_q4_0_q4_0(src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
     } else if (src0->type == GGML_TYPE_Q4_1 && src1->type == GGML_TYPE_Q4_1) {
         ggml_cpy_q4_1_q4_1(src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
@@ -1311,24 +1353,14 @@ void ggml_sycl_cpy(ggml_backend_sycl_context & ctx, const ggml_tensor * src0, co
     } else if (src0->type == GGML_TYPE_NVFP4 && src1->type == GGML_TYPE_NVFP4) {
         ggml_cpy_nvfp4_nvfp4(src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
     } else if (src0->type == GGML_TYPE_Q2_K && src1->type == GGML_TYPE_Q2_K) {
-        GGML_ASSERT(cpy_reordered(src0) == cpy_reordered(src1) &&
-                    "q2_K copy between reordered and plain layouts");
         ggml_cpy_q2_K_q2_K(src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
     } else if (src0->type == GGML_TYPE_Q3_K && src1->type == GGML_TYPE_Q3_K) {
-        GGML_ASSERT(cpy_reordered(src0) == cpy_reordered(src1) &&
-                    "q3_K copy between reordered and plain layouts");
         ggml_cpy_q3_K_q3_K(src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
     } else if (src0->type == GGML_TYPE_Q4_K && src1->type == GGML_TYPE_Q4_K) {
-        GGML_ASSERT(cpy_reordered(src0) == cpy_reordered(src1) &&
-                    "q4_K copy between reordered and plain layouts");
         ggml_cpy_q4_K_q4_K(src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
     } else if (src0->type == GGML_TYPE_Q5_K && src1->type == GGML_TYPE_Q5_K) {
-        GGML_ASSERT(cpy_reordered(src0) == cpy_reordered(src1) &&
-                    "q5_K copy between reordered and plain layouts");
         ggml_cpy_q5_K_q5_K(src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
     } else if (src0->type == GGML_TYPE_Q6_K && src1->type == GGML_TYPE_Q6_K) {
-        GGML_ASSERT(cpy_reordered(src0) == cpy_reordered(src1) &&
-                    "q6_K copy between reordered and plain layouts");
         ggml_cpy_q6_K_q6_K(src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
     } else if (src0->type == GGML_TYPE_IQ2_XXS && src1->type == GGML_TYPE_IQ2_XXS) {
         ggml_cpy_iq2_xxs_iq2_xxs(src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
@@ -1343,16 +1375,10 @@ void ggml_sycl_cpy(ggml_backend_sycl_context & ctx, const ggml_tensor * src0, co
     } else if (src0->type == GGML_TYPE_IQ1_M && src1->type == GGML_TYPE_IQ1_M) {
         ggml_cpy_iq1_m_iq1_m(src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
     } else if (src0->type == GGML_TYPE_IQ4_NL && src1->type == GGML_TYPE_IQ4_NL) {
-        GGML_ASSERT(cpy_reordered(src0) == cpy_reordered(src1) &&
-                    "iq4_nl copy between reordered and plain layouts");
         ggml_cpy_iq4_nl_iq4_nl(src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
     } else if (src0->type == GGML_TYPE_IQ3_S && src1->type == GGML_TYPE_IQ3_S) {
-        GGML_ASSERT(cpy_reordered(src0) == cpy_reordered(src1) &&
-                    "iq3_s copy between reordered and plain layouts");
         ggml_cpy_iq3_s_iq3_s(src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
     } else if (src0->type == GGML_TYPE_IQ4_XS && src1->type == GGML_TYPE_IQ4_XS) {
-        GGML_ASSERT(cpy_reordered(src0) == cpy_reordered(src1) &&
-                    "iq4_xs copy between reordered and plain layouts");
         ggml_cpy_iq4_xs_iq4_xs(src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
 #ifdef GGML_SYCL_HAS_BF16
     } else if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_BF16) {

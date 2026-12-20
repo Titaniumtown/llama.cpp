@@ -11,6 +11,7 @@
 //
 
 #include "mmq.hpp"
+#include "reorder.hpp"
 #include "vecdotq.hpp"
 
 #if defined(GGML_SYCL_SUPPORT_XMX)
@@ -3037,8 +3038,7 @@ void ggml_sycl_op_mul_mat_q(
     // nrows_dst == nrows of the matrix that the dequantize_mul_mat kernel writes into
     const int64_t nrows_dst = device_id == ctx.device ? ne0 : row_diff;
 
-    const ggml_tensor_extra_gpu * extra = static_cast<const ggml_tensor_extra_gpu *>(src0->extra);
-    const bool reorder = extra && extra->optimized_feature.reorder;
+    const bool reorder = ggml_sycl_tensor_is_reordered(src0);
 
 #if defined(GGML_SYCL_SUPPORT_XMX)
     if (ggml_mul_mat_q_xmx_sycl(device_id, src0->type, src0_dd_i, src1_ddq_i, dst_dd_i, ne00, row_diff, src1_ncols, src1_padded_row_size, nrows_dst, stream, reorder)) {

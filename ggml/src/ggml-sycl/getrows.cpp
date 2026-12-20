@@ -15,6 +15,7 @@
 #include "common.hpp"
 #include "dequantize.hpp"
 #include "ops.hpp"
+#include "reorder.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -597,8 +598,7 @@ void ggml_sycl_op_get_rows(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     // a weight shared with MUL_MAT (e.g. tied embeddings) can be in the
     // persistent reorder layout (incl. IQ3_S / IQ3_XXS since the SYCL IQ3
     // reorder work)
-    const bool src0_reordered = dst->src[0]->extra &&
-        ((const ggml_tensor_extra_gpu *) dst->src[0]->extra)->optimized_feature.reorder;
+    const bool src0_reordered = ggml_sycl_tensor_is_reordered(dst->src[0]);
     /* TODO: Refactor and remove duplicates */
     switch (dst->src[0]->type) {
         case GGML_TYPE_F16:

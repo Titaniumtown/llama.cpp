@@ -647,6 +647,10 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp() {
         }},
     };
 
+    if (stats.is_set()) {
+        res["timings"] = stats.to_json();
+    }
+
     return res;
 }
 
@@ -1764,6 +1768,22 @@ std::string server_task_result_metrics::to_metrics() {
             "prompt_cache_disk_evictions_total",
             "Disk prompt cache: Number of files removed to stay under the size limit",
             (double) cache_disk.n_evictions
+        }, {
+            "energy_hardware_joules_total",
+            "Hardware card energy observed by the server odometer in joules",
+            (double) metrics.energy.e_hw_total_uj / 1.e6
+        }, {
+            "energy_prompt_joules_total",
+            "Hardware card energy attributed to prompt processing in joules",
+            (double) metrics.energy.e_prompt_total_uj / 1.e6
+        }, {
+            "energy_predicted_joules_total",
+            "Hardware card energy attributed to token generation and speculative drafting in joules",
+            (double) metrics.energy.e_predict_total_uj / 1.e6
+        }, {
+            "energy_ready_joules_total",
+            "Hardware card energy drawn while the model is resident and idle in joules",
+            (double) metrics.energy.e_ready_total_uj / 1.e6
         },
     };
 
@@ -1796,6 +1816,10 @@ std::string server_task_result_metrics::to_metrics() {
             "prompt_cache_disk_bytes",
             "Disk prompt cache: Size of the directory in bytes",
             (double) cache_disk.size
+        }, {
+            "energy_sensor_active",
+            "1 when the per-card hardware energy odometer is reading a live hwmon counter, 0 otherwise",
+            metrics.energy.sensor_active ? 1.0 : 0.0
         },
     };
 
@@ -1835,6 +1859,54 @@ std::string server_task_result_metrics::to_metrics() {
         for (size_t i = 0; i < metrics.n_accepted_per_pos.size(); i++) {
             prometheus << "llamacpp:spec_decode_num_accepted_tokens_per_pos_total{position=\""
                        << i << "\"} " << metrics.n_accepted_per_pos[i] << "\n";
+        }
+    }
+
+    // per-session/agent/role hardware card energy (bounded cardinality + monotonic overflow)
+    if (!metrics.energy.sessions.empty() ||
+        metrics.energy.overflow_prompt_uj > 0 ||
+        metrics.energy.overflow_predict_uj > 0) {
+        auto esc_label = [](const std::string & v) {
+            std::string out;
+            out.reserve(v.size());
+            for (char c : v) {
+                if (c == '\\' || c == '"') {
+                    out += '\\';
+                    out += c;
+                } else if (c == '\n') {
+                    out += "\\n";
+                } else {
+                    out += c;
+                }
+            }
+            return out;
+        };
+        prometheus << "# HELP llamacpp:session_energy_joules_total"
+                      " Hardware card energy attributed by request origin and phase in joules\n"
+                   << "# TYPE llamacpp:session_energy_joules_total counter\n";
+        for (const auto & e : metrics.energy.sessions) {
+            const std::string lbl =
+                "session=\""      + esc_label(e.key.session) +
+                "\",session_name=\"" + esc_label(e.key.session_name) +
+                "\",agent=\""     + esc_label(e.key.agent) +
+                "\",role=\""      + esc_label(e.key.role) +
+                "\",kind=\""      + esc_label(e.key.kind) + "\"";
+            if (e.prompt_uj > 0) {
+                prometheus << "llamacpp:session_energy_joules_total{" << lbl << ",phase=\"prompt\"} "
+                           << metric_value_str((double) e.prompt_uj / 1.e6) << "\n";
+            }
+            if (e.predict_uj > 0) {
+                prometheus << "llamacpp:session_energy_joules_total{" << lbl << ",phase=\"predict\"} "
+                           << metric_value_str((double) e.predict_uj / 1.e6) << "\n";
+            }
+        }
+        if (metrics.energy.overflow_prompt_uj > 0) {
+            prometheus << "llamacpp:session_energy_joules_total{session=\"__overflow__\",session_name=\"__overflow__\",agent=\"__overflow__\",role=\"__overflow__\",kind=\"__overflow__\",phase=\"prompt\"} "
+                       << metric_value_str((double) metrics.energy.overflow_prompt_uj / 1.e6) << "\n";
+        }
+        if (metrics.energy.overflow_predict_uj > 0) {
+            prometheus << "llamacpp:session_energy_joules_total{session=\"__overflow__\",session_name=\"__overflow__\",agent=\"__overflow__\",role=\"__overflow__\",kind=\"__overflow__\",phase=\"predict\"} "
+                       << metric_value_str((double) metrics.energy.overflow_predict_uj / 1.e6) << "\n";
         }
     }
 

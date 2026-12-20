@@ -2166,7 +2166,16 @@ public:
     }
 
     server_metrics get_metrics() const {
-        return metrics;
+        server_metrics m = metrics;
+        bool any_processing = false;
+        for (const auto & slot : slots) {
+            if (slot.is_processing()) {
+                any_processing = true;
+                break;
+            }
+        }
+        m.energy = energy_tracker.snapshot(false, any_processing, ggml_time_us());
+        return m;
     }
 
     void reset_metrics_bucket() {
@@ -2238,6 +2247,7 @@ private:
     std::unordered_set<int> disk_cancelled;
 
     server_metrics metrics;
+    mutable server_energy_tracker energy_tracker;
 
     // queued prompt stats - llama_decode() is async, so the timing is only valid after a sync
     // note: kept out of server_metrics, which is copied as-is into the task result
@@ -2293,6 +2303,7 @@ private:
     void handle_sleeping_state(bool new_state) {
         GGML_ASSERT(sleeping != new_state);
         if (new_state) {
+            energy_tracker.on_sleep(ggml_time_us());
             if (callback_state) {
                 callback_state(SERVER_STATE_SLEEPING, {});
                 // note: for sleeping == false, event is emitted by load_model()
@@ -2304,6 +2315,7 @@ private:
             if (!load_model(params_base)) {
                 GGML_ABORT("failed to reload model after sleeping");
             }
+            energy_tracker.on_wake(ggml_time_us());
         }
         sleeping = new_state;
     }
@@ -2928,6 +2940,7 @@ private:
         });
 
         metrics.init();
+        energy_tracker.init_from_env(ggml_time_us());
 
         if (params_base.cache_idle_slots) {
             if (params_base.cache_ram_mib == 0) {
@@ -4708,6 +4721,7 @@ private:
                         res->n_tasks_deferred += disk_held.size();
                     }
                     res->metrics             = metrics;
+                    res->metrics.energy      = energy_tracker.snapshot(is_yielding, n_processing_slots > 0, ggml_time_us());
 
                     if (prompt_cache && prompt_cache->disk) {
                         res->cache_disk = prompt_cache->disk->get_stats();
@@ -5310,7 +5324,17 @@ private:
             if (!slot.is_processing() || !slot.rt) {
                 return;
             }
-            if (!slot.rt->update()) {
+            energy_flush_pending_if_any();
+            bool ok = false;
+            {
+                auto energy_guard = energy_tracker.begin_compute(ggml_time_us());
+                ok = slot.rt->update();
+                if (energy_tracker.active()) {
+                    llama_synchronize(ctx_tgt);
+                }
+            }
+            energy_record_and_flush_slot(slot, ENERGY_PHASE_PREDICT, 1U);
+            if (!ok) {
                 send_error(slot, slot.rt->error, slot.rt->error_type);
                 slot.release();
                 return;
@@ -5328,7 +5352,16 @@ private:
             llama_set_embeddings(ctx_tgt, true);
 
             if (slot.state == SLOT_STATE_PROCESSING_PROMPT) {
-                const int32_t ret = slot.tts.ctx.step_prompt(llama_n_batch(ctx_tgt));
+                energy_flush_pending_if_any();
+                int32_t ret = 0;
+                {
+                    auto energy_guard = energy_tracker.begin_compute(ggml_time_us());
+                    ret = slot.tts.ctx.step_prompt(llama_n_batch(ctx_tgt));
+                    if (energy_tracker.active()) {
+                        llama_synchronize(ctx_tgt);
+                    }
+                }
+                energy_record_and_flush_slot(slot, ENERGY_PHASE_PROMPT, 1U);
                 if (ret < 0) {
                     send_error(slot, "TTS prompt processing failed", ERROR_TYPE_SERVER);
                     slot.release();
@@ -5361,7 +5394,17 @@ private:
 
             const float * h_state_next = nullptr;
             bool          stop         = false;
-            if (slot.tts.ctx.step_gen(slot.tts.sampled, slot.tts.h_state, &h_state_next, &stop) != 0) {
+            energy_flush_pending_if_any();
+            int32_t gen_ret = 0;
+            {
+                auto energy_guard = energy_tracker.begin_compute(ggml_time_us());
+                gen_ret = slot.tts.ctx.step_gen(slot.tts.sampled, slot.tts.h_state, &h_state_next, &stop);
+                if (energy_tracker.active()) {
+                    llama_synchronize(ctx_tgt);
+                }
+            }
+            energy_record_and_flush_slot(slot, ENERGY_PHASE_PREDICT, 1U);
+            if (gen_ret != 0) {
                 send_error(slot, "TTS generation failed", ERROR_TYPE_SERVER);
                 slot.release();
                 return;
@@ -5749,9 +5792,39 @@ private:
 
         // generate the actual drafts (if any)
         if (!drafting.empty()) {
-            queue_tasks.yield_to_queue([&]() {
-                common_speculative_draft(spec.get());
-            });
+            energy_flush_pending_if_any();
+            {
+                auto energy_guard = energy_tracker.begin_compute(ggml_time_us());
+                queue_tasks.yield_to_queue([&]() {
+                    common_speculative_draft(spec.get());
+                    if (energy_tracker.active()) {
+                        if (ctx_dft) {
+                            llama_synchronize(ctx_dft);
+                        }
+                        llama_synchronize(ctx_tgt);
+                    }
+                });
+            }
+            if (energy_tracker.active()) {
+                std::vector<energy_step_participant> parts;
+                std::vector<energy_attr_key> attrs;
+                parts.reserve(drafting.size());
+                attrs.reserve(drafting.size());
+                iterate(drafting, [&](server_slot & slot) {
+                    energy_step_participant ep;
+                    ep.slot_id      = slot.id;
+                    ep.task_id      = slot.task ? slot.task->id : -1;
+                    ep.phase        = ENERGY_PHASE_PREDICT;
+                    ep.n_tokens     = std::max<uint32_t>(1U, (uint32_t) slot.spec_draft.size());
+                    ep.kv_start_pos = (uint32_t) std::max<int32_t>(0, slot.prompt.n_tokens());
+                    parts.push_back(ep);
+                    attrs.push_back(energy_attr_for_slot(slot));
+                });
+                energy_tracker.record_batch(parts.data(), attrs.data(), parts.size());
+                energy_tracker.flush_sync(ggml_time_us(), [this](int32_t sid, int32_t tid, energy_phase ph, uint64_t uj) {
+                    energy_credit_slot(sid, tid, ph, uj);
+                });
+            }
         }
 
         // make checkpoints if needed
@@ -6387,14 +6460,25 @@ private:
                         // process the mtmd chunk
                         // note: it submits its own decode, potentially be async
                         //       so the timing is queued and flushed on the next sync
+                        energy_flush_pending_if_any();
                         metrics_pre_decode();
 
                         // encode on the worker thread, so we can still handle metrics tasks
                         size_t n_tokens_out = 0;
                         int32_t res = 0;
-                        queue_tasks.yield_to_queue([&]() {
-                            res = process_mtmd_chunk(slot, slot.mbatch, cur_token_idx, n_tokens_out);
-                        });
+                        {
+                            auto energy_guard = energy_tracker.begin_compute(ggml_time_us());
+                            queue_tasks.yield_to_queue([&]() {
+                                res = process_mtmd_chunk(slot, slot.mbatch, cur_token_idx, n_tokens_out);
+                                if (energy_tracker.active()) {
+                                    if (ctx_dft) {
+                                        llama_synchronize(ctx_dft);
+                                    }
+                                    llama_synchronize(ctx_tgt);
+                                }
+                            });
+                        }
+                        energy_record_and_flush_slot(slot, ENERGY_PHASE_PROMPT, (uint32_t) n_tokens_out);
 
                         if (res != 0) {
                             SLT_ERR(slot, "failed to process mtmd chunk, res = %d\n", res);
@@ -6627,9 +6711,17 @@ private:
             int32_t res = 0;
             if (!slot.mbatch.contains(cur_token_idx)) {
                 // encode on the worker thread, so we can still handle metrics tasks
-                queue_tasks.yield_to_queue([&]() {
-                    res = encode_mtmd_chunk(slot, slot.mbatch, cur_token_idx);
-                });
+                energy_flush_pending_if_any();
+                {
+                    auto energy_guard = energy_tracker.begin_compute(ggml_time_us());
+                    queue_tasks.yield_to_queue([&]() {
+                        res = encode_mtmd_chunk(slot, slot.mbatch, cur_token_idx);
+                        if (energy_tracker.active()) {
+                            llama_synchronize(ctx_tgt);
+                        }
+                    });
+                }
+                energy_record_and_flush_slot(slot, ENERGY_PHASE_PROMPT, (uint32_t) mtmd_input_chunk_get_n_tokens(chunk.get()));
             }
 
             const int32_t n_batch_before = batch.size();
@@ -6762,12 +6854,15 @@ private:
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
-        queue_tasks.yield_to_queue([&]() {
-            ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
-            if (ret == 0 && has_output) {
-                llama_synchronize(ctx_tgt);
-            }
-        });
+        {
+            auto energy_guard = energy_tracker.begin_compute(ggml_time_us());
+            queue_tasks.yield_to_queue([&]() {
+                ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+                if (ret == 0 && has_output) {
+                    llama_synchronize(ctx_tgt);
+                }
+            });
+        }
 
         if (ret != 0) {
             // a failing batch is retried in halves, so with a single token the one at `off` is the one that cannot
@@ -6839,9 +6934,28 @@ private:
         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
         if (spec) {
             bool ok = true;
-            queue_tasks.yield_to_queue([&]() {
-                ok = common_speculative_process(spec.get(), batch.view);
-            });
+            if (ctx_dft) {
+                auto energy_guard = energy_tracker.begin_compute(ggml_time_us());
+                queue_tasks.yield_to_queue([&]() {
+                    ok = common_speculative_process(spec.get(), batch.view);
+                    if (ok && has_output && energy_tracker.active()) {
+                        llama_synchronize(ctx_dft);
+                    }
+                });
+            } else {
+                queue_tasks.yield_to_queue([&]() {
+                    ok = common_speculative_process(spec.get(), batch.view);
+                });
+            }
+
+            // On !has_output, metrics_post_decode already queued this batch's slots in
+            // pending; avoid duplicating target weights on top of pending entries.
+            if (ok && ctx_dft && has_output && energy_tracker.active()) {
+                energy_record_batch_slice(off, batch.view.size());
+                energy_tracker.flush_sync(ggml_time_us(), [this](int32_t sid, int32_t tid, energy_phase ph, uint64_t uj) {
+                    energy_credit_slot(sid, tid, ph, uj);
+                });
+            }
 
             if (!ok) {
                 SRV_ERR("%s", "failed to process speculative batch\n");
@@ -7266,16 +7380,139 @@ private:
                 slot.stats.set_prompt_last(t_now);
             }
         }
+
+        if (energy_tracker.active()) {
+            energy_record_batch_slice(off, n_tokens);
+            if (has_output) {
+                int64_t t_flush = t_now;
+                if (ctx_dft) {
+                    llama_synchronize(ctx_dft);
+                    t_flush = ggml_time_us();
+                }
+                energy_tracker.flush_sync(t_flush, [this](int32_t sid, int32_t tid, energy_phase ph, uint64_t uj) {
+                    energy_credit_slot(sid, tid, ph, uj);
+                });
+            }
+        }
+    }
+
+    energy_attr_key energy_attr_for_slot(const server_slot & slot) const {
+        energy_attr_key k;
+        if (slot.task) {
+            const task_params & p = slot.task->params;
+            k.session      = p.session;
+            k.session_name = p.session_name;
+            k.agent        = p.agent;
+            k.role         = p.role;
+            k.kind         = p.kind;
+        }
+        return k;
+    }
+
+    void energy_credit_slot(int32_t slot_id, int32_t task_id, energy_phase phase, uint64_t uj) {
+        if (slot_id < 0 || slot_id >= (int32_t) slots.size()) {
+            return;
+        }
+        auto & slot = slots[slot_id];
+        if (!slot.task || slot.task->id != task_id || !slot.stats.is_set()) {
+            return;
+        }
+        if (phase == ENERGY_PHASE_PROMPT) {
+            slot.stats.energy_prompt_uj += uj;
+        } else {
+            slot.stats.energy_predict_uj += uj;
+        }
+        slot.stats.energy_measured = true;
+    }
+
+    void energy_record_batch_slice(int32_t off, int32_t n_tokens) {
+        std::vector<energy_step_participant> parts;
+        std::vector<energy_attr_key> attrs;
+        for (int i = off; i < off + n_tokens; ++i) {
+            const auto & t = batch.tokens[i];
+            if (t.id_slot < 0 || t.id_slot >= (int32_t) slots.size()) {
+                continue;
+            }
+            const energy_phase ph = t.is_prompt ? ENERGY_PHASE_PROMPT : ENERGY_PHASE_PREDICT;
+            const uint32_t pos = (t.pos[0] > 0) ? (uint32_t) t.pos[0] : 0U;
+            const auto & slot = slots[t.id_slot];
+            const int32_t tid = slot.task ? slot.task->id : -1;
+
+            bool found = false;
+            for (auto & p : parts) {
+                if (p.slot_id == t.id_slot && p.task_id == tid && p.phase == ph) {
+                    p.n_tokens += 1U;
+                    if (pos < p.kv_start_pos) {
+                        p.kv_start_pos = pos;
+                    }
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                energy_step_participant ep;
+                ep.slot_id      = t.id_slot;
+                ep.task_id      = tid;
+                ep.phase        = ph;
+                ep.n_tokens     = 1U;
+                ep.kv_start_pos = pos;
+                parts.push_back(ep);
+                attrs.push_back(energy_attr_for_slot(slot));
+            }
+        }
+        if (!parts.empty()) {
+            energy_tracker.record_batch(parts.data(), attrs.data(), parts.size());
+        }
+    }
+
+    void energy_flush_pending_if_any() {
+        if (!energy_tracker.active() || !energy_tracker.has_pending()) {
+            return;
+        }
+        llama_synchronize(ctx_tgt);
+        if (ctx_dft) {
+            llama_synchronize(ctx_dft);
+        }
+        metrics_flush_prompt();
+        energy_tracker.flush_sync(ggml_time_us(), [this](int32_t sid, int32_t tid, energy_phase ph, uint64_t uj) {
+            energy_credit_slot(sid, tid, ph, uj);
+        });
+    }
+
+    void energy_record_and_flush_slot(const server_slot & slot, energy_phase phase, uint32_t n_tokens) {
+        if (!energy_tracker.active()) {
+            return;
+        }
+        energy_step_participant ep;
+        ep.slot_id      = slot.id;
+        ep.task_id      = slot.task ? slot.task->id : -1;
+        ep.phase        = phase;
+        ep.n_tokens     = std::max<uint32_t>(1U, n_tokens);
+        ep.kv_start_pos = (uint32_t) std::max<int32_t>(0, slot.prompt.n_tokens());
+        energy_attr_key attr = energy_attr_for_slot(slot);
+        energy_tracker.record_batch(&ep, &attr, 1);
+        energy_tracker.flush_sync(ggml_time_us(), [this](int32_t sid, int32_t tid, energy_phase ph, uint64_t uj) {
+            energy_credit_slot(sid, tid, ph, uj);
+        });
     }
 
     // flush any queued prompt metrics if all slots are now idle
     void metrics_flush_idle() {
-        if (n_prompt_queued == 0) {
+        const bool has_energy_pending = energy_tracker.has_pending();
+        if (n_prompt_queued == 0 && !has_energy_pending) {
             return;
         }
 
         llama_synchronize(ctx_tgt);
+        if (ctx_dft) {
+            llama_synchronize(ctx_dft);
+        }
         metrics_flush_prompt();
+        if (has_energy_pending) {
+            energy_tracker.flush_sync(ggml_time_us(), [this](int32_t sid, int32_t tid, energy_phase ph, uint64_t uj) {
+                energy_credit_slot(sid, tid, ph, uj);
+            });
+        }
     }
 
     void metrics_record_decode_step(server_slot & slot, int64_t t_now, uint64_t n_emitted, int n_gen_in_batch, bool batch_has_prompt) {

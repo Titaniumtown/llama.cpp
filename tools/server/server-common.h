@@ -9,6 +9,7 @@
 #include "subproc.h"
 
 #include "json.h"
+#include "server-energy.h"
 #include "server-slot-timer.h"
 
 #include <array>
@@ -455,6 +456,11 @@ struct server_slot_stats {
     uint64_t n_draft_accepted    = 0;
     uint64_t n_draft_verif_steps = 0;
 
+    // hardware card energy attributed to this request (microjoules)
+    uint64_t energy_prompt_uj  = 0;
+    uint64_t energy_predict_uj = 0;
+    bool     energy_measured   = false;
+
     // the phase clock; eval time is summed step time, wall time is the clock (rationale
     // and the measured size of the gap: server-slot-timer.h)
     slot_timer timer;
@@ -611,6 +617,9 @@ struct server_metrics {
     uint64_t n_draft_accepted    = 0; // Draft tokens actually accepted
     uint64_t n_draft_verif_steps = 0; // Total draft token verification steps by the target model
     std::vector<uint64_t> n_accepted_per_pos; // Accepted tokens per draft position
+
+    // snapshot of hardware energy odometer and bounded-cardinality attribution ledger
+    server_energy_snapshot energy;
 
     void init() {
         t_start = ggml_time_us();

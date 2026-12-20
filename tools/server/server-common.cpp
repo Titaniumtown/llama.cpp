@@ -170,6 +170,12 @@ json server_slot_stats::to_json() const {
         base["draft_n_accepted"] = n_draft_accepted;
     }
 
+    if (energy_measured) {
+        base["energy_prompt_uj"]    = energy_prompt_uj;
+        base["energy_predicted_uj"] = energy_predict_uj;
+        base["energy_total_uj"]     = energy_prompt_uj + energy_predict_uj;
+    }
+
     return base;
 }
 

@@ -125,9 +125,21 @@ static void pool1d_ncw_kernel(
     o_ptr[cur_ow] = res;
 }
 
+bool ggml_sycl_pool_supported(const ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    if (src0 == nullptr) {
+        return false;
+    }
+    const enum ggml_op_pool op = static_cast<ggml_op_pool>(ggml_get_op_params_i32(dst, 0));
+    return src0->type == GGML_TYPE_F32 &&
+           dst->type == GGML_TYPE_F32 &&
+           ggml_is_contiguous(src0) &&
+           ggml_is_contiguous(dst) &&
+           (op == GGML_OP_POOL_AVG || op == GGML_OP_POOL_MAX);
+}
+
 void ggml_sycl_op_pool2d(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
-    GGML_ASSERT(dst->src[0]->type == GGML_TYPE_F32);
-    GGML_ASSERT( dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_sycl_pool_supported(dst));
     dpct::queue_ptr main_stream = ctx.stream();
     SYCL_CHECK(ggml_sycl_set_device(ctx.device));
     const float * src0_dd = static_cast<const float *>(dst->src[0]->data);
@@ -177,8 +189,7 @@ void ggml_sycl_op_pool2d(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
 }
 
 void ggml_sycl_op_pool1d(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
-    GGML_ASSERT(dst->src[0]->type == GGML_TYPE_F32);
-    GGML_ASSERT( dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_sycl_pool_supported(dst));
     dpct::queue_ptr main_stream = ctx.stream();
     SYCL_CHECK(ggml_sycl_set_device(ctx.device));
     const float * src0_dd = static_cast<const float *>(dst->src[0]->data);

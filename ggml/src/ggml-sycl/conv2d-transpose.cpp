@@ -120,19 +120,30 @@ static void conv2d_transpose_sycl(const float * input_d, const kernel_t * kernel
     }
 }
 
+bool ggml_sycl_conv_transpose_2d_supported(const ggml_tensor * dst) {
+    const ggml_tensor * kernel = dst->src[0];
+    const ggml_tensor * input  = dst->src[1];
+    if (kernel == nullptr || input == nullptr) {
+        return false;
+    }
+    const int stride = dst->op_params[0];
+    return (kernel->type == GGML_TYPE_F16 || kernel->type == GGML_TYPE_F32) &&
+           input->type == GGML_TYPE_F32 &&
+           dst->type == GGML_TYPE_F32 &&
+           ggml_is_contiguous(kernel) &&
+           ggml_is_contiguous(input) &&
+           ggml_is_contiguous(dst) &&
+           input->ne[2] == kernel->ne[3] &&
+           stride > 0;
+}
+
 // input:  (W, H, C_in, N)
 // kernel: (W, H, C_out, C_in)
 // output: (W, H, C_out, N)
 void ggml_sycl_op_conv2d_transpose(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+    GGML_ASSERT(ggml_sycl_conv_transpose_2d_supported(dst));
     const ggml_tensor * kernel = dst->src[0];
     const ggml_tensor * input  = dst->src[1];
-
-    GGML_ASSERT(kernel->type == GGML_TYPE_F16 || kernel->type == GGML_TYPE_F32);
-    GGML_ASSERT(input->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
-
-    GGML_ASSERT(ggml_is_contiguous(input));
-    GGML_ASSERT(ggml_is_contiguous(kernel));
-    GGML_ASSERT(ggml_is_contiguous(dst));
 
     const float * input_d  = (const float *) input->data;
     float *       output_d = (float *) dst->data;
@@ -148,9 +159,6 @@ void ggml_sycl_op_conv2d_transpose(ggml_backend_sycl_context & ctx, ggml_tensor 
     const int64_t kernel_w     = kernel->ne[0];
     const int64_t kernel_h     = kernel->ne[1];
     const int     stride       = dst->op_params[0];
-
-    GGML_ASSERT(channels_in == kernel->ne[3]);
-    GGML_ASSERT(stride > 0);
 
     const queue_ptr stream = ctx.stream();
 

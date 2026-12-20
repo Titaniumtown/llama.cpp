@@ -3,6 +3,8 @@
 #include "ggml.h"
 #include "element_wise.hpp"
 
+#include <type_traits>
+
 #define SYCL_GLOBAL_ID_LOOP(K, ITEM) \
     for (auto i = ITEM.get_global_id(0); i < (size_t)K; i += ITEM.get_global_range(0))
 
@@ -266,42 +268,52 @@ static __dpct_inline__ T op_trunc(T x) {
 }
 
 template<typename T, typename F>
-static void unary_op_flat_kernel(const T * x, T * dst, const int k, const sycl::nd_item<1> & item_ct1, F func) {
+static void unary_op_flat_kernel(const T * x, T * dst, const int64_t k, const sycl::nd_item<1> & item_ct1, F func) {
     SYCL_GLOBAL_ID_LOOP(k, item_ct1) {
         dst[i] = func(x[i]);
     }
 }
 
-template<typename T, typename F>
+template<bool SmallIdx, typename T, typename F>
 static void unary_op_generic_kernel(
         const T * x,
         T * dst,
-        const int k,
+        const int64_t k,
+        const int64_t ne0, const int64_t ne1, const int64_t ne2,
         const sycl::uint3 ne0_fd, const sycl::uint3 ne1_fd, const sycl::uint3 ne2_fd,
         const size_t nb0,  const size_t nb1,  const size_t nb2,  const size_t nb3,
         const size_t nbd0, const size_t nbd1, const size_t nbd2, const size_t nbd3,
         const sycl::nd_item<1> & item_ct1,
         F func) {
 
-    // 32-bit index math: k is int, so every logical index fits u32. 64-bit integer div/mod is
-    // emulated on Xe and dominates this kernel otherwise, and even the 32-bit divide is worth
-    // avoiding -- the divisors are launch-invariant, so the magic numbers are precomputed
-    // host-side and each division becomes a multiply-high plus a shift.
-    // Byte offsets are widened back to size_t only for the final address math.
+    // 32-bit index math when k fits in u32: 64-bit integer div/mod is emulated on Xe and
+    // dominates this kernel otherwise, and precomputed fastdiv turns each division into a
+    // multiply-high plus a shift. Larger tensors fall back to 64-bit index decomposition.
+    // Byte offsets are widened to size_t for the final address math.
     SYCL_GLOBAL_ID_LOOP(k, item_ct1) {
-        sycl::uint2 dm = fast_div_modulo((uint32_t) i, ne0_fd);
-        const uint32_t i0 = dm.y();
-        dm = fast_div_modulo(dm.x(), ne1_fd);
-        const uint32_t i1 = dm.y();
-        dm = fast_div_modulo(dm.x(), ne2_fd);
-        const uint32_t i2 = dm.y();
-        const uint32_t i3 = dm.x();
+        size_t i0, i1, i2, i3;
+        if constexpr (SmallIdx) {
+            sycl::uint2 dm = fast_div_modulo((uint32_t) i, ne0_fd);
+            i0 = dm.y();
+            dm = fast_div_modulo(dm.x(), ne1_fd);
+            i1 = dm.y();
+            dm = fast_div_modulo(dm.x(), ne2_fd);
+            i2 = dm.y();
+            i3 = dm.x();
+        } else {
+            const size_t r0 = i / (size_t) ne0;
+            i0 = i - r0 * (size_t) ne0;
+            const size_t r1 = r0 / (size_t) ne1;
+            i1 = r0 - r1 * (size_t) ne1;
+            i3 = r1 / (size_t) ne2;
+            i2 = r1 - i3 * (size_t) ne2;
+        }
 
         const char * src_base = (const char *) x;
         char       * dst_base = (char *) dst;
 
-        const T * srcp = (const T *)(src_base + (size_t) i0*nb0  + (size_t) i1*nb1  + (size_t) i2*nb2  + (size_t) i3*nb3 );
-        T *       dstp = (T *)(dst_base + (size_t) i0*nbd0 + (size_t) i1*nbd1 + (size_t) i2*nbd2 + (size_t) i3*nbd3);
+        const T * srcp = (const T *)(src_base + i0*nb0  + i1*nb1  + i2*nb2  + i3*nb3 );
+        T *       dstp = (T *)(dst_base + i0*nbd0 + i1*nbd1 + i2*nbd2 + i3*nbd3);
 
         *dstp = func(*srcp);
     }
@@ -595,7 +607,7 @@ static void acc_f32_sycl(const char *x, const char *y, float *dst,
                          const int64_t nb10, const int64_t nb11, const int64_t nb12, const int64_t nb13,
                          const int64_t s1, const int64_t s2, const int64_t s3,
                          const int64_t offset, queue_ptr stream) {
-    const int num_blocks = (n_elements + SYCL_ACC_BLOCK_SIZE - 1) / SYCL_ACC_BLOCK_SIZE;
+    const size_t num_blocks = ceil_div((size_t) n_elements, (size_t) SYCL_ACC_BLOCK_SIZE);
     stream->parallel_for(sycl::nd_range<3>(sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_ACC_BLOCK_SIZE),
                                            sycl::range<3>(1, 1, SYCL_ACC_BLOCK_SIZE)),
                          [=](sycl::nd_item<3> /*item_ct1*/) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
@@ -609,7 +621,7 @@ static void acc_f32_sycl(const char *x, const char *y, float *dst,
 }
 
 template<typename T>
-static void arange_kernel(T * dst, const int k, T start, T step,
+static void arange_kernel(T * dst, const int64_t k, T start, T step,
                          const sycl::nd_item<1> &item_ct1) {
     SYCL_GLOBAL_ID_LOOP(k, item_ct1) {
         dst[i] = start + static_cast<T>(i) * step;
@@ -624,25 +636,26 @@ static inline void dispatch_ggml_sycl_op_unary(ggml_backend_sycl_context & ctx, 
 
     dpct::queue_ptr main_stream = ctx.stream();
     SYCL_CHECK(ggml_sycl_set_device(ctx.device));
+    const int64_t k_elements = ggml_nelements(dst->src[0]);
     switch (dst->type) {
         case GGML_TYPE_F16:
             {
                 auto data_pts = cast_data<sycl::half>(dst);
-                kernel_invoker(data_pts.src, data_pts.dst, (int)ggml_nelements(dst->src[0]), main_stream, std::forward<Args>(args)...);
+                kernel_invoker(data_pts.src, data_pts.dst, k_elements, main_stream, std::forward<Args>(args)...);
                 break;
             }
 #ifdef GGML_SYCL_HAS_BF16
         case GGML_TYPE_BF16:
             {
                 auto data_pts = cast_data<sycl::ext::oneapi::bfloat16>(dst);
-                kernel_invoker(data_pts.src, data_pts.dst, (int)ggml_nelements(dst->src[0]), main_stream, std::forward<Args>(args)...);
+                kernel_invoker(data_pts.src, data_pts.dst, k_elements, main_stream, std::forward<Args>(args)...);
                 break;
             }
 #endif
         case GGML_TYPE_F32:
             {
                 auto data_pts = cast_data<float>(dst);
-                kernel_invoker(data_pts.src, data_pts.dst, (int)ggml_nelements(dst->src[0]), main_stream, std::forward<Args>(args)...);
+                kernel_invoker(data_pts.src, data_pts.dst, k_elements, main_stream, std::forward<Args>(args)...);
                 break;
             }
         default:
@@ -752,9 +765,9 @@ static inline void ggml_sycl_op_unary(
     const bool contiguous = ggml_is_contiguous(src0) && ggml_is_contiguous(dst);
 
     ggml_sycl_detail::dispatch_ggml_sycl_op_unary(ctx, dst,
-        [=](const auto* src, auto* dst_ptr, int k_elements, queue_ptr stream) {
+        [=](const auto* src, auto* dst_ptr, int64_t k_elements, queue_ptr stream) {
 
-            const int num_blocks = ceil_div(k_elements, 256);
+            const size_t num_blocks = ceil_div((size_t) k_elements, (size_t) 256);
 
             if (contiguous) {
                 stream->parallel_for(
@@ -763,19 +776,36 @@ static inline void ggml_sycl_op_unary(
                     [=](sycl::nd_item<1> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
                         unary_op_flat_kernel(src, dst_ptr, k_elements, item_ct1, func);
                     });
-            } else {
+            } else if (k_elements <= INT32_MAX) {
                 // Launch-invariant divisors: compute the magic numbers once on the host so the
                 // kernel never issues an integer divide. Only the strided path needs them.
-                const sycl::uint3 ne0_fd = init_fastdiv_values((uint32_t) ne0);
-                const sycl::uint3 ne1_fd = init_fastdiv_values((uint32_t) ne1);
-                const sycl::uint3 ne2_fd = init_fastdiv_values((uint32_t) ne2);
+                const sycl::uint3 ne0_fd = init_fastdiv_values((uint64_t) ne0);
+                const sycl::uint3 ne1_fd = init_fastdiv_values((uint64_t) ne1);
+                const sycl::uint3 ne2_fd = init_fastdiv_values((uint64_t) ne2);
                 stream->parallel_for(
                     sycl::nd_range<1>(sycl::range<1>(num_blocks) * sycl::range<1>(256),
                                       sycl::range<1>(256)),
                     [=](sycl::nd_item<1> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-                        unary_op_generic_kernel(
+                        unary_op_generic_kernel<true>(
                             src, dst_ptr, k_elements,
+                            ne0, ne1, ne2,
                             ne0_fd, ne1_fd, ne2_fd,
+                            nb0, nb1, nb2, nb3,
+                            nbd0, nbd1, nbd2, nbd3,
+                            item_ct1,
+                            func
+                        );
+                    });
+            } else {
+                const sycl::uint3 zero_fd{0, 0, 0};
+                stream->parallel_for(
+                    sycl::nd_range<1>(sycl::range<1>(num_blocks) * sycl::range<1>(256),
+                                      sycl::range<1>(256)),
+                    [=](sycl::nd_item<1> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                        unary_op_generic_kernel<false>(
+                            src, dst_ptr, k_elements,
+                            ne0, ne1, ne2,
+                            zero_fd, zero_fd, zero_fd,
                             nb0, nb1, nb2, nb3,
                             nbd0, nbd1, nbd2, nbd3,
                             item_ct1,
@@ -882,8 +912,8 @@ static inline void ggml_sycl_op_arange(ggml_backend_sycl_context & ctx, ggml_ten
     dpct::queue_ptr stream = ctx.stream();
     SYCL_CHECK(ggml_sycl_set_device(ctx.device));
     float * dst_ptr = (float *)dst->data;
-    const int k = (int)ggml_nelements(dst);
-    const int num_blocks = ceil_div(k, SYCL_ARANGE_BLOCK_SIZE);
+    const int64_t k = ggml_nelements(dst);
+    const size_t  num_blocks = ceil_div((size_t) k, (size_t) SYCL_ARANGE_BLOCK_SIZE);
     stream->parallel_for(
         sycl::nd_range<1>(sycl::range<1>(num_blocks) * sycl::range<1>(SYCL_ARANGE_BLOCK_SIZE),
                           sycl::range<1>(SYCL_ARANGE_BLOCK_SIZE)),
@@ -1253,7 +1283,7 @@ static void fused_unary_mul_launch(const T * a, const T * b, T * dst, sycl::half
                                    const int64_t k, queue_ptr stream, Op op, const fused_src_strides sa) {
     static_assert(!ELIDE || MIRROR, "an elided f32 store needs the f16 mirror to exist");
     static_assert(!(ELIDE && Q8), "the q8_1 emission reads dst back out of memory");
-    const uint32_t num_blocks = ceil_div((uint32_t) k, SYCL_GLU_BLOCK_SIZE);
+    const size_t num_blocks = ceil_div((size_t) k, (size_t) SYCL_GLU_BLOCK_SIZE);
     stream->parallel_for(
         sycl::nd_range<1>(num_blocks * sycl::range<1>(SYCL_GLU_BLOCK_SIZE), sycl::range<1>(SYCL_GLU_BLOCK_SIZE)),
         [=](sycl::nd_item<1> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
@@ -1302,7 +1332,7 @@ template <typename T, typename Op>
 static void fused_add_unary_mul_sycl(const T * a, const T * bias, const T * scale, T * dst,
                                      const int64_t k, const int ne0, queue_ptr stream, Op op,
                                      const fused_src_strides * sa) {
-    const uint32_t num_blocks = ceil_div((uint32_t) k, SYCL_GLU_BLOCK_SIZE);
+    const size_t num_blocks = ceil_div((size_t) k, (size_t) SYCL_GLU_BLOCK_SIZE);
     const auto     launch     = [&](auto strided) {
         constexpr bool          S = decltype(strided)::value;
         const fused_src_strides s = S ? *sa : fused_src_strides{};

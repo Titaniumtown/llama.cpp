@@ -1598,6 +1598,10 @@ template <typename T, int warp_size> struct block_reduce_policy<block_reduce_met
         }
     }
 
+    static T combine(T a, T b) {
+        return a + b;
+    }
+
     static T sentinel() {
         if constexpr (std::is_same_v<T, float>) {
             return 0.0f;
@@ -1622,6 +1626,15 @@ template <typename T, int warp_size> struct block_reduce_policy<block_reduce_met
         }
     }
 
+    static T combine(T a, T b) {
+        if constexpr (std::is_same_v<T, sycl::half2>) {
+            return sycl::half2(sycl::fmax((float) a.x(), (float) b.x()),
+                               sycl::fmax((float) a.y(), (float) b.y()));
+        } else {
+            return sycl::fmax(a, b);
+        }
+    }
+
     static T sentinel() {
         if constexpr (std::is_same_v<T, float>) {
             return -INFINITY;
@@ -1636,14 +1649,14 @@ template <typename T, int warp_size> struct block_reduce_policy<block_reduce_met
 
 template <block_reduce_method reduce_method_t, int warp_size, typename T>
 static T block_reduce(T val, T * shared_vals, int block_size_template) {
-    auto item_ct1                 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
-    val                           = block_reduce_policy<reduce_method_t, T,warp_size>::reduce(val);
+    using policy         = block_reduce_policy<reduce_method_t, T, warp_size>;
+    auto      item_ct1   = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+    val                  = policy::reduce(val);
     const int block_size = block_size_template == 0 ? item_ct1.get_local_range(2) : block_size_template;
-    const int nthreads = item_ct1.get_local_range(2);
-    const int nwarps = nthreads / WARP_SIZE;
 
     if (block_size > warp_size) {
         assert((block_size <= 1024) && (block_size % warp_size) == 0);
+        const int nwarps  = block_size / warp_size;
         const int warp_id = item_ct1.get_local_id(2) / warp_size;
         const int lane_id = item_ct1.get_local_id(2) % warp_size;
         if (lane_id == 0) {
@@ -1651,15 +1664,11 @@ static T block_reduce(T val, T * shared_vals, int block_size_template) {
         }
         sycl::group_barrier(item_ct1.get_group());
 
-        size_t nreduce = nwarps / WARP_SIZE;
-        float tmp = 0.f;
-        if (lane_id < (static_cast<int>(block_size) / warp_size)) {
-            for (size_t i = 0; i < nreduce; i += 1)
-            {
-                tmp += shared_vals[lane_id + i * WARP_SIZE];
-            }
+        T tmp = policy::sentinel();
+        for (int i = lane_id; i < nwarps; i += warp_size) {
+            tmp = policy::combine(tmp, shared_vals[i]);
         }
-        return block_reduce_policy<reduce_method_t, T, warp_size>::reduce(tmp);
+        return policy::reduce(tmp);
     }
     return val;
 }

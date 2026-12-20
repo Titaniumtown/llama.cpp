@@ -145,9 +145,8 @@ static __dpct_inline__ void iq4nl_codes_to_int8(const uint32_t q4, int & val1, i
     val2 = (int) (((lo >> 4) & 0x0f0f0f0fu) | (hi & 0xf0f0f0f0u));
 }
 
-// Four E2M1 codes (one per byte, bits 0..3) to their kvalues_mxfp4 int8 values. SWAR arithmetic
-// replaces a dpct::byte_level_permute table lookup for MXFP4: that is emulated with 64-bit shifts,
-// eight per int, which made the MXFP4 GEMV compute-bound on Intel GPUs.
+// Four E2M1 codes (one per byte, bits 0..3) to their kvalues_mxfp4 int8 values via SWAR arithmetic,
+// avoiding byte-permute lookup emulation (eight 64-bit shifts per int) in MXFP4 GEMV.
 // Magnitudes 0,1,2,3,4,6,8,12 = m + [m>=5] + [m>=6] + 3*[m>=7]; each byte stays below 256, so the
 // byte-wise adds never carry. -0 (code 8) is left as 0 so the two's-complement +1 cannot carry either.
 static __dpct_inline__ int mxfp4_codes_to_int8(const uint32_t x) {

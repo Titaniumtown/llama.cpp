@@ -56,6 +56,8 @@
 #endif
 // beginning in oneDNN 3.12.3, "Enabled matmul and inner product primitives compatibility with SYCL Graph native recording mode on Intel GPUs."
 #if GGML_SYCL_DNNL
+#    include "dnnl.hpp"
+#    include "dnnl_sycl.hpp"
 #    include "dnnl_version.h"
 #    if (DNNL_VERSION_MAJOR > 3 || (DNNL_VERSION_MAJOR == 3 && (DNNL_VERSION_MINOR > 12 || (DNNL_VERSION_MINOR == 12 && DNNL_VERSION_PATCH >= 3))))
 #        define GGML_SYCL_GRAPH_DNNL_SUPPORTED

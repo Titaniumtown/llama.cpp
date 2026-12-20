@@ -17,8 +17,7 @@
 
 #if GGML_SYCL_DNNL
 
-#include "dnnl.hpp"
-#include "dnnl_sycl.hpp"
+#include "dnnl-ctx.hpp"
 #include "dpas-eu-repair.hpp"
 
 class DnnlGemmWrapper {
@@ -41,8 +40,9 @@ public:
         const void * b, dt bt, dnnl_dim_t strb0, dnnl_dim_t strb1, dnnl_dim_t strb2,
         void * c, dt ct, const queue_ptr & q, dnnl_dim_t batches_a, dnnl_dim_t batches_b) {
 
-        auto stream = ctx.stream_dnnl(q);
-        auto eng = ctx.engine_dnnl(q);
+        auto & dnnl_ctx = ctx.dnnl();
+        auto stream = dnnl_ctx.stream_dnnl(q);
+        auto eng = dnnl_ctx.engine_dnnl(q);
 
         // broadcast as a size-1 dimension: oneDNN f16 matmul is wrong for shifted, only 2-byte aligned base pointers
         const dnnl_dim_t outer = std::min(batches_a, batches_b);

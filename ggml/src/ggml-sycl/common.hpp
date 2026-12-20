@@ -28,7 +28,6 @@
 #include "ggml-impl.h"
 #include "ggml-sycl.h"
 #include "presets.hpp"
-#include "type.hpp"
 #include "sycl_hw.hpp"
 #include "memtrace.hpp"
 

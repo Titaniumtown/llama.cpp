@@ -1727,7 +1727,6 @@ ggml_backend_sycl_split_buffer_init_tensor(ggml_backend_buffer_t buffer,
 
     ggml_tensor_extra_gpu * extra = new ggml_tensor_extra_gpu{};
 
-    ctx->tensor_extras.push_back(extra);
     // consumers index the queues by device id, so size the vector once with one queue per device
     if (ctx->streams.empty()) {
         for (int i = 0; i < ggml_sycl_info().device_count; ++i) {
@@ -1757,9 +1756,14 @@ ggml_backend_sycl_split_buffer_init_tensor(ggml_backend_buffer_t buffer,
         char * buf;
         SYCL_CHECK(CHECK_TRY_ERROR(buf = (char *)ggml_sycl_malloc_device(size, *stream, GGML_SYCL_MEM_BUFFER)));
         if (!buf) {
-            char err_buf[1024];
-            snprintf(err_buf, 1023, "%s: can't allocate %zu Bytes of memory on device\n", __func__, size);
-            throw std::runtime_error(err_buf);
+            GGML_LOG_ERROR("%s: can't allocate %zu Bytes of memory on device %d\n", __func__, size, i);
+            for (int j = 0; j < i; ++j) {
+                if (extra->data_device[j] != nullptr) {
+                    SYCL_CHECK(CHECK_TRY_ERROR(ctx->streams[j]->wait()));
+                }
+            }
+            release_extra_gpu(extra, ctx->streams);
+            return GGML_STATUS_ALLOC_FAILED;
         }
         // set padding to 0 to avoid possible NaN values
         if (size > original_size) {
@@ -1786,6 +1790,7 @@ ggml_backend_sycl_split_buffer_init_tensor(ggml_backend_buffer_t buffer,
                 CHECK_TRY_ERROR(extra->events[i][is] = new sycl::event()));
         }
     }
+    ctx->tensor_extras.push_back(extra);
     tensor->extra = extra;
     return GGML_STATUS_SUCCESS;
 }

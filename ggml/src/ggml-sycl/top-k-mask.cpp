@@ -190,20 +190,31 @@ void ggml_sycl_op_top_k_mask(ggml_backend_sycl_context & ctx, ggml_tensor * dst)
     }
 }
 
+static bool top_k_rows_strides_aligned(const ggml_tensor * t) {
+    const size_t ts = ggml_type_size(t->type);
+    return ts > 0 &&
+           t->nb[0] % ts == 0 && t->nb[1] % ts == 0 &&
+           t->nb[2] % ts == 0 && t->nb[3] % ts == 0;
+}
+
 bool ggml_sycl_internal_top_k_rows_supported(const ggml_tensor * op) {
-    if (op->src[0] == nullptr || op->src[0]->type != GGML_TYPE_I32) {
+    if (op->src[0] == nullptr || op->src[0]->type != GGML_TYPE_I32 ||
+        !top_k_rows_strides_aligned(op->src[0])) {
         return false;
     }
-    if (op->src[1] != nullptr && op->src[1]->type != GGML_TYPE_F32) {
+    if (op->src[1] != nullptr && (op->src[1]->type != GGML_TYPE_F32 || !top_k_rows_strides_aligned(op->src[1]))) {
         return false;
     }
-    if (op->src[2] != nullptr && op->src[2]->type != GGML_TYPE_I32) {
+    if (op->src[2] != nullptr && (op->src[2]->type != GGML_TYPE_I32 || !top_k_rows_strides_aligned(op->src[2]))) {
         return false;
     }
-    if (op->src[3] != nullptr && op->src[3]->type != GGML_TYPE_I32) {
+    if (op->src[3] != nullptr && (op->src[3]->type != GGML_TYPE_I32 || !top_k_rows_strides_aligned(op->src[3]))) {
         return false;
     }
     if (op->type != GGML_TYPE_I32 && op->type != GGML_TYPE_F16 && op->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (op->nb[0] != ggml_type_size(op->type) || !top_k_rows_strides_aligned(op)) {
         return false;
     }
     const int n_group = ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 1);

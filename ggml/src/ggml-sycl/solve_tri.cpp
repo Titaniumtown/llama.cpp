@@ -1,4 +1,4 @@
-#include "solve_tri.hpp"
+#include "ops.hpp"
 #include "common.hpp"
 #include <oneapi/mkl/blas.hpp>
 
@@ -167,6 +167,5 @@ inline void ggml_sycl_op_solve_tri(ggml_backend_sycl_context & ctx, ggml_tensor 
 }
 
 void ggml_sycl_solve_tri(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
-    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/2);
     ggml_sycl_op_solve_tri(ctx, dst);
 }

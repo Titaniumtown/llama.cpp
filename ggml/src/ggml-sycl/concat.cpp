@@ -12,7 +12,7 @@
 
 #include "ggml.h"
 
-#include "concat.hpp"
+#include "ops.hpp"
 
 #include <cstdlib>
 
@@ -285,7 +285,6 @@ static void concat_T_sycl_non_cont(
 
 template <typename T>
 void concat_impl_sycl(ggml_backend_sycl_context & ctx, ggml_tensor *dst, const ggml_tensor * gather) {
-    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/2);
     const ggml_tensor *  src0   = dst->src[0];
     const ggml_tensor *  src1   = dst->src[1];
     queue_ptr            stream = ctx.stream();
@@ -337,7 +336,6 @@ void concat_impl_sycl(ggml_backend_sycl_context & ctx, ggml_tensor *dst, const g
 
 template <typename block_t, int qk, ggml_type qtype>
 static void concat_impl_q_sycl(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
-    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/2);
     const ggml_tensor * src0   = dst->src[0];
     const ggml_tensor * src1   = dst->src[1];
     queue_ptr           stream = ctx.stream();

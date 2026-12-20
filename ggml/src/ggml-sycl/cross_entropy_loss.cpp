@@ -1,4 +1,4 @@
-#include "cross_entropy_loss.hpp"
+#include "ops.hpp"
 
 #include <cstdint>
 #include <cmath>
@@ -138,8 +138,6 @@ static void cross_entropy_reduce_rows(
 }
 
 void ggml_sycl_cross_entropy_loss(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
-    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/2);
-
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
 
@@ -196,8 +194,6 @@ void ggml_sycl_cross_entropy_loss(ggml_backend_sycl_context & ctx, ggml_tensor *
 }
 
 void ggml_sycl_cross_entropy_loss_back(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
-    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/3);
-
     const ggml_tensor * grad  = dst->src[0];
     const ggml_tensor * src0f = dst->src[1];
     const ggml_tensor * src1f = dst->src[2];

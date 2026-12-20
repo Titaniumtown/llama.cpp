@@ -1,4 +1,4 @@
-#include "roll.hpp"
+#include "ops.hpp"
 #include "common.hpp"
 
 using namespace sycl;

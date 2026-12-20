@@ -1,4 +1,4 @@
-#include "conv3d.hpp"
+#include "ops.hpp"
 
 static inline int64_t ggml_sycl_conv3d_calc_patch_total(const ggml_tensor * dst, int32_t n) {
     return (int64_t) n * dst->ne[0] * dst->ne[1] * dst->ne[2];
@@ -47,8 +47,6 @@ static inline void ggml_sycl_conv3d_write_output(
 }
 
 void ggml_sycl_op_conv_3d(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
-    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/2);
-
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
 

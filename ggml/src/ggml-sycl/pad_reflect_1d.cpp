@@ -1,4 +1,6 @@
-#include "pad_reflect_1d.hpp"
+#include "ops.hpp"
+
+#define SYCL_PAD_REFLECT_1D_BLOCK_SIZE 256
 
 static void pad_reflect_1d_kernel_f32(
     const void *__restrict__ src0, void *__restrict__ dst, const int64_t ne0,

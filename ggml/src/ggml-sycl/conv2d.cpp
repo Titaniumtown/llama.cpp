@@ -1,4 +1,6 @@
-#include "conv2d.hpp"
+#include "ops.hpp"
+
+#define SYCL_CONV2D_BLOCK_SIZE 256
 #include "convert.hpp"
 
 struct conv2d_params {
@@ -109,8 +111,6 @@ static void conv2d_sycl(const float * X_D, const T * K_D, float * Y_D,
 }
 
 void ggml_sycl_op_conv2d(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
-    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/2);
-
     const ggml_tensor * kernel = dst->src[0];
     const ggml_tensor * input  = dst->src[1];
     const float *       K_D    = (const float *) kernel->data;

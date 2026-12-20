@@ -14,7 +14,7 @@
 #include <type_traits>
 #include "common.hpp"
 #include "dequantize.hpp"
-#include "getrows.hpp"
+#include "ops.hpp"
 
 #include <algorithm>
 #include <limits>

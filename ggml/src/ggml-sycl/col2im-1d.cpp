@@ -1,4 +1,4 @@
-#include "col2im-1d.hpp"
+#include "ops.hpp"
 
 template <typename T>
 static void col2im_1d_sycl(

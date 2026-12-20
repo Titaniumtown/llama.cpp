@@ -1,4 +1,4 @@
-#include "ssm_scan.hpp"
+#include "ops.hpp"
 #include "common.hpp"
 
 template <int c_factor, int d_state>
@@ -165,6 +165,5 @@ inline void ggml_sycl_op_ssm_scan(ggml_backend_sycl_context & ctx, ggml_tensor *
 }
 
 void ggml_sycl_ssm_scan(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
-    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/7);
     ggml_sycl_op_ssm_scan(ctx, dst);
 }

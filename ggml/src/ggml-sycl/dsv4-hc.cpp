@@ -1,5 +1,5 @@
 #include "ggml-impl.h"
-#include "dsv4-hc.hpp"
+#include "ops.hpp"
 
 #include <cmath>
 #include <type_traits>
@@ -208,7 +208,6 @@ static void dsv4_hc_post_f32_sycl(
 }
 
 void ggml_sycl_op_dsv4_hc_pre(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
-    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/2);
     const ggml_tensor * x       = dst->src[0];
     const ggml_tensor * weights = dst->src[1];
 
@@ -254,8 +253,6 @@ void ggml_sycl_op_dsv4_hc_pre(ggml_backend_sycl_context & ctx, ggml_tensor * dst
 }
 
 void ggml_sycl_op_dsv4_hc_comb(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
-    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/3);
-
     const ggml_tensor * mixes = dst->src[0];
     const ggml_tensor * scale = dst->src[1];
     const ggml_tensor * base  = dst->src[2];
@@ -348,7 +345,6 @@ static void dsv4_hc_post(ggml_backend_sycl_context & ctx, ggml_tensor * dst, con
 }
 
 void ggml_sycl_op_dsv4_hc_post(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
-    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/4);
     dsv4_hc_post(ctx, dst, dst->src[2], false, 1.0f, 0.0f);
 }
 

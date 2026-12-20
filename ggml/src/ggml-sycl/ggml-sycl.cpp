@@ -70,42 +70,22 @@
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
 
-#include "ggml-sycl/add-id.hpp"
 #include "ggml-sycl/backend.hpp"
 #include "ggml-sycl/common.hpp"
 #include "ggml-sycl/cpy.hpp"
+#include "ggml-sycl/dmmv.hpp"
 #include "ggml-sycl/element_wise.hpp"
-#include "ggml-sycl/fwht.hpp"
 #include "ggml-sycl/fused-gemm.hpp"
+#include "ggml-sycl/gated_delta_net.hpp"
 #include "ggml-sycl/gemm.hpp"
-#include "ggml-sycl/mmvq.hpp"
-#include "ggml-sycl/getrows.hpp"
 #include "ggml-sycl/mem.hpp"
-#include "ggml-sycl/norm.hpp"
+#include "ggml-sycl/mmvq.hpp"
+#include "ggml-sycl/ops.hpp"
 #include "ggml-sycl/presets.hpp"
 #include "ggml-sycl/quantize.hpp"
-#include "ggml-sycl/repeat_back.hpp"
-#include "ggml-sycl/set_rows.hpp"
-#include "ggml-sycl/set.hpp"
-#include "ggml-sycl/dsv4-hc.hpp"
-#include "ggml-sycl/lightning-indexer.hpp"
-#include "ggml-sycl/conv2d.hpp"
-#include "ggml-sycl/conv2d-dw.hpp"
-#include "ggml-sycl/conv2d-transpose.hpp"
 #include "ggml-sycl/ssm_conv.hpp"
 #include "ggml-sycl/sycl_hw.hpp"
-#include "ggml-sycl/ssm_scan.hpp"
-#include "ggml-sycl/fill.hpp"
-#include "ggml-sycl/cumsum.hpp"
-#include "ggml-sycl/diag.hpp"
-#include "ggml-sycl/dmmv.hpp"
-#include "ggml-sycl/opt-step.hpp"
-#include "ggml-sycl/solve_tri.hpp"
-#include "ggml-sycl/gated_delta_net.hpp"
-#include "ggml-sycl/pool.hpp"
 #include "ggml-sycl/xmx-compat.hpp"
-#include "ggml-sycl/cross_entropy_loss.hpp"
-#include "ggml-sycl/top-k-mask.hpp"
 #include "ggml-sycl/inkling2.hpp"
 
 #define MEM_SIZE_2M	0x00200000
@@ -4260,6 +4240,7 @@ catch (sycl::exception const &exc) {
 }
 
 inline void ggml_sycl_op_sum(ggml_backend_sycl_context & ctx, ggml_tensor *dst) {
+    GGML_ASSERT(ggml_is_contiguous(dst->src[0]));
     GGML_ASSERT(dst->src[0]->type == GGML_TYPE_F32);
     GGML_ASSERT( dst->type == GGML_TYPE_F32);
     dpct::queue_ptr main_stream = ctx.stream();
@@ -4275,6 +4256,7 @@ inline void ggml_sycl_op_sum(ggml_backend_sycl_context & ctx, ggml_tensor *dst) 
 }
 
 inline void ggml_sycl_op_sum_rows(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+    GGML_ASSERT(ggml_is_contiguous(dst->src[0]));
     GGML_ASSERT(dst->src[0]->type == GGML_TYPE_F32);
     GGML_ASSERT( dst->type == GGML_TYPE_F32);
     dpct::queue_ptr main_stream = ctx.stream();
@@ -4291,6 +4273,7 @@ inline void ggml_sycl_op_sum_rows(ggml_backend_sycl_context & ctx, ggml_tensor *
 }
 
 inline void ggml_sycl_op_mean(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+    GGML_ASSERT(ggml_is_contiguous(dst->src[0]));
     GGML_ASSERT(dst->src[0]->type == GGML_TYPE_F32);
     GGML_ASSERT(dst->type == GGML_TYPE_F32);
 
@@ -4317,6 +4300,7 @@ inline void ggml_sycl_op_mean(ggml_backend_sycl_context & ctx, ggml_tensor * dst
 
 
 inline void ggml_sycl_op_argsort(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+    GGML_ASSERT(ggml_is_contiguous(dst->src[0]));
     GGML_ASSERT(dst->src[0]->type == GGML_TYPE_F32);
     GGML_ASSERT(dst->type == GGML_TYPE_I32);
     dpct::queue_ptr main_stream = ctx.stream();
@@ -4363,6 +4347,7 @@ static void ggml_sycl_op_top_k(ggml_backend_sycl_context & ctx, ggml_tensor * ds
 }
 
 inline void ggml_sycl_op_argmax(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+    GGML_ASSERT(ggml_is_contiguous(dst->src[0]));
     GGML_ASSERT(dst->src[0]->type == GGML_TYPE_F32);
     GGML_ASSERT( dst->type == GGML_TYPE_I32);
 
@@ -4986,45 +4971,6 @@ catch (sycl::exception const &exc) {
   std::exit(1);
 }
 
-static void ggml_sycl_repeat_back(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
-    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/1);
-    ggml_sycl_op_repeat_back(ctx, dst);
-}
-
-static void ggml_sycl_get_rows(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
-    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/2);
-    ggml_sycl_op_get_rows(ctx, dst);
-}
-
-static void ggml_sycl_get_rows_back(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
-    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/2);
-    ggml_sycl_op_get_rows_back(ctx, dst);
-}
-
-static void ggml_sycl_norm(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
-    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/1);
-    ggml_sycl_op_norm(ctx, dst);
-}
-
-static void ggml_sycl_rms_norm(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
-    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/1);
-    ggml_sycl_op_rms_norm(ctx, dst);
-}
-
-static void ggml_sycl_rms_norm_back(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
-    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/2);
-    ggml_sycl_op_rms_norm_back(ctx, dst);
-}
-
-static void ggml_sycl_l2_norm(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
-    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/1);
-    ggml_sycl_op_l2_norm(ctx, dst);
-}
-
-static void ggml_sycl_group_norm(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
-    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/1);
-    ggml_sycl_op_group_norm(ctx, dst);
-}
 
 static void ggml_sycl_mul_mat_vec_p021(ggml_backend_sycl_context & ctx, const ggml_tensor *src0,
                                        const ggml_tensor *src1,
@@ -6875,7 +6821,6 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
     }
     const ggml_tensor * src1 = folded ? &src1_folded : src1_in;
     ggml_tensor *       dst  = folded ? &dst_folded  : dst_in;
-    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/2);
 
     // Handle HADAMARAD hint given from further up the pipeline and pass it to the correct
     // kernel.
@@ -7592,7 +7537,6 @@ static bool ggml_sycl_mul_mat_id_pair_ok(const ggml_tensor * a, const ggml_tenso
 
 static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
                                  ggml_tensor *dst) try {
-    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/3);
     const ggml_tensor *src0 = dst->src[0];
     const ggml_tensor *src1 = dst->src[1];
     GGML_ASSERT(!ggml_backend_buffer_is_sycl_split(src0->buffer) && "mul_mat_id does not support split buffers");
@@ -7823,70 +7767,6 @@ catch (sycl::exception const &exc) {
   std::exit(1);
 }
 
-static void ggml_sycl_scale(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
-    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/1);
-    ggml_sycl_op_scale(ctx, dst);
-}
-
-static void ggml_sycl_pool2d(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
-    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/1);
-    ggml_sycl_op_pool2d(ctx, dst);
-}
-
-static void ggml_sycl_pool1d(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
-    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/1);
-    ggml_sycl_op_pool1d(ctx, dst);
-}
-
-static void ggml_sycl_im2col(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
-    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/2);
-    ggml_sycl_op_im2col(ctx, dst);
-}
-
-static void ggml_sycl_im2col_3d(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
-    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/2);
-    ggml_sycl_op_im2col_3d(ctx, dst);
-}
-
-static void ggml_sycl_col2im_1d(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
-    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/1);
-    ggml_sycl_op_col2im_1d(ctx, dst);
-}
-
-static void ggml_sycl_conv_3d(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
-    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/2);
-    ggml_sycl_op_conv_3d(ctx, dst);
-}
-
-static void ggml_sycl_sum(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
-    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/1);
-    GGML_ASSERT(ggml_is_contiguous(dst->src[0]));
-    ggml_sycl_op_sum(ctx, dst);
-}
-
-static void ggml_sycl_sum_rows(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
-    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/1);
-    GGML_ASSERT(ggml_is_contiguous(dst->src[0]));
-    ggml_sycl_op_sum_rows(ctx, dst);
-}
-
-static void ggml_sycl_mean(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
-    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/1);
-    GGML_ASSERT(ggml_is_contiguous(dst->src[0]));
-    ggml_sycl_op_mean(ctx, dst);
-}
-
-static void ggml_sycl_argsort(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
-    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/1);
-    GGML_ASSERT(ggml_is_contiguous(dst->src[0]));
-    ggml_sycl_op_argsort(ctx, dst);
-}
-
-static void ggml_sycl_argmax(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
-    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/1);
-    GGML_ASSERT(ggml_is_contiguous(dst->src[0]));
-    ggml_sycl_op_argmax(ctx, dst);
-}
 
 
 static void ggml_sycl_set_main_device(const int main_device) try {
@@ -7987,8 +7867,32 @@ static bool ggml_sycl_compute_forward(ggml_backend_sycl_context & ctx, struct gg
     if (!g_sycl_loaded) return false;
 
     switch (dst->op) {
+        case GGML_OP_NONE:
+        case GGML_OP_RESHAPE:
+        case GGML_OP_VIEW:
+        case GGML_OP_PERMUTE:
+        case GGML_OP_TRANSPOSE:
+            GGML_SYCL_DEBUG("%s: Tensor NO-OP\n", __func__);
+            return true;
+        default:
+            break;
+    }
+
+    std::optional<scope_op_debug_print> scope_dbg_print;
+    if (UNLIKELY(g_ggml_sycl_debug)) {
+        std::size_t num_src = 0;
+        for (std::size_t i = GGML_MAX_SRC; i > 0; --i) {
+            if (dst->src[i - 1] != nullptr) {
+                num_src = i;
+                break;
+            }
+        }
+        scope_dbg_print.emplace(ggml_op_desc(dst), dst, num_src);
+    }
+
+    switch (dst->op) {
         case GGML_OP_ARGMAX:
-            ggml_sycl_argmax(ctx, dst);
+            ggml_sycl_op_argmax(ctx, dst);
             break;
         case GGML_OP_CONV_2D:
             ggml_sycl_op_conv2d(ctx, dst);
@@ -7997,7 +7901,7 @@ static bool ggml_sycl_compute_forward(ggml_backend_sycl_context & ctx, struct gg
             ggml_sycl_op_conv2d_dw(ctx, dst);
             break;
         case GGML_OP_CONV_3D:
-            ggml_sycl_conv_3d(ctx, dst);
+            ggml_sycl_op_conv_3d(ctx, dst);
             break;
         case GGML_OP_CONV_TRANSPOSE_1D:
             ggml_sycl_op_conv_transpose_1d(ctx, dst);
@@ -8009,13 +7913,13 @@ static bool ggml_sycl_compute_forward(ggml_backend_sycl_context & ctx, struct gg
             ggml_sycl_repeat(ctx, dst);
             break;
         case GGML_OP_REPEAT_BACK:
-            ggml_sycl_repeat_back(ctx, dst);
+            ggml_sycl_op_repeat_back(ctx, dst);
             break;
         case GGML_OP_GET_ROWS:
-            ggml_sycl_get_rows(ctx, dst);
+            ggml_sycl_op_get_rows(ctx, dst);
             break;
         case GGML_OP_GET_ROWS_BACK:
-            ggml_sycl_get_rows_back(ctx, dst);
+            ggml_sycl_op_get_rows_back(ctx, dst);
             break;
         case GGML_OP_SET:
             ggml_sycl_op_set(ctx, dst);
@@ -8162,10 +8066,10 @@ static bool ggml_sycl_compute_forward(ggml_backend_sycl_context & ctx, struct gg
             }
             break;
         case GGML_OP_NORM:
-            ggml_sycl_norm(ctx, dst);
+            ggml_sycl_op_norm(ctx, dst);
             break;
         case GGML_OP_GROUP_NORM:
-            ggml_sycl_group_norm(ctx, dst);
+            ggml_sycl_op_group_norm(ctx, dst);
             break;
         case GGML_OP_CONCAT:
             ggml_sycl_op_concat(ctx, dst);
@@ -8177,19 +8081,19 @@ static bool ggml_sycl_compute_forward(ggml_backend_sycl_context & ctx, struct gg
             ggml_sycl_upscale(ctx, dst);
             break;
         case GGML_OP_PAD:
-            ggml_sycl_pad(ctx, dst);
+            ggml_sycl_op_pad(ctx, dst);
             break;
         case GGML_OP_LEAKY_RELU:
             ggml_sycl_leaky_relu(ctx, dst);
             break;
         case GGML_OP_RMS_NORM_BACK:
-            ggml_sycl_rms_norm_back(ctx, dst);
+            ggml_sycl_op_rms_norm_back(ctx, dst);
             break;
         case GGML_OP_RMS_NORM:
-            ggml_sycl_rms_norm(ctx, dst);
+            ggml_sycl_op_rms_norm(ctx, dst);
             break;
         case GGML_OP_L2_NORM:
-            ggml_sycl_l2_norm(ctx, dst);
+            ggml_sycl_op_l2_norm(ctx, dst);
             break;
         case GGML_OP_MUL_MAT:
             if (dst->src[0]->ne[3] != dst->src[1]->ne[3]) {
@@ -8214,7 +8118,7 @@ static bool ggml_sycl_compute_forward(ggml_backend_sycl_context & ctx, struct gg
             ggml_sycl_op_out_prod(ctx, dst);
             break;
         case GGML_OP_SCALE:
-            ggml_sycl_scale(ctx, dst);
+            ggml_sycl_op_scale(ctx, dst);
             break;
         case GGML_OP_SQR:
             ggml_sycl_sqr(ctx, dst);
@@ -8236,13 +8140,6 @@ static bool ggml_sycl_compute_forward(ggml_backend_sycl_context & ctx, struct gg
             break;
         case GGML_OP_CONT:
             ggml_sycl_dup(ctx, dst);
-            break;
-        case GGML_OP_NONE:
-        case GGML_OP_RESHAPE:
-        case GGML_OP_VIEW:
-        case GGML_OP_PERMUTE:
-        case GGML_OP_TRANSPOSE:
-            GGML_SYCL_DEBUG("%s: Tensor NO-OP\n", __func__);
             break;
         case GGML_OP_TRI:
             ggml_sycl_op_tri(ctx, dst);
@@ -8266,31 +8163,31 @@ static bool ggml_sycl_compute_forward(ggml_backend_sycl_context & ctx, struct gg
             ggml_sycl_rope_back(ctx, dst);
             break;
         case GGML_OP_IM2COL:
-            ggml_sycl_im2col(ctx, dst);
+            ggml_sycl_op_im2col(ctx, dst);
             break;
         case GGML_OP_IM2COL_3D:
-            ggml_sycl_im2col_3d(ctx, dst);
+            ggml_sycl_op_im2col_3d(ctx, dst);
             break;
         case GGML_OP_COL2IM_1D:
-            ggml_sycl_col2im_1d(ctx, dst);
+            ggml_sycl_op_col2im_1d(ctx, dst);
             break;
         case GGML_OP_POOL_2D:
-            ggml_sycl_pool2d(ctx, dst);
+            ggml_sycl_op_pool2d(ctx, dst);
             break;
         case GGML_OP_POOL_1D:
-            ggml_sycl_pool1d(ctx, dst);
+            ggml_sycl_op_pool1d(ctx, dst);
             break;
         case GGML_OP_SUM:
-            ggml_sycl_sum(ctx, dst);
+            ggml_sycl_op_sum(ctx, dst);
             break;
         case GGML_OP_SUM_ROWS:
-            ggml_sycl_sum_rows(ctx, dst);
+            ggml_sycl_op_sum_rows(ctx, dst);
             break;
         case GGML_OP_MEAN:
-            ggml_sycl_mean(ctx, dst);
+            ggml_sycl_op_mean(ctx, dst);
             break;
         case GGML_OP_ARGSORT:
-            ggml_sycl_argsort(ctx, dst);
+            ggml_sycl_op_argsort(ctx, dst);
             break;
         case GGML_OP_TOP_K:
             ggml_sycl_op_top_k(ctx, dst);
@@ -8321,7 +8218,7 @@ static bool ggml_sycl_compute_forward(ggml_backend_sycl_context & ctx, struct gg
             ggml_sycl_op_gated_linear_attn(ctx, dst);
             break;
         case GGML_OP_GATED_DELTA_NET:
-            ggml_sycl_gated_delta_net(ctx, dst);
+            ggml_sycl_op_gated_delta_net(ctx, dst);
             break;
         case GGML_OP_OPT_STEP_ADAMW:
             ggml_sycl_opt_step_adamw(ctx, dst);
@@ -10610,7 +10507,10 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
                 prof.mark(node);
                 continue;
             }
-            ggml_sycl_op_concat(*sycl_ctx, node, gth);
+            {
+                scope_op_debug_print scope_dbg_print("CONCAT", node, /*num_src=*/2, " : fused with GET_ROWS");
+                ggml_sycl_op_concat(*sycl_ctx, node, gth);
+            }
             prof.mark(node);
             continue;
         }
@@ -10867,6 +10767,7 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
                     prof.mark(node, cgraph, i, 2);
                     i++;
                 } else {
+                    scope_op_debug_print scope_dbg_print("SSM_CONV", node, /*num_src=*/2, " : fused with CPY writeback");
                     ggml_sycl_ssm_conv(*sycl_ctx, node, wb);
                     prof.mark(node);
                 }

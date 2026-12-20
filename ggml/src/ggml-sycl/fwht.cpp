@@ -1,4 +1,4 @@
-#include "fwht.hpp"
+#include "ops.hpp"
 
 #include <cmath>
 

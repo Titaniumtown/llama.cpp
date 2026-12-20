@@ -1,4 +1,4 @@
-#include "set_rows.hpp"
+#include "ops.hpp"
 #include "cpy.hpp"
 
 #include "convert.hpp"
@@ -657,7 +657,6 @@ static void set_rows_sycl(ggml_backend_sycl_context & ctx, const ggml_tensor * s
 }
 
 void ggml_sycl_op_set_rows(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
-    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/2);
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
 

@@ -1,7 +1,7 @@
 #include "presets.hpp"
 #include "common.hpp"
 #include "ggml.h"
-#include "set.hpp"
+#include "ops.hpp"
 #include <cstdint>
 #include <sycl/sycl.hpp>
 using namespace sycl;

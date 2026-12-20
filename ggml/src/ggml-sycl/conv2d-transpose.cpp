@@ -1,4 +1,6 @@
-#include "conv2d-transpose.hpp"
+#include "ops.hpp"
+
+#define SYCL_CONV2D_TRANSPOSE_BLOCK_SIZE 256
 #include "convert.hpp"
 
 template <typename kernel_t>
@@ -81,8 +83,6 @@ static void conv2d_transpose_sycl(const float * input_d, const kernel_t * kernel
 // kernel: (W, H, C_out, C_in)
 // output: (W, H, C_out, N)
 void ggml_sycl_op_conv2d_transpose(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
-    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/2);
-
     const ggml_tensor * kernel = dst->src[0];
     const ggml_tensor * input  = dst->src[1];
 

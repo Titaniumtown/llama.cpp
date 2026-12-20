@@ -11,8 +11,10 @@
 //
 
 #include "common.hpp"
+#include <algorithm>
 #include <mutex>
 #include <unordered_map>
+#include <vector>
 #include <sycl/backend.hpp>
 #ifdef GGML_SYCL_SUPPORT_LEVEL_ZERO_API
 #include <level_zero/ze_api.h>
@@ -20,6 +22,45 @@
 
 #include "ggml-backend-impl.h"
 #include "ggml-impl.h"
+
+namespace {
+std::mutex               g_context_queues_mutex;
+std::vector<sycl::queue> g_context_queues[GGML_SYCL_MAX_DEVICES];
+} // namespace
+
+void ggml_sycl_register_context_queue(int device, const sycl::queue & q) {
+    if (device < 0 || device >= GGML_SYCL_MAX_DEVICES) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_context_queues_mutex);
+    g_context_queues[device].push_back(q);
+}
+
+void ggml_sycl_unregister_context_queue(int device, const sycl::queue & q) {
+    if (device < 0 || device >= GGML_SYCL_MAX_DEVICES) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_context_queues_mutex);
+    auto & queues = g_context_queues[device];
+    queues.erase(std::remove(queues.begin(), queues.end(), q), queues.end());
+}
+
+void ggml_sycl_wait_device_queues(int device) {
+    dpct::dev_mgr::instance().get_device(device).queues_wait_and_throw();
+    std::vector<sycl::queue> snapshot;
+    if (device >= 0 && device < GGML_SYCL_MAX_DEVICES) {
+        std::lock_guard<std::mutex> lock(g_context_queues_mutex);
+        snapshot = g_context_queues[device];
+    }
+    for (auto & q : snapshot) {
+#ifdef GGML_SYCL_GRAPH
+        if (q.ext_oneapi_get_state() == syclexp::queue_state::recording) {
+            continue;
+        }
+#endif
+        q.wait_and_throw();
+    }
+}
 
 thread_local int g_sycl_current_device_id = -1;
 

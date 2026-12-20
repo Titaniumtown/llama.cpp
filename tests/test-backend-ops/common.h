@@ -410,6 +410,7 @@ struct test_case {
         return {};
     }
     virtual bool use_weight_context() { return false; }
+    virtual bool use_split_weights() { return false; }
 
     ggml_cgraph * gf = nullptr;
     ggml_cgraph * gb = nullptr;

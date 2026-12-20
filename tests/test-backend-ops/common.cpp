@@ -1290,7 +1290,8 @@ test_status_t test_case::eval(ggml_backend_t backend1,
         /* .mem_base = */ NULL,
         /* .no_alloc = */ true,
     };
-    const bool use_weights = use_weight_context();
+    const bool use_split   = use_split_weights();
+    const bool use_weights = use_weight_context() || use_split;
 
     ggml_context_ptr ctx(ggml_init(params));
     GGML_ASSERT(ctx);
@@ -1301,7 +1302,7 @@ test_status_t test_case::eval(ggml_backend_t backend1,
 
     // pre-graph sentinel
     add_sentinel(ctx.get());
-    if (ctx_weights) {
+    if (ctx_weights && !use_split) {
         add_sentinel(ctx_weights.get());
     }
 
@@ -1312,6 +1313,30 @@ test_status_t test_case::eval(ggml_backend_t backend1,
     if (!matches_filter(out, op_names_filter)) {
         //printf("  %s: skipping\n", op_desc(out).c_str());
         return test_status_t::SKIPPED;
+    }
+
+    size_t n_split_devs = 0;
+    int split_main_dev = 0;
+    ggml_backend_split_buffer_type_t split_buft_fn = nullptr;
+    if (use_split) {
+        ggml_backend_dev_t dev1 = ggml_backend_get_device(backend1);
+        ggml_backend_reg_t reg1 = dev1 ? ggml_backend_dev_backend_reg(dev1) : nullptr;
+        n_split_devs  = reg1 ? ggml_backend_reg_dev_count(reg1) : 0;
+        split_buft_fn = reg1 ? (ggml_backend_split_buffer_type_t) ggml_backend_reg_get_proc_address(
+                                   reg1, "ggml_backend_split_buffer_type")
+                             : nullptr;
+        for (size_t di = 0; di < n_split_devs; ++di) {
+            if (ggml_backend_reg_dev_get(reg1, di) == dev1) {
+                split_main_dev = (int) di;
+                break;
+            }
+        }
+        if (n_split_devs < 2 || split_buft_fn == nullptr) {
+            test_result result(ggml_backend_name(backend1), current_op_name, vars(), "test",
+                               false, false, "not supported");
+            print_test_result_locked(output_printer, result);
+            return test_status_t::NOT_SUPPORTED;
+        }
     }
 
     // check if the backends support the ops
@@ -1341,13 +1366,26 @@ test_status_t test_case::eval(ggml_backend_t backend1,
 
     // post-graph sentinel
     add_sentinel(ctx.get());
-    if (ctx_weights) {
+    if (ctx_weights && !use_split) {
         add_sentinel(ctx_weights.get());
     }
 
     ggml_backend_buffer_ptr buf_weights(nullptr);
     if (ctx_weights) {
-        buf_weights.reset(ggml_backend_alloc_ctx_tensors(ctx_weights.get(), backend1));
+        if (use_split) {
+            std::vector<float> tensor_split(std::max<size_t>(n_split_devs, 64), 0.0f);
+            for (size_t di = 0; di < n_split_devs; ++di) {
+                tensor_split[di] = 1.0f;
+            }
+            ggml_backend_buffer_type_t split_buft = split_buft_fn(split_main_dev, tensor_split.data());
+            if (split_buft == nullptr) {
+                printf("failed to acquire split buffer type [%s] ", ggml_backend_name(backend1));
+                return test_status_t::FAIL;
+            }
+            buf_weights.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_weights.get(), split_buft));
+        } else {
+            buf_weights.reset(ggml_backend_alloc_ctx_tensors(ctx_weights.get(), backend1));
+        }
         if (buf_weights == NULL) {
             printf("failed to allocate weight tensors [%s] ", ggml_backend_name(backend1));
             return test_status_t::FAIL;
@@ -1660,7 +1698,8 @@ bool test_case::eval_perf(ggml_backend_t backend, const char * op_names_filter, 
         /* .mem_base = */ NULL,
         /* .no_alloc = */ true,
     };
-    const bool use_weights = use_weight_context();
+    const bool use_split   = use_split_weights();
+    const bool use_weights = use_weight_context() || use_split;
 
     ggml_context_ptr ctx(ggml_init(params)); // smart ptr
     GGML_ASSERT(ctx);
@@ -1672,6 +1711,30 @@ bool test_case::eval_perf(ggml_backend_t backend, const char * op_names_filter, 
     if (!matches_filter(out, op_names_filter)) {
         //printf("  %s: skipping\n", op_desc(out).c_str());
         return true;
+    }
+
+    size_t n_split_devs = 0;
+    int split_main_dev = 0;
+    ggml_backend_split_buffer_type_t split_buft_fn = nullptr;
+    if (use_split) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        n_split_devs  = reg ? ggml_backend_reg_dev_count(reg) : 0;
+        split_buft_fn = reg ? (ggml_backend_split_buffer_type_t) ggml_backend_reg_get_proc_address(
+                                  reg, "ggml_backend_split_buffer_type")
+                            : nullptr;
+        for (size_t di = 0; di < n_split_devs; ++di) {
+            if (ggml_backend_reg_dev_get(reg, di) == dev) {
+                split_main_dev = (int) di;
+                break;
+            }
+        }
+        if (n_split_devs < 2 || split_buft_fn == nullptr) {
+            test_result result(ggml_backend_name(backend), current_op_name, vars(), "perf", false, false,
+                               "not supported");
+            output_printer->print_test_result(result);
+            return true;
+        }
     }
 
     if (!ggml_backend_supports_op(backend, out)) {
@@ -1686,7 +1749,20 @@ bool test_case::eval_perf(ggml_backend_t backend, const char * op_names_filter, 
 
     ggml_backend_buffer_ptr buf_weights(nullptr);
     if (ctx_weights) {
-        buf_weights.reset(ggml_backend_alloc_ctx_tensors(ctx_weights.get(), backend));
+        if (use_split) {
+            std::vector<float> tensor_split(std::max<size_t>(n_split_devs, 64), 0.0f);
+            for (size_t di = 0; di < n_split_devs; ++di) {
+                tensor_split[di] = 1.0f;
+            }
+            ggml_backend_buffer_type_t split_buft = split_buft_fn(split_main_dev, tensor_split.data());
+            if (split_buft == nullptr) {
+                printf("failed to acquire split buffer type\n");
+                return false;
+            }
+            buf_weights.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_weights.get(), split_buft));
+        } else {
+            buf_weights.reset(ggml_backend_alloc_ctx_tensors(ctx_weights.get(), backend));
+        }
         if (buf_weights == NULL) {
             printf("failed to allocate weight tensors\n");
             return false;
@@ -1823,6 +1899,15 @@ bool test_case::eval_support(ggml_backend_t backend, const char * op_names_filte
     }
 
     bool supported = ggml_backend_supports_op(backend, out);
+    if (supported && use_split_weights()) {
+        ggml_backend_dev_t dev1 = ggml_backend_get_device(backend);
+        ggml_backend_reg_t reg1 = dev1 ? ggml_backend_dev_backend_reg(dev1) : nullptr;
+        const size_t n_devs = reg1 ? ggml_backend_reg_dev_count(reg1) : 0;
+        auto split_fn = reg1 ? (ggml_backend_split_buffer_type_t) ggml_backend_reg_get_proc_address(
+                                   reg1, "ggml_backend_split_buffer_type")
+                             : nullptr;
+        supported = n_devs >= 2 && split_fn != nullptr;
+    }
 
     std::string device_desc = ggml_backend_dev_description(ggml_backend_get_device(backend));
     std::string backend_reg_name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)));

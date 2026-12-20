@@ -11,8 +11,8 @@ struct mrope_sections {
     int v[4];
 };
 
-static float rope_yarn_ramp(const float low, const float high, const int i0) {
-    const float y = (i0 / 2 - low) / sycl::max(0.001f, high - low);
+static float rope_yarn_ramp(const float low, const float high, const int64_t i0) {
+    const float y = ((i0 >> 1) - low) / sycl::max(0.001f, high - low);
     return 1.0f - sycl::min(1.0f, sycl::max(0.0f, y));
 }
 
@@ -38,34 +38,36 @@ static void rope_yarn(const float theta_extrap, const float freq_scale,
 }
 
 template <bool forward, bool has_ff, typename T, typename D>
-static void rope_norm(const T *x, D *dst, const int ne00, const int ne01,
-                      const int ne02, const int s01, const int s02,
-                      const int s03, const int s1, const int s2, const int s3,
+static void rope_norm(const T *x, D *dst, const int64_t ne00, const int64_t ne01,
+                      const int64_t ne02, const int64_t s01, const int64_t s02,
+                      const int64_t s03, const int64_t s1, const int64_t s2, const int64_t s3,
                       const int n_dims, const int n_offs, const int32_t *pos,
                       const float freq_scale, const float ext_factor,
                       const float attn_factor, const rope_corr_dims corr_dims,
                       const float theta_scale, const float *freq_factors,
-                      const int64_t *row_indices, const int set_rows_stride) {
+                      const int64_t *row_indices, const int64_t set_rows_stride) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
-    const int i0 = 2 * (item_ct1.get_local_range(1) * item_ct1.get_group(1) +
-                        item_ct1.get_local_id(1));
+    const int64_t i0 = 2 * ((int64_t) item_ct1.get_local_range(1) * item_ct1.get_group(1) +
+                            (int64_t) item_ct1.get_local_id(1));
 
     if (i0 >= ne00) {
         return;
     }
 
-    const int row_dst = item_ct1.get_local_range(2) * item_ct1.get_group(2) +
-                        item_ct1.get_local_id(2);
+    const uint32_t row_dst = (uint32_t) (item_ct1.get_local_range(2) * item_ct1.get_group(2) +
+                                         item_ct1.get_local_id(2));
+    const uint32_t n01 = (uint32_t) ne01;
+    const uint32_t n02 = (uint32_t) ne02;
 
-    const uint32_t i3 = row_dst / (ne01 * ne02);
-    const uint32_t i2 = (row_dst - i3 * ne01 * ne02) / ne01;
-    const uint32_t i1 = row_dst - i3 * ne01 * ne02 - i2 * ne01;
+    const uint32_t i3 = row_dst / (n01 * n02);
+    const uint32_t i2 = (row_dst - i3 * n01 * n02) / n01;
+    const uint32_t i1 = row_dst - i3 * n01 * n02 - i2 * n01;
 
-    int idst = i0 + i1 * s1 + i2 * s2 + i3 * s3;
-    const int ix = i0 + i1 * s01 + i2 * s02 + i3 * s03;
+    int64_t idst = i0 + (int64_t) i1 * s1 + (int64_t) i2 * s2 + (int64_t) i3 * s3;
+    const int64_t ix = i0 + (int64_t) i1 * s01 + (int64_t) i2 * s02 + (int64_t) i3 * s03;
 
     if (set_rows_stride != 0) {
-        idst = i1 * s1 + i0;
+        idst = (int64_t) i1 * s1 + i0;
         idst += row_indices[i2] * set_rows_stride;
     }
 
@@ -103,34 +105,36 @@ static void rope_norm(const T *x, D *dst, const int ne00, const int ne01,
 }
 
 template <bool forward, bool has_ff, typename T, typename D>
-static void rope_neox(const T *x, D *dst, const int ne00, const int ne01,
-                      const int ne02, const int s01, const int s02,
-                      const int s03, const int s1, const int s2, const int s3,
+static void rope_neox(const T *x, D *dst, const int64_t ne00, const int64_t ne01,
+                      const int64_t ne02, const int64_t s01, const int64_t s02,
+                      const int64_t s03, const int64_t s1, const int64_t s2, const int64_t s3,
                       const int n_dims, const int n_offs, const int32_t *pos,
                       const float freq_scale, const float ext_factor,
                       const float attn_factor, const rope_corr_dims corr_dims,
                       const float theta_scale, const float *freq_factors,
-                      const int64_t *row_indices, const int set_rows_stride) {
+                      const int64_t *row_indices, const int64_t set_rows_stride) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
-    const int i0 = 2 * (item_ct1.get_local_range(1) * item_ct1.get_group(1) +
-                        item_ct1.get_local_id(1));
+    const int64_t i0 = 2 * ((int64_t) item_ct1.get_local_range(1) * item_ct1.get_group(1) +
+                            (int64_t) item_ct1.get_local_id(1));
 
     if (i0 >= ne00) {
         return;
     }
 
-    const int row_dst = item_ct1.get_local_range(2) * item_ct1.get_group(2) +
-                        item_ct1.get_local_id(2);
+    const uint32_t row_dst = (uint32_t) (item_ct1.get_local_range(2) * item_ct1.get_group(2) +
+                                         item_ct1.get_local_id(2));
+    const uint32_t n01 = (uint32_t) ne01;
+    const uint32_t n02 = (uint32_t) ne02;
 
-    const uint32_t i3 = row_dst / (ne01 * ne02);
-    const uint32_t i2 = (row_dst - i3 * ne01 * ne02) / ne01;
-    const uint32_t i1 = row_dst - i3 * ne01 * ne02 - i2 * ne01;
+    const uint32_t i3 = row_dst / (n01 * n02);
+    const uint32_t i2 = (row_dst - i3 * n01 * n02) / n01;
+    const uint32_t i1 = row_dst - i3 * n01 * n02 - i2 * n01;
 
-    int idst = i0 / 2 + i1 * s1 + i2 * s2 + i3 * s3;
-    const int ix = i0 / 2 + i1 * s01 + i2 * s02 + i3 * s03;
+    int64_t idst = i0 / 2 + (int64_t) i1 * s1 + (int64_t) i2 * s2 + (int64_t) i3 * s3;
+    const int64_t ix = i0 / 2 + (int64_t) i1 * s01 + (int64_t) i2 * s02 + (int64_t) i3 * s03;
 
     if (set_rows_stride != 0) {
-        idst = i1 * s1 + i0 / 2;
+        idst = (int64_t) i1 * s1 + i0 / 2;
         idst += row_indices[i2] * set_rows_stride;
     }
 
@@ -162,38 +166,40 @@ static void rope_neox(const T *x, D *dst, const int ne00, const int ne01,
 }
 
 template <bool forward, bool has_ff, typename T, typename D>
-static void rope_multi(const T *x, D *dst, const int ne00, const int ne01,
-                       const int ne02, const int s01, const int s02,
-                       const int s03, const int s1, const int s2, const int s3,
+static void rope_multi(const T *x, D *dst, const int64_t ne00, const int64_t ne01,
+                       const int64_t ne02, const int64_t s01, const int64_t s02,
+                       const int64_t s03, const int64_t s1, const int64_t s2, const int64_t s3,
                        const int n_dims, const int n_offs, const int32_t *pos,
                        const float freq_scale, const float ext_factor,
                        const float attn_factor, const rope_corr_dims corr_dims,
                        const float theta_scale, const float *freq_factors,
                        const mrope_sections sections, const bool is_imrope,
-                       const int64_t *row_indices, const int set_rows_stride) {
+                       const int64_t *row_indices, const int64_t set_rows_stride) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
-    const int i0 = 2 * (item_ct1.get_local_range(1) * item_ct1.get_group(1) +
-                        item_ct1.get_local_id(1));
+    const int64_t i0 = 2 * ((int64_t) item_ct1.get_local_range(1) * item_ct1.get_group(1) +
+                            (int64_t) item_ct1.get_local_id(1));
 
     if (i0 >= ne00) {
         return;
     }
 
-    const int row_dst = item_ct1.get_local_range(2) * item_ct1.get_group(2) +
-                        item_ct1.get_local_id(2);
+    const uint32_t row_dst = (uint32_t) (item_ct1.get_local_range(2) * item_ct1.get_group(2) +
+                                         item_ct1.get_local_id(2));
+    const uint32_t n01 = (uint32_t) ne01;
+    const uint32_t n02 = (uint32_t) ne02;
 
-    const uint32_t i3 = row_dst / (ne01 * ne02);
-    const uint32_t i2 = (row_dst - i3 * ne01 * ne02) / ne01;
-    const uint32_t i1 = row_dst - i3 * ne01 * ne02 - i2 * ne01;
+    const uint32_t i3 = row_dst / (n01 * n02);
+    const uint32_t i2 = (row_dst - i3 * n01 * n02) / n01;
+    const uint32_t i1 = row_dst - i3 * n01 * n02 - i2 * n01;
 
-    int idst = i0 / 2 + i1 * s1 + i2 * s2 + i3 * s3;
-    const int ix = i0 / 2 + i1 * s01 + i2 * s02 + i3 * s03;
+    int64_t idst = i0 / 2 + (int64_t) i1 * s1 + (int64_t) i2 * s2 + (int64_t) i3 * s3;
+    const int64_t ix = i0 / 2 + (int64_t) i1 * s01 + (int64_t) i2 * s02 + (int64_t) i3 * s03;
 
     // Same fused set_rows write rope_norm/rope_neox carry: when the following
     // SET_ROWS has been folded in, the destination row is chosen by the index
     // vector instead of by this node's own strides.
     if (set_rows_stride != 0) {
-        idst = i1 * s1 + i0 / 2;
+        idst = (int64_t) i1 * s1 + i0 / 2;
         idst += row_indices[i2] * set_rows_stride;
     }
 
@@ -251,35 +257,38 @@ static void rope_multi(const T *x, D *dst, const int ne00, const int ne01,
 }
 
 template <bool forward, bool has_ff, typename T>
-static void rope_vision(const T *x, T *dst, const int ne00, const int ne01,
-                        const int ne02, const int s01, const int s02,
-                        const int s03, const int s1, const int s2, const int s3,
+static void rope_vision(const T *x, T *dst, const int64_t ne00, const int64_t ne01,
+                        const int64_t ne02, const int64_t s01, const int64_t s02,
+                        const int64_t s03, const int64_t s1, const int64_t s2, const int64_t s3,
                         const int n_dims, const int32_t *pos,
                         const float freq_scale, const float ext_factor,
                         const float attn_factor, const rope_corr_dims corr_dims,
                         const float theta_scale, const float *freq_factors,
                         const mrope_sections sections) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
-    const int i0 = 2 * (item_ct1.get_local_range(1) * item_ct1.get_group(1) +
-                        item_ct1.get_local_id(1));
+    const int64_t i0 = 2 * ((int64_t) item_ct1.get_local_range(1) * item_ct1.get_group(1) +
+                            (int64_t) item_ct1.get_local_id(1));
 
     if (i0 >= ne00) {
         return;
     }
 
-    const int row_dst = item_ct1.get_local_range(2) * item_ct1.get_group(2) +
-                        item_ct1.get_local_id(2);
+    const uint32_t row_dst = (uint32_t) (item_ct1.get_local_range(2) * item_ct1.get_group(2) +
+                                         item_ct1.get_local_id(2));
+    const uint32_t n01 = (uint32_t) ne01;
+    const uint32_t n02 = (uint32_t) ne02;
 
-    const uint32_t i3 = row_dst / (ne01 * ne02);
-    const uint32_t i2 = (row_dst - i3 * ne01 * ne02) / ne01;
-    const uint32_t i1 = row_dst - i3 * ne01 * ne02 - i2 * ne01;
+    const uint32_t i3 = row_dst / (n01 * n02);
+    const uint32_t i2 = (row_dst - i3 * n01 * n02) / n01;
+    const uint32_t i1 = row_dst - i3 * n01 * n02 - i2 * n01;
 
-    int idst = i0 / 2 + i1 * s1 + i2 * s2 + i3 * s3;
-    const int ix = i0 / 2 + i1 * s01 + i2 * s02 + i3 * s03;
+    int64_t idst = i0 / 2 + (int64_t) i1 * s1 + (int64_t) i2 * s2 + (int64_t) i3 * s3;
+    const int64_t ix = i0 / 2 + (int64_t) i1 * s01 + (int64_t) i2 * s02 + (int64_t) i3 * s03;
 
+    const int iw = (int) i0;
     const int sect_dims = sections.v[0] + sections.v[1];
     const int sec_w = sections.v[1] + sections.v[0];
-    const int sector = (i0 / 2) % sect_dims;
+    const int sector = (iw / 2) % sect_dims;
 
     float theta_base = 0.0;
     if (sector < sections.v[0]) {
@@ -307,19 +316,21 @@ static void rope_vision(const T *x, T *dst, const int ne00, const int ne01,
 
 template <bool forward, typename T, typename D>
 static void
-rope_norm_sycl(const T *x, D *dst, const int ne00, const int ne01,
-               const int ne02, const int s01, const int s02, const int s03,
-               const int s1, const int s2, const int s3, const int n_dims,
-               const int n_offs, const int nr, const int32_t *pos, const float freq_scale,
+rope_norm_sycl(const T *x, D *dst, const int64_t ne00, const int64_t ne01,
+               const int64_t ne02, const int64_t s01, const int64_t s02, const int64_t s03,
+               const int64_t s1, const int64_t s2, const int64_t s3, const int n_dims,
+               const int n_offs, const int64_t nr, const int32_t *pos, const float freq_scale,
                const float freq_base, const float ext_factor,
                const float attn_factor, const rope_corr_dims corr_dims,
                const float *freq_factors, const int64_t *row_indices,
-               const int set_rows_stride, dpct::queue_ptr stream) {
+               const int64_t set_rows_stride, dpct::queue_ptr stream) {
     GGML_ASSERT(ne00 % 2 == 0);
+    GGML_ASSERT(ne00 <= INT32_MAX);
+    GGML_ASSERT(nr <= UINT32_MAX);
     const dpct::dim3 block_dims(1, SYCL_ROPE_BLOCK_SIZE, 1);
-    const int n_blocks_x =
+    const int64_t n_blocks_x =
         (ne00 + 2 * SYCL_ROPE_BLOCK_SIZE - 1) / (2 * SYCL_ROPE_BLOCK_SIZE);
-    const dpct::dim3 block_nums(nr, n_blocks_x, 1);
+    const dpct::dim3 block_nums((unsigned int) nr, (unsigned int) n_blocks_x, 1);
 
     const float theta_scale = powf(freq_base, -2.0f / n_dims);
 
@@ -348,19 +359,21 @@ rope_norm_sycl(const T *x, D *dst, const int ne00, const int ne01,
 
 template <bool forward, typename T, typename D>
 static void
-rope_neox_sycl(const T *x, D *dst, const int ne00, const int ne01,
-               const int ne02, const int s01, const int s02, const int s03,
-               const int s1, const int s2, const int s3, const int n_dims,
-               const int n_offs, const int nr, const int32_t *pos, const float freq_scale,
+rope_neox_sycl(const T *x, D *dst, const int64_t ne00, const int64_t ne01,
+               const int64_t ne02, const int64_t s01, const int64_t s02, const int64_t s03,
+               const int64_t s1, const int64_t s2, const int64_t s3, const int n_dims,
+               const int n_offs, const int64_t nr, const int32_t *pos, const float freq_scale,
                const float freq_base, const float ext_factor,
                const float attn_factor, const rope_corr_dims corr_dims,
                const float *freq_factors, const int64_t *row_indices,
-               const int set_rows_stride, dpct::queue_ptr stream) {
+               const int64_t set_rows_stride, dpct::queue_ptr stream) {
     GGML_ASSERT(ne00 % 2 == 0);
+    GGML_ASSERT(ne00 <= INT32_MAX);
+    GGML_ASSERT(nr <= UINT32_MAX);
     const dpct::dim3 block_dims(1, SYCL_ROPE_BLOCK_SIZE, 1);
-    const int n_blocks_x =
+    const int64_t n_blocks_x =
         (ne00 + 2 * SYCL_ROPE_BLOCK_SIZE - 1) / (2 * SYCL_ROPE_BLOCK_SIZE);
-    const dpct::dim3 block_nums(nr, n_blocks_x, 1);
+    const dpct::dim3 block_nums((unsigned int) nr, (unsigned int) n_blocks_x, 1);
 
     const float theta_scale = powf(freq_base, -2.0f / n_dims);
 
@@ -389,20 +402,22 @@ rope_neox_sycl(const T *x, D *dst, const int ne00, const int ne01,
 
 template <bool forward, typename T, typename D>
 static void
-rope_multi_sycl(const T *x, D *dst, const int ne00, const int ne01,
-                const int ne02, const int s01, const int s02, const int s03,
-                const int s1, const int s2, const int s3, const int n_dims,
-                const int n_offs, const int nr, const int32_t *pos, const float freq_scale,
+rope_multi_sycl(const T *x, D *dst, const int64_t ne00, const int64_t ne01,
+                const int64_t ne02, const int64_t s01, const int64_t s02, const int64_t s03,
+                const int64_t s1, const int64_t s2, const int64_t s3, const int n_dims,
+                const int n_offs, const int64_t nr, const int32_t *pos, const float freq_scale,
                 const float freq_base, const float ext_factor,
                 const float attn_factor, const rope_corr_dims corr_dims,
                 const float *freq_factors, const mrope_sections sections,
                 const bool is_imrope, const int64_t *row_indices,
-                const int set_rows_stride, dpct::queue_ptr stream) {
+                const int64_t set_rows_stride, dpct::queue_ptr stream) {
     GGML_ASSERT(ne00 % 2 == 0);
+    GGML_ASSERT(ne00 <= INT32_MAX);
+    GGML_ASSERT(nr <= UINT32_MAX);
     const dpct::dim3 block_dims(1, SYCL_ROPE_BLOCK_SIZE, 1);
-    const int n_blocks_x =
+    const int64_t n_blocks_x =
         (ne00 + 2 * SYCL_ROPE_BLOCK_SIZE - 1) / (2 * SYCL_ROPE_BLOCK_SIZE);
-    const dpct::dim3 block_nums(nr, n_blocks_x, 1);
+    const dpct::dim3 block_nums((unsigned int) nr, (unsigned int) n_blocks_x, 1);
 
     const float theta_scale = powf(freq_base, -2.0f / n_dims);
 
@@ -433,19 +448,21 @@ rope_multi_sycl(const T *x, D *dst, const int ne00, const int ne01,
 
 template <bool forward, typename T>
 static void
-rope_vision_sycl(const T *x, T *dst, const int ne00, const int ne01,
-                 const int ne02, const int s01, const int s02, const int s03,
-                 const int s1, const int s2, const int s3, const int n_dims,
-                 const int nr, const int32_t *pos, const float freq_scale,
+rope_vision_sycl(const T *x, T *dst, const int64_t ne00, const int64_t ne01,
+                 const int64_t ne02, const int64_t s01, const int64_t s02, const int64_t s03,
+                 const int64_t s1, const int64_t s2, const int64_t s3, const int n_dims,
+                 const int64_t nr, const int32_t *pos, const float freq_scale,
                  const float freq_base, const float ext_factor,
                  const float attn_factor, const rope_corr_dims corr_dims,
                  const float *freq_factors, const mrope_sections sections,
                  dpct::queue_ptr stream) {
     GGML_ASSERT(ne00 % 2 == 0);
+    GGML_ASSERT(ne00 <= INT32_MAX);
+    GGML_ASSERT(nr <= UINT32_MAX);
     const dpct::dim3 block_dims(1, SYCL_ROPE_BLOCK_SIZE, 1);
-    const int n_blocks_x =
+    const int64_t n_blocks_x =
         (ne00 + 2 * SYCL_ROPE_BLOCK_SIZE - 1) / (2 * SYCL_ROPE_BLOCK_SIZE);
-    const dpct::dim3 block_nums(nr, n_blocks_x, 1);
+    const dpct::dim3 block_nums((unsigned int) nr, (unsigned int) n_blocks_x, 1);
 
     const float theta_scale = powf(freq_base, -2.0f / n_dims);
 
@@ -485,14 +502,14 @@ void ggml_sycl_op_rope_impl(ggml_backend_sycl_context &ctx, ggml_tensor *dst,
     void *dst_d = dst->data;
     const int64_t *row_indices = nullptr;
     ggml_type dst_type = dst->type;
-    int set_rows_stride = 0;
+    int64_t set_rows_stride = 0;
 
     if (set_rows != nullptr) {
         GGML_ASSERT(forward);
         dst_d = set_rows->data;
         row_indices = (const int64_t *)set_rows->src[1]->data;
         dst_type = set_rows->type;
-        set_rows_stride = set_rows->nb[1] / ggml_type_size(set_rows->type);
+        set_rows_stride = (int64_t) (set_rows->nb[1] / ggml_type_size(set_rows->type));
     }
     dpct::queue_ptr stream = ctx.stream();
 
@@ -506,13 +523,13 @@ void ggml_sycl_op_rope_impl(ggml_backend_sycl_context &ctx, ggml_tensor *dst,
     const int64_t ne02 = src0->ne[2]; // num heads
     const int64_t nr = ggml_nrows(src0);
 
-    const size_t s01 = src0->nb[1] / ggml_type_size(src0->type);
-    const size_t s02 = src0->nb[2] / ggml_type_size(src0->type);
-    const size_t s03 = src0->nb[3] / ggml_type_size(src0->type);
+    const int64_t s01 = (int64_t) (src0->nb[1] / ggml_type_size(src0->type));
+    const int64_t s02 = (int64_t) (src0->nb[2] / ggml_type_size(src0->type));
+    const int64_t s03 = (int64_t) (src0->nb[3] / ggml_type_size(src0->type));
 
-    const size_t s1 = dst->nb[1] / ggml_type_size(dst->type);
-    const size_t s2 = dst->nb[2] / ggml_type_size(dst->type);
-    const size_t s3 = dst->nb[3] / ggml_type_size(dst->type);
+    const int64_t s1 = (int64_t) (dst->nb[1] / ggml_type_size(dst->type));
+    const int64_t s2 = (int64_t) (dst->nb[2] / ggml_type_size(dst->type));
+    const int64_t s3 = (int64_t) (dst->nb[3] / ggml_type_size(dst->type));
 
     const int n_dims = ((int32_t *)dst->op_params)[1];
     const int mode = ((int32_t *)dst->op_params)[2];

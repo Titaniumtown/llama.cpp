@@ -4496,10 +4496,23 @@ inline void ggml_sycl_op_mean(ggml_backend_sycl_context & ctx, ggml_tensor * dst
 }
 
 
+static bool ggml_sycl_argsort_supported(const ggml_tensor * dst) {
+    if (dst == nullptr || dst->src[0] == nullptr) {
+        return false;
+    }
+    const ggml_tensor * src0  = dst->src[0];
+    const enum ggml_sort_order order = (enum ggml_sort_order) dst->op_params[0];
+    return src0->type == GGML_TYPE_F32 &&
+           dst->type == GGML_TYPE_I32 &&
+           ggml_is_contiguous(src0) &&
+           ggml_is_contiguous(dst) &&
+           src0->ne[0] > 0 &&
+           src0->ne[0] <= (1 << 30) &&
+           (order == GGML_SORT_ORDER_ASC || order == GGML_SORT_ORDER_DESC);
+}
+
 inline void ggml_sycl_op_argsort(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
-    GGML_ASSERT(ggml_is_contiguous(dst->src[0]));
-    GGML_ASSERT(dst->src[0]->type == GGML_TYPE_F32);
-    GGML_ASSERT(dst->type == GGML_TYPE_I32);
+    GGML_ASSERT(ggml_sycl_argsort_supported(dst));
     dpct::queue_ptr main_stream = ctx.stream();
     SYCL_CHECK(ggml_sycl_set_device(ctx.device));
     const float * src0_dd = static_cast<const float *>(dst->src[0]->data);
@@ -12346,11 +12359,8 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
                  (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16) &&
                  op->src[1]->type == GGML_TYPE_I32 &&
                  op->ne[2] == 1 && op->ne[3] == 1;
-         case GGML_OP_SET:
-               return (op->type == GGML_TYPE_F32) &&
-                      (op->src[0] && op->src[1]) &&
-                      (op->src[0]->type == GGML_TYPE_F32) &&
-                      (op->src[1]->type == GGML_TYPE_F32);
+        case GGML_OP_SET:
+            return ggml_sycl_set_supported(op);
 
         case GGML_OP_SET_ROWS:
             return ggml_sycl_set_rows_supported(op);
@@ -12394,8 +12404,9 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
         case GGML_OP_PERMUTE:
         case GGML_OP_TRANSPOSE:
         case GGML_OP_ADD_ID:
-        case GGML_OP_COUNT_EQUAL:
             return true;
+        case GGML_OP_COUNT_EQUAL:
+            return ggml_sycl_count_equal_supported(op);
         case GGML_OP_ADD:
         case GGML_OP_SUB:
         case GGML_OP_MUL:
@@ -12476,7 +12487,7 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
         case GGML_OP_MEAN:
             return ggml_is_contiguous(op->src[0]);
         case GGML_OP_ARGSORT:
-            return true;
+            return ggml_sycl_argsort_supported(op);
         case GGML_OP_TOP_K: {
             const ggml_tensor * src0 = op->src[0];
             const int k = op->ne[0];
@@ -12545,8 +12556,9 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
         case GGML_OP_FILL:
             return op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16;
         case GGML_OP_CUMSUM:
-        case GGML_OP_DIAG:
             return op->src[0]->type == GGML_TYPE_F32;
+        case GGML_OP_DIAG:
+            return ggml_sycl_diag_supported(op);
         case GGML_OP_CROSS_ENTROPY_LOSS:
         case GGML_OP_CROSS_ENTROPY_LOSS_BACK:
             return true;

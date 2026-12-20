@@ -31,15 +31,37 @@ inline void set_f32(const float* src, float* dst,
         src[i0 + i1*src_nb[0] + i2*src_nb[1] + i3*src_nb[2]];
 }
 
+bool ggml_sycl_set_supported(const ggml_tensor * dst) {
+    if (dst == nullptr || dst->src[0] == nullptr || dst->src[1] == nullptr) {
+        return false;
+    }
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    if (dst->type != GGML_TYPE_F32 || src0->type != GGML_TYPE_F32 || src1->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (!ggml_are_same_shape(src0, dst) || !ggml_is_contiguous(src0) || !ggml_is_contiguous(dst)) {
+        return false;
+    }
+    if (src1->nb[0] != sizeof(float) ||
+        src1->nb[1] % sizeof(float) != 0 ||
+        src1->nb[2] % sizeof(float) != 0 ||
+        src1->nb[3] % sizeof(float) != 0) {
+        return false;
+    }
+    const int32_t * opts = (const int32_t *) dst->op_params;
+    return opts[0] % (int32_t) sizeof(float) == 0 &&
+           opts[1] % (int32_t) sizeof(float) == 0 &&
+           opts[2] % (int32_t) sizeof(float) == 0 &&
+           opts[3] >= 0 &&
+           opts[3] % (int32_t) sizeof(float) == 0;
+}
+
 // Main function: prepare GPU queue and launch parallel_for
 void ggml_sycl_op_set(ggml_backend_sycl_context& ctx, ggml_tensor* dst) {
+    GGML_ASSERT(ggml_sycl_set_supported(dst));
     const ggml_tensor* src0 = dst->src[0];
     const ggml_tensor* src1 = dst->src[1];
-
-    // Ensure shapes and types are compatible
-    GGML_ASSERT(ggml_are_same_shape(src0, dst));
-    GGML_ASSERT(ggml_is_contiguous(dst) && ggml_is_contiguous(src0));
-    GGML_ASSERT(dst->type == src0->type && src0->type == src1->type && dst->type == GGML_TYPE_F32);
 
     const int32_t* opts = (const int32_t*) dst->op_params;
     const int64_t nb[3]     = { (int64_t) opts[0] / (int64_t) sizeof(float),

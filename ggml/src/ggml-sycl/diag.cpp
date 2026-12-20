@@ -31,12 +31,21 @@ static void diag_kernel(T * __restrict__ dst, const T * __restrict__ src,
     (void)ne3;
 }
 
-inline void ggml_sycl_op_diag(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+bool ggml_sycl_diag_supported(const ggml_tensor * dst) {
+    if (dst == nullptr || dst->src[0] == nullptr) {
+        return false;
+    }
     const ggml_tensor * src0 = dst->src[0];
+    return src0->type == GGML_TYPE_F32 &&
+           dst->type == GGML_TYPE_F32 &&
+           ggml_is_contiguous(src0) &&
+           ggml_is_contiguous(dst) &&
+           src0->ne[1] == 1;
+}
 
-    GGML_ASSERT(ggml_is_contiguous(dst));
-    GGML_ASSERT(ggml_is_contiguous(src0));
-    GGML_ASSERT(src0->ne[1] == 1);
+inline void ggml_sycl_op_diag(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+    GGML_ASSERT(ggml_sycl_diag_supported(dst));
+    const ggml_tensor * src0 = dst->src[0];
 
     dpct::queue_ptr stream = ctx.stream();
     SYCL_CHECK(ggml_sycl_set_device(ctx.device));

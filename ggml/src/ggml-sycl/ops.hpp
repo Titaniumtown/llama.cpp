@@ -19,12 +19,14 @@ bool ggml_sycl_conv_transpose_2d_supported(const ggml_tensor * dst);
 void ggml_sycl_op_conv2d_transpose(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
 void ggml_sycl_op_conv_3d(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
 
+bool ggml_sycl_count_equal_supported(const ggml_tensor * dst);
 void ggml_sycl_count_equal(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
 
 void ggml_sycl_cross_entropy_loss(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
 void ggml_sycl_cross_entropy_loss_back(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
 
 void ggml_sycl_cumsum(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
+bool ggml_sycl_diag_supported(const ggml_tensor * dst);
 void ggml_sycl_diag(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
 
 void ggml_sycl_op_dsv4_hc_pre(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
@@ -85,6 +87,7 @@ void ggml_sycl_rope(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
 void ggml_sycl_rope_back(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
 void ggml_sycl_rope_fused(ggml_backend_sycl_context & ctx, ggml_tensor * dst, ggml_tensor * set_rows);
 
+bool ggml_sycl_set_supported(const ggml_tensor * dst);
 void ggml_sycl_op_set(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
 bool ggml_sycl_set_rows_supported(const ggml_tensor * dst);
 void ggml_sycl_op_set_rows(ggml_backend_sycl_context & ctx, ggml_tensor * dst);

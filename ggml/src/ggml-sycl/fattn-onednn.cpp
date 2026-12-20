@@ -7,6 +7,7 @@
 #include <string>
 #include <optional>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "fattn.hpp"          // ggml_sycl_flash_attn_ext_mkl (the causal build-failure fallback)
@@ -233,13 +234,48 @@ bool ggml_sycl_flash_attn_ext_onednn_supported(const ggml_tensor * dst, bool use
 
 #if GGML_SYCL_DNNL
 
-#include "dnnl.hpp"
+#include "dnnl-ctx.hpp"
 #include "dnnl_version.h"
-#include "dnnl_sycl.hpp"
 #include "oneapi/dnnl/dnnl_graph.hpp"   // graph API lives only under oneapi/dnnl/, not at the include root
 
 using namespace dnnl;
 using namespace dnnl::graph;
+
+struct sdpa_partition {
+    dnnl::graph::compiled_partition          cp;
+    std::vector<dnnl::graph::logical_tensor> ins;
+    dnnl::graph::logical_tensor              out;
+    size_t id_q = 0, id_k = 0, id_v = 0, id_scale = 0, id_mask = 0, id_kvlen = 0, id_qlen = 0, id_ninf = 0;
+    // implicit-causal offset scalars, owned here so the host pointers handed to
+    // tensor::make_scalar_tensor outlive the in-flight execute.
+    int32_t kvlen_val = 0, qlen_val = 0;
+    float   ninf_val  = -INFINITY;
+    dnnl::graph::logical_tensor lt_kvlen, lt_qlen, lt_ninf;   // original lts: partition ports drop the host_scalar property
+    bool   has_mask = false;
+    bool   unfused  = false;   // compiled without oneDNN's fused SDPA kernel
+    bool   ok = false;
+};
+
+struct ggml_sycl_sdpa_cache {
+    std::unordered_map<std::string, sdpa_partition> partitions;
+    // head sizes whose SDPA graph oneDNN compiled without its fused kernel
+    std::unordered_set<int64_t> unfused;
+};
+
+void ggml_sycl_sdpa_cache_deleter::operator()(ggml_sycl_sdpa_cache * p) const {
+    delete p;
+}
+
+void ggml_sycl_dnnl_ctx_deleter::operator()(ggml_sycl_dnnl_ctx * p) const {
+    delete p;
+}
+
+ggml_sycl_dnnl_ctx & ggml_backend_sycl_context::dnnl() {
+    if (!dnnl_ctx) {
+        dnnl_ctx.reset(new ggml_sycl_dnnl_ctx);
+    }
+    return *dnnl_ctx;
+}
 
 // strided src (f16 or f32) -> contiguous f16 [ne0,ne1,ne2,ne3] (ne0 innermost). nb* are BYTE strides.
 template <typename src_t>
@@ -504,8 +540,13 @@ static bool ggml_sycl_flash_attn_ext_onednn_run(ggml_backend_sycl_context & ctx,
     memcpy(&kq_scale, (const float *) dst->op_params + 0, sizeof(float));
 
     dpct::queue_ptr stream = ctx.stream();
-    dnnl::engine    eng    = ctx.engine_dnnl(stream);
-    dnnl::stream    strm   = ctx.stream_dnnl(stream);
+    auto & dnnl_ctx = ctx.dnnl();
+    if (!dnnl_ctx.sdpa_cache) {
+        dnnl_ctx.sdpa_cache.reset(new ggml_sycl_sdpa_cache);
+    }
+    auto & sdpa_cache = *dnnl_ctx.sdpa_cache;
+    dnnl::engine    eng    = dnnl_ctx.engine_dnnl(stream);
+    dnnl::stream    strm   = dnnl_ctx.stream_dnnl(stream);
 
     // Unfused, oneDNN keeps the scores (H*q*seq floats) in device memory, where the MKL kernel needs none.
     // MKL GEMM calls cannot be recorded into a SYCL graph, so a recording queue keeps the oneDNN partition.
@@ -514,7 +555,7 @@ static bool ggml_sycl_flash_attn_ext_onednn_run(ggml_backend_sycl_context & ctx,
         return ggml_sycl_flash_attn_ext_mkl_supported(dst) &&
                stream->ext_oneapi_get_state() != sycl::ext::oneapi::experimental::queue_state::recording;
     };
-    if (ctx.sdpa_unfused.count(d) && mkl_instead()) {
+    if (sdpa_cache.unfused.count(d) && mkl_instead()) {
         return false;
     }
 
@@ -703,10 +744,10 @@ static bool ggml_sycl_flash_attn_ext_onednn_run(ggml_backend_sycl_context & ctx,
              (long long) k_str[0], (long long) k_str[1], (long long) k_str[3],
              (long long) v_str[0], (long long) v_str[1], (long long) v_str[3],
              (int) causal, (long long) n_past);
-    auto it = ctx.sdpa_partitions.find(keyb);
-    if (it == ctx.sdpa_partitions.end()) {
-        it = ctx.sdpa_partitions.emplace(keyb, build_sdpa(eng, (int) H, (int) Hkv, (int) q, (int) seq, (int) d,
-                                                          has_mask && !causal, k_str, v_str, causal)).first;
+    auto it = sdpa_cache.partitions.find(keyb);
+    if (it == sdpa_cache.partitions.end()) {
+        it = sdpa_cache.partitions.emplace(keyb, build_sdpa(eng, (int) H, (int) Hkv, (int) q, (int) seq, (int) d,
+                                                             has_mask && !causal, k_str, v_str, causal)).first;
     }
     sdpa_partition & E = it->second;
     if (!E.ok) {
@@ -723,7 +764,7 @@ static bool ggml_sycl_flash_attn_ext_onednn_run(ggml_backend_sycl_context & ctx,
     if (E.unfused) {
         // a thin q (<= 16) has its own oneDNN configs, so only a prefill-width verdict speaks for the head size
         if (q > 16) {
-            ctx.sdpa_unfused.insert(d);
+            sdpa_cache.unfused.insert(d);
         }
         if (mkl_instead()) {
             return false;

@@ -17,9 +17,9 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <string>
-#include <unordered_set>
 #include <unordered_map>
 
 #include "base.hpp"
@@ -43,12 +43,6 @@ namespace syclexp = sycl::ext::oneapi::experimental;
 
 #if defined(__INTEL_LLVM_COMPILER)
     #define GGML_SYCL_DMMV_HAS_ESIMD
-#endif
-
-#if GGML_SYCL_DNNL
-#include "dnnl.hpp"
-#include "dnnl_sycl.hpp"
-#include "oneapi/dnnl/dnnl_graph.hpp"
 #endif
 
 #define GGML_COMMON_DECL_SYCL
@@ -544,19 +538,9 @@ static_assert(std::is_trivial<ggml_sycl_graph::node_properties>::value, "node_pr
 #endif
 
 #if GGML_SYCL_DNNL
-struct sdpa_partition {
-    dnnl::graph::compiled_partition          cp;
-    std::vector<dnnl::graph::logical_tensor> ins;
-    dnnl::graph::logical_tensor              out;
-    size_t id_q = 0, id_k = 0, id_v = 0, id_scale = 0, id_mask = 0, id_kvlen = 0, id_qlen = 0, id_ninf = 0;
-    // implicit-causal offset scalars, owned here so the host pointers handed to
-    // tensor::make_scalar_tensor outlive the in-flight execute.
-    int32_t kvlen_val = 0, qlen_val = 0;
-    float   ninf_val  = -INFINITY;
-    dnnl::graph::logical_tensor lt_kvlen, lt_qlen, lt_ninf;   // original lts: partition ports drop the host_scalar property
-    bool   has_mask = false;
-    bool   unfused  = false;   // compiled without oneDNN's fused SDPA kernel
-    bool   ok = false;
+struct ggml_sycl_dnnl_ctx;
+struct ggml_sycl_dnnl_ctx_deleter {
+    void operator()(ggml_sycl_dnnl_ctx * p) const;
 };
 #endif
 
@@ -774,53 +758,8 @@ struct ggml_backend_sycl_context {
     }
 
 #if GGML_SYCL_DNNL
-    dnnl::engine make_engine(sycl::queue* q) {
-        // Get the device associated with the queue
-        sycl::device dev = q->get_device();
-        // Get the context associated with the queue
-        sycl::context ctx = q->get_context();
-        const dnnl::engine eng = dnnl::sycl_interop::make_engine(dev, ctx);
-        return eng;
-    }
-
-    std::unordered_map<sycl::queue*, dnnl::stream> stream_map;
-    std::unordered_map<sycl::queue*, dnnl::engine> engine_map;
-    dnnl::stream stream_dnnl(int device, int _stream) {
-        auto q = stream(device, _stream);
-        return stream_dnnl(q);
-    }
-    dnnl::engine engine_dnnl(sycl::queue* qptr) {
-        auto it = engine_map.find(qptr);
-        if (it == engine_map.end()) {
-            auto eng = make_engine(qptr);
-            engine_map[qptr] = eng;
-            return eng;
-        }
-        else
-        {
-            return it->second;
-        }
-    }
-    dnnl::stream stream_dnnl(sycl::queue* qptr) {
-        auto it = stream_map.find(qptr);
-        if (it == stream_map.end()) {
-            auto eng = engine_dnnl(qptr);
-            auto stream = dnnl::sycl_interop::make_stream(eng, *qptr);
-            stream_map[qptr] = stream;
-            return stream;
-        }
-        else
-        {
-            return it->second;
-        }
-    }
-    dnnl::stream stream_dnnl() {
-        return stream_dnnl(device, 0);
-    }
-
-    std::unordered_map<std::string, sdpa_partition> sdpa_partitions;
-    // head sizes whose SDPA graph oneDNN compiled without its fused kernel
-    std::unordered_set<int64_t> sdpa_unfused;
+    std::unique_ptr<ggml_sycl_dnnl_ctx, ggml_sycl_dnnl_ctx_deleter> dnnl_ctx;
+    ggml_sycl_dnnl_ctx & dnnl();
 #endif
 
     // pool

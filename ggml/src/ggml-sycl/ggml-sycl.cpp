@@ -7333,7 +7333,7 @@ static bool ggml_sycl_mul_mat_glu_fused(ggml_backend_sycl_context & ctx, ggml_cg
 __dpct_inline__ static void k_copy_src1_to_contiguous(
     const char *__restrict__ src1_original, char *__restrict__ src1_contiguous,
     const mmid_row_mapping *__restrict__ row_mapping,
-    int64_t ne11, int64_t ne10, size_t nb11, size_t nb12,
+    int64_t ne11, int64_t ne10, size_t nb10, size_t nb11, size_t nb12,
     const sycl::nd_item<3> &item_ct1) {
     const int32_t src1_row = item_ct1.get_group(2);
 
@@ -7343,13 +7343,21 @@ __dpct_inline__ static void k_copy_src1_to_contiguous(
     const int64_t i11 = id % ne11;
     const int64_t i12 = iid1;
 
-    const float * src1_row_original = (const float *)(src1_original + i11*nb11 + i12*nb12);
-    float * src1_row_contiguous = (float *)(src1_contiguous + src1_row*nb11);
+    const char * src1_row_original = src1_original + i11 * nb11 + i12 * nb12;
+    float * src1_row_contiguous = (float *)(src1_contiguous + (size_t) src1_row * ne10 * sizeof(float));
 
+    if (nb10 == sizeof(float)) {
+        const float * src1_row_f32 = (const float *) src1_row_original;
 #pragma unroll
-    for (int i = item_ct1.get_local_id(2); i < ne10;
-         i += item_ct1.get_local_range(2)) {
-        src1_row_contiguous[i] = src1_row_original[i];
+        for (int i = item_ct1.get_local_id(2); i < ne10;
+             i += item_ct1.get_local_range(2)) {
+            src1_row_contiguous[i] = src1_row_f32[i];
+        }
+    } else {
+        for (int i = item_ct1.get_local_id(2); i < ne10;
+             i += item_ct1.get_local_range(2)) {
+            src1_row_contiguous[i] = *(const float *)(src1_row_original + (size_t) i * nb10);
+        }
     }
 }
 
@@ -7362,7 +7370,7 @@ __dpct_inline__ static void k_copy_dst_from_contiguous(
     const int32_t i1 = row_mapping[i].i1;
     const int32_t i2 = row_mapping[i].i2;
 
-    const float * dst_row_contiguous = (const float *)(dst_contiguous + i*nb1);
+    const float * dst_row_contiguous = (const float *)(dst_contiguous + (size_t) i * ne0 * sizeof(float));
     float * dst_row_original = (float *)(dst_original + i1*nb1 + i2*nb2);
 
 #pragma unroll
@@ -7701,8 +7709,9 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
     dst_row.ne[1] = 1;
     dst_row.ne[2] = 1;
     dst_row.ne[3] = 1;
-    dst_row.nb[2] = nb1;
-    dst_row.nb[3] = nb1;
+    dst_row.nb[1] = dst_row.nb[0] * ne0;
+    dst_row.nb[2] = dst_row.nb[1];
+    dst_row.nb[3] = dst_row.nb[1];
     if (ne12 == 1) {
         for (int64_t iid1 = 0; iid1 < ids->ne[1]; iid1++) {
             for (int64_t id = 0; id < n_ids; id++) {
@@ -7729,9 +7738,13 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
             }
         }
     } else {
+        GGML_ASSERT(src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
         const int64_t n_routed_rows = ids->ne[1] * n_ids;
-        ggml_sycl_pool_alloc<char> src1_contiguous(ctx.pool(), sizeof(float)*n_routed_rows*ne10);
-        ggml_sycl_pool_alloc<char>  dst_contiguous(ctx.pool(), sizeof(float)*n_routed_rows*ne0);
+        const size_t  nb10 = src1->nb[0];
+        const size_t  src1_row_bytes = sizeof(float) * ne10;
+        const size_t  dst_row_bytes  = sizeof(float) * ne0;
+        ggml_sycl_pool_alloc<char> src1_contiguous(ctx.pool(), n_routed_rows * src1_row_bytes);
+        ggml_sycl_pool_alloc<char>  dst_contiguous(ctx.pool(), n_routed_rows * dst_row_bytes);
 
         src1_row.data = src1_contiguous.get();
         dst_row.data  =  dst_contiguous.get();
@@ -7791,15 +7804,14 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
                         k_copy_src1_to_contiguous(
                             src1_original, src1_contiguous_get,
                             dev_row_mapping_get,
-                            ne11, ne10, nb11, nb12,
+                            ne11, ne10, nb10, nb11, nb12,
                             item_ct1);
                     });
             });
         }
 
         bool grouped = false;
-        if (ggml_is_contiguous(src0) && src1->type == GGML_TYPE_F32 &&
-            dst->type == GGML_TYPE_F32 && nb11 == sizeof(float)*ne10 && nb1 == sizeof(float)*ne0) {
+        if (ggml_is_contiguous(src0) && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
             // the grouped GEMM reads the reorder (SoA) layout faster, and the first decode step installs it
             // anyway: install it here already, so prefill does not depend on whether a decode ran before
             if (g_ggml_sycl_dynamic_precision != GGML_SYCL_DYNAMIC_PRECISION_F32 &&
@@ -7826,20 +7838,19 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
 
             src0_row.data = src0_original + i02*nb02;
 
-            GGML_ASSERT(nb11 == sizeof(float)*ne10);
-            GGML_ASSERT(nb1 == sizeof(float)*ne0);
-            src1_row.data = src1_contiguous.get() + expert_row_offset*nb11;
+            src1_row.data = src1_contiguous.get() + expert_row_offset * src1_row_bytes;
             src1_row.ne[1] = num_src1_rows;
+            src1_row.nb[0] = sizeof(float);
+            src1_row.nb[1] = src1_row_bytes;
+            src1_row.nb[2] = num_src1_rows * src1_row_bytes;
+            src1_row.nb[3] = num_src1_rows * src1_row_bytes;
 
-            src1_row.nb[1] = nb11;
-            src1_row.nb[2] = num_src1_rows*nb11;
-            src1_row.nb[3] = num_src1_rows*nb11;
-
-            dst_row.data = dst_contiguous.get() + expert_row_offset*nb1;
+            dst_row.data = dst_contiguous.get() + expert_row_offset * dst_row_bytes;
             dst_row.ne[1] = num_src1_rows;
-            dst_row.nb[1] = nb1;
-            dst_row.nb[2] = num_src1_rows*nb1;
-            dst_row.nb[3] = num_src1_rows*nb1;
+            dst_row.nb[0] = sizeof(float);
+            dst_row.nb[1] = dst_row_bytes;
+            dst_row.nb[2] = num_src1_rows * dst_row_bytes;
+            dst_row.nb[3] = num_src1_rows * dst_row_bytes;
 
             ggml_sycl_mul_mat(ctx, &src0_row, &src1_row, &dst_row);
         }

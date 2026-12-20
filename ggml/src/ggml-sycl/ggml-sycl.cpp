@@ -334,7 +334,7 @@ static ggml_sycl_device_info ggml_sycl_init() {
     // We want to allow the user to use non-SYCL tools when SYCL is compiled (such as llama-quantize)
     try {
         info.device_count = dpct::dev_mgr::instance().device_count();
-    } catch (sycl::exception const &exc) {
+    } catch (std::exception const &exc) {
         GGML_LOG_INFO("%s: no SYCL device available: %s\n", __func__, exc.what());
         info.device_count = 0;
     }
@@ -490,7 +490,13 @@ static void print_device_opt_feature(int device_count) {
 }
 void ggml_backend_sycl_print_sycl_devices() {
     GGML_SYCL_DEBUG("[SYCL] call ggml_backend_sycl_print_sycl_devices\n");
-    int device_count = dpct::dev_mgr::instance().device_count();
+    int device_count = 0;
+    try {
+        device_count = dpct::dev_mgr::instance().device_count();
+    } catch (std::exception const &exc) {
+        GGML_LOG_INFO("%s: no SYCL device available: %s\n", __func__, exc.what());
+        return;
+    }
     std::map<std::string, size_t> DeviceNums;
     GGML_LOG_INFO("Found %d SYCL devices:\n", device_count);
 
@@ -831,11 +837,21 @@ static void ggml_check_sycl() try {
         GGML_LOG_INFO("  GGML_SYCL_SPARSE_FA_DEBUG: %d\n", g_ggml_sycl_debug_sparse_fa);
         GGML_LOG_INFO("  GGML_SYCL_SPARSE_FA_MARGIN: %d\n", g_ggml_sycl_sparse_fa_margin);
 
+        try {
+            g_all_sycl_device_count = dpct::dev_mgr::instance().device_count();
+        } catch (std::exception const &exc) {
+            GGML_LOG_INFO("%s: no SYCL device available: %s\n", __func__, exc.what());
+            g_all_sycl_device_count = 0;
+            initialized = true;
+            g_sycl_loaded = false;
+            return;
+        }
+        GGML_ASSERT(g_all_sycl_device_count <= GGML_SYCL_MAX_DEVICES);
 #ifdef GGML_SYCL_GRAPH
         if (g_ggml_sycl_enable_graph) {
-            for (unsigned int i = 0; i < dpct::dev_mgr::instance().device_count(); ++i) {
+            for (int i = 0; i < g_all_sycl_device_count; ++i) {
                 if (!dpct::dev_mgr::instance().get_device(i).has(sycl::aspect::ext_oneapi_limited_graph)) {
-                    GGML_LOG_WARN("SYCL device %u does not support SYCL graphs\n", i);
+                    GGML_LOG_WARN("SYCL device %d does not support SYCL graphs\n", i);
                 }
             }
         }
@@ -846,7 +862,7 @@ static void ggml_check_sycl() try {
 #if SYCL_EXT_ONEAPI_ASYNC_MEMORY_ALLOC
         g_ggml_sycl_use_async_mem_op = g_ggml_sycl_use_async_mem_op_requested || g_ggml_sycl_enable_graph;
         if (g_ggml_sycl_use_async_mem_op) {
-            for (unsigned int i = 0; i < dpct::dev_mgr::instance().device_count(); ++i) {
+            for (int i = 0; i < g_all_sycl_device_count; ++i) {
                 if (!dpct::dev_mgr::instance().get_device(i).has(sycl::aspect::ext_oneapi_async_memory_alloc)) {
                     g_ggml_sycl_use_async_mem_op = 0;
                     break;
@@ -855,20 +871,13 @@ static void ggml_check_sycl() try {
         }
 #endif
 #endif
-        if (CHECK_TRY_ERROR(g_all_sycl_device_count =
-                            dpct::dev_mgr::instance().device_count()) != 0) {
-            initialized = true;
-            g_sycl_loaded = false;
-            return;
-        }
-        GGML_ASSERT(g_all_sycl_device_count <= GGML_SYCL_MAX_DEVICES);
 
         initialized = true;
         g_sycl_loaded = true;
         ggml_backend_sycl_print_sycl_devices();
     }
 }
-catch (sycl::exception const &exc) {
+catch (std::exception const &exc) {
   std::cerr << exc.what() << "Exception caught at file:" << __FILE__
             << ", line:" << __LINE__ << std::endl;
   std::exit(1);
@@ -903,7 +912,7 @@ GGML_API void ggml_backend_sycl_get_gpu_list(int *id_list, int max_len) try {
     }
     return;
 }
-catch (sycl::exception const &exc) {
+catch (std::exception const &exc) {
   std::cerr << exc.what() << "Exception caught at file:" << __FILE__
             << ", line:" << __LINE__ << std::endl;
   std::exit(1);
@@ -8272,7 +8281,7 @@ GGML_API void ggml_backend_sycl_get_device_description(int device, char *descrip
         prop, dpct::dev_mgr::instance().get_device(device))));
     snprintf(description, description_size, "%s", prop.get_name());
 }
-catch (sycl::exception const &exc) {
+catch (std::exception const &exc) {
   std::cerr << exc.what() << "Exception caught at file:" << __FILE__
             << ", line:" << __LINE__ << std::endl;
   std::exit(1);
@@ -8302,7 +8311,7 @@ void ggml_backend_sycl_get_device_memory(int device, size_t * free, size_t * tot
         GGML_ABORT("[%s] failed to get device memory size", __func__);
     }
     ggml_sycl_memtrace_report_device("device memory query", device, *free, *total);
-} catch (const sycl::exception & exc) {
+} catch (const std::exception & exc) {
     std::cerr << exc.what() << "Exception caught at file:" << __FILE__ << ", line:" << __LINE__ << std::endl;
     std::exit(1);
 }

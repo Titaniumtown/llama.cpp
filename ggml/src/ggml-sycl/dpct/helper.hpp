@@ -893,10 +893,15 @@ namespace dpct
                 else if (std::strstr(env, "hip")) {
                     filter = "hip";
                 }
+                else if (std::strchr(env, '*')) {
+                    // Wildcard backend selector (e.g. *:gpu, *:0): resolve backend from default device below.
+                    env = nullptr;
+                }
                 else {
                     throw std::runtime_error("invalid device filter: " + std::string(env));
                 }
-            } else {
+            }
+            if (!env) {
                 auto default_device = sycl::device(sycl::default_selector_v);
                 auto default_platform_name = default_device.get_platform().get_info<sycl::info::platform::name>();
 

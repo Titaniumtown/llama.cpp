@@ -80,7 +80,7 @@ static void lightning_indexer_f32_sycl(
                             const int64_t idx = lane_base + j;
                             const int64_t ib  = idx / QK4_0;
                             const int iqs     = idx % (QK4_0/2);
-                            dfloat2 kv;
+                            sycl::float2 kv;
                             if (k_type == GGML_TYPE_Q4_0) {
                                 dequantize_q4_0(k_base, ib, iqs, kv);
                             } else if (k_type == GGML_TYPE_Q4_1) {
@@ -97,7 +97,7 @@ static void lightning_indexer_f32_sycl(
 #pragma unroll
                         for (int64_t pair = 0; pair < ELEMS_PER_LANE / 2; ++pair) {
                             const int64_t elem0 = lane_base + 2 * pair;
-                            dfloat2 kv;
+                            sycl::float2 kv;
                             dequantize_q8_0(k_base, elem0 / QK8_0, elem0 % QK8_0, kv);
                             k_local[2 * pair + 0] = static_cast<float>(kv.x());
                             k_local[2 * pair + 1] = static_cast<float>(kv.y());
@@ -107,7 +107,7 @@ static void lightning_indexer_f32_sycl(
 #pragma unroll
                         for (int64_t pair = 0; pair < ELEMS_PER_LANE / 2; ++pair) {
                             const int64_t elem0 = lane_base + 2 * pair;
-                            dfloat2 kv;
+                            sycl::float2 kv;
                             dequantize_iq4_nl(k_base, elem0 / QK4_NL, elem0 % QK4_NL, kv);
                             k_local[2 * pair + 0] = static_cast<float>(kv.x());
                             k_local[2 * pair + 1] = static_cast<float>(kv.y());

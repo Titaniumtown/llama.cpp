@@ -17,23 +17,22 @@
     #include "esimd.hpp"
 #endif
 
-static void convert_f16(const void * vx, const int64_t ib, const int iqs, dfloat2 & v){
+static void convert_f16(const void * vx, const int64_t ib, const int iqs, sycl::float2 & v){
     const sycl::half *x = (const sycl::half *)vx;
 
-    // automatic half -> float type cast if dfloat == float
-    v.x() = x[ib + iqs + 0];
-    v.y() = x[ib + iqs + 1];
+    v.x() = (float) x[ib + iqs + 0];
+    v.y() = (float) x[ib + iqs + 1];
 }
 
 #ifdef GGML_SYCL_DMMV_HAS_BF16
-static void convert_bf16(const void * vx, const int64_t ib, const int iqs, dfloat2 & v){
+static void convert_bf16(const void * vx, const int64_t ib, const int iqs, sycl::float2 & v){
     const sycl::ext::oneapi::bfloat16 *x = (const sycl::ext::oneapi::bfloat16 *)vx;
 
-    // automatic bfloat16 -> float type cast if dfloat == float
-    v.x() = x[ib + iqs + 0];
-    v.y() = x[ib + iqs + 1];
+    v.x() = (float) x[ib + iqs + 0];
+    v.y() = (float) x[ib + iqs + 1];
 }
 #endif
+
 
 template <int qk, int qr, dequantize_kernel_t dequantize_kernel>
 static void dequantize_mul_mat_vec(const void * __restrict__ vx, const dfloat * __restrict__ y, float * __restrict__ dst, const int ncols, const int nrows,
@@ -76,19 +75,20 @@ static void dequantize_mul_mat_vec(const void * __restrict__ vx, const dfloat * 
 
             // dequantize
             // for qr = 2 the iqs needs to increase by 1 per j iter because 2 weights per data val
-            dfloat2 v;
-            dequantize_kernel(vx, ib, iqs + j/qr, v);
+            sycl::float2 vf;
+            dequantize_kernel(vx, ib, iqs + j/qr, vf);
 
             // matrix multiplication
             // for qr = 2 the y index needs to increase by 1 per j iter because of y_offset = qk/2
 #ifdef GGML_SYCL_F16
+            const dfloat2 v = vf.convert<dfloat, sycl::rounding_mode::rte>();
             dfloat2 t1{y[iybs + iqs + j / qr + 0],
                         y[iybs + iqs + j / qr + y_offset]};
 
             tmp += v * t1;
 #else
-            tmp += v.x() * y[iybs + iqs + j / qr + 0];
-            tmp += v.y() * y[iybs + iqs + j / qr + y_offset];
+            tmp += vf.x() * y[iybs + iqs + j / qr + 0];
+            tmp += vf.y() * y[iybs + iqs + j / qr + y_offset];
 #endif // GGML_SYCL_F16
         }
     }
@@ -151,19 +151,20 @@ static void dequantize_mul_mat_vec_reorder(const void * __restrict__ vx, const d
 
             // dequantize
             // for qr = 2 the iqs needs to increase by 1 per j iter because 2 weights per data val
-            dfloat2 v;
-            dequantize_kernel_reorder((const void *)d_ptr, ib, (const void *)vx, ib * (qk/qr) +iqs+j/qr, v);
+            sycl::float2 vf;
+            dequantize_kernel_reorder((const void *)d_ptr, ib, (const void *)vx, ib * (qk/qr) +iqs+j/qr, vf);
 
             // matrix multiplication
             // for qr = 2 the y index needs to increase by 1 per j iter because of y_offset = qk/2
 #ifdef GGML_SYCL_F16
+            const dfloat2 v = vf.convert<dfloat, sycl::rounding_mode::rte>();
             dfloat2 t1{y[iybs + iqs + j / qr + 0],
                         y[iybs + iqs + j / qr + y_offset]};
 
             tmp += v * t1;
 #else
-            tmp += v.x() * y[iybs + iqs + j / qr + 0];
-            tmp += v.y() * y[iybs + iqs + j / qr + y_offset];
+            tmp += vf.x() * y[iybs + iqs + j / qr + 0];
+            tmp += vf.y() * y[iybs + iqs + j / qr + y_offset];
 #endif // GGML_SYCL_F16
         }
     }
@@ -182,19 +183,20 @@ static void dequantize_mul_mat_vec_reorder(const void * __restrict__ vx, const d
 
             // dequantize
             // for qr = 2 the iqs needs to increase by 1 per j iter because 2 weights per data val
-            dfloat2 v;
-            dequantize_kernel_reorder((const void *)d_ptr, ib, (const void *)vx, ib * (qk/qr) +iqs+j/qr, v);
+            sycl::float2 vf;
+            dequantize_kernel_reorder((const void *)d_ptr, ib, (const void *)vx, ib * (qk/qr) +iqs+j/qr, vf);
 
             // matrix multiplication
             // for qr = 2 the y index needs to increase by 1 per j iter because of y_offset = qk/2
 #ifdef GGML_SYCL_F16
+            const dfloat2 v = vf.convert<dfloat, sycl::rounding_mode::rte>();
             dfloat2 t1{y[iybs + iqs + j / qr + 0],
                         y[iybs + iqs + j / qr + y_offset]};
 
             tmp += v * t1;
 #else
-            tmp += v.x() * y[iybs + iqs + j / qr + 0];
-            tmp += v.y() * y[iybs + iqs + j / qr + y_offset];
+            tmp += vf.x() * y[iybs + iqs + j / qr + 0];
+            tmp += vf.y() * y[iybs + iqs + j / qr + y_offset];
 #endif // GGML_SYCL_F16
         }
     }

@@ -232,7 +232,7 @@ static void cpy_blck_q8_0_f32(const char * cxi, char * cdsti) {
     float * cdstf = (float *) (cdsti);
 
     for (int j = 0; j < QK8_0; j += 2) {
-        dfloat2 dq;
+        sycl::float2 dq;
         dequantize_q8_0(cxi, 0, j, dq);
         *(cdstf + j)     = dq.x();
         *(cdstf + j + 1) = dq.y();
@@ -259,7 +259,7 @@ template <dequantize_kernel_t dequant, int qk> static void cpy_blck_q_f32(const 
     float * cdstf = (float *) (cdsti);
 
     for (int j = 0; j < qk / 2; j++) {
-        dfloat2 dq;
+        sycl::float2 dq;
         dequant(cxi, 0, j, dq);
         *(cdstf + j)          = dq.x();
         *(cdstf + j + qk / 2) = dq.y();

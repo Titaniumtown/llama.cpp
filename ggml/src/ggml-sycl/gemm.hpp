@@ -35,7 +35,7 @@ public:
         else static_assert(0);
     }
 
-    static void gemm(ggml_backend_sycl_context & ctx, int m, int n, int k,
+    static void gemm(ggml_backend_sycl_context & ctx, dnnl_dim_t m, dnnl_dim_t n, dnnl_dim_t k,
         const void * a, dt at, dnnl_dim_t stra0, dnnl_dim_t stra1, dnnl_dim_t stra2,
         const void * b, dt bt, dnnl_dim_t strb0, dnnl_dim_t strb1, dnnl_dim_t strb2,
         void * c, dt ct, const queue_ptr & q, dnnl_dim_t batches_a, dnnl_dim_t batches_b,
@@ -89,13 +89,15 @@ public:
 
         // oneDNN's jit GEMM cannot repair a defective DPAS EU; recompute the rows it wrote wrong.
         if (ct == dt::f32 && (at == dt::f16 || at == dt::bf16) && at == bt) {
+            GGML_ASSERT(m <= INT32_MAX && n <= INT32_MAX && k <= INT32_MAX);
+            GGML_ASSERT(batches_a <= INT32_MAX && batches_b <= INT32_MAX);
             ggml_sycl_dpas_repair_gemm(ctx, a, at == dt::bf16, stra0, stra1, stra2, b, bt == dt::bf16, strb0, strb1,
-                                       strb2, (float *) c, 1, eff_ldc, (int64_t) eff_ldc * n, m, n, k, (int) batches_a,
-                                       (int) batches_b);
+                                       strb2, (float *) c, 1, eff_ldc, (int64_t) eff_ldc * n, (int) m, (int) n, (int) k,
+                                       (int) batches_a, (int) batches_b);
         }
     }
 
-    static void row_gemm(ggml_backend_sycl_context & ctx, int m, int n, int k,
+    static void row_gemm(ggml_backend_sycl_context & ctx, dnnl_dim_t m, dnnl_dim_t n, dnnl_dim_t k,
         const void * a, dt at, const void * b, dt bt, void * c, dt ct, const queue_ptr & q,
         dnnl_dim_t ldc = 0) {
 

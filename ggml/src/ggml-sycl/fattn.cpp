@@ -521,7 +521,27 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
 
+    const auto fattn_kernel_name = [](best_fattn_kernel fk) {
+        switch (fk) {
+            case BEST_FATTN_KERNEL_NONE:   return "none";
+            case BEST_FATTN_KERNEL_VEC:    return "vec";
+            case BEST_FATTN_KERNEL_DPAS:   return "dpas";
+            case BEST_FATTN_KERNEL_DPAS_R: return "dpas_r";
+            case BEST_FATTN_KERNEL_ONEDNN: return "onednn";
+            case BEST_FATTN_KERNEL_TILE:   return "tile";
+            case BEST_FATTN_KERNEL_MKL:    return "mkl";
+        }
+        return "unknown";
+    };
     const best_fattn_kernel fk = ggml_sycl_get_best_fattn_kernel(ggml_sycl_get_device(), dst);
+    GGML_SYCL_DEBUG(
+        "[SYCL][FATTN] kernel=%s sparse=%d gather=%d Q=[%lld,%lld,%lld,%lld] K=%s[%lld,%lld,%lld] V=%s[%lld]\n",
+        fattn_kernel_name(fk), dst->src[5] != nullptr ? 1 : 0,
+        (dst->src[5] != nullptr && (fk == BEST_FATTN_KERNEL_ONEDNN || fk == BEST_FATTN_KERNEL_MKL)) ? 1 : 0,
+        (long long) dst->src[0]->ne[0], (long long) dst->src[0]->ne[1],
+        (long long) dst->src[0]->ne[2], (long long) dst->src[0]->ne[3],
+        ggml_type_name(K->type), (long long) K->ne[0], (long long) K->ne[1], (long long) K->ne[2],
+        ggml_type_name(V->type), (long long) V->ne[0]);
     if (dst->src[5] != nullptr && (fk == BEST_FATTN_KERNEL_ONEDNN || fk == BEST_FATTN_KERNEL_MKL)) {
         const ggml_tensor * kv_rows  = dst->src[5];
         const int64_t       n_kv     = kv_rows->ne[0];

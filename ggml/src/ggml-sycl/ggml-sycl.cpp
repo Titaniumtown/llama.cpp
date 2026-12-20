@@ -6897,6 +6897,9 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
     if (dst->op == GGML_OP_MUL_MAT && ggml_get_op_params_i32(dst, 1) == GGML_HINT_SRC0_IS_HADAMARD) {
         ggml_sycl_elide_f32_check_read(ctx, src1->data, ggml_nbytes(src1), src1);
         if (ggml_sycl_op_fwht(ctx, src1, dst)) {
+            GGML_SYCL_DEBUG("[SYCL][MUL_MAT] route=fwht dst=%s src0=%s[%lld,%lld] src1=%s[%lld,%lld]\n",
+                            dst->name, ggml_type_name(src0->type), (long long) src0->ne[0], (long long) src0->ne[1],
+                            ggml_type_name(src1->type), (long long) src1->ne[0], (long long) src1->ne[1]);
             return;
         }
     }
@@ -6974,14 +6977,28 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
         use_dequantize_mul_mat_vec = false;
     }
 
+    const auto log_mul_mat_route = [&](const char * route) {
+        if (UNLIKELY(g_ggml_sycl_debug)) {
+            const auto * extra     = static_cast<const ggml_tensor_extra_gpu *>(src0->extra);
+            const int    reordered = (extra && extra->optimized_feature.reorder) ? 1 : 0;
+            GGML_SYCL_DEBUG(
+                "[SYCL][MUL_MAT] route=%s split=%d reorder=%d dmmv=%d mmvq=%d mmq=%d dst=%s src0=%s[%lld,%lld] src1=%s[%lld,%lld]\n",
+                route, (int) split, reordered, (int) use_dequantize_mul_mat_vec, (int) use_mul_mat_vec_q,
+                (int) use_mul_mat_q, dst->name, ggml_type_name(src0->type), (long long) src0->ne[0],
+                (long long) src0->ne[1], ggml_type_name(src1->type), (long long) src1->ne[0], (long long) src1->ne[1]);
+        }
+    };
+
     if (!split && src0->type == GGML_TYPE_F16 && ggml_is_permuted(src0) && ggml_is_permuted(src1) && src1->ne[1] == 1) {
         // TODO: Refactor and cleanup of mul mat dispatching.
         if (src0->ne[3] == 1 && src1->ne[3] == 1) {
             // KQ single-batch
             // mmv p021 was specific for these dimensions
+            log_mul_mat_route("vec_p021");
             ggml_sycl_mul_mat_vec_p021(ctx, src0, src1, dst);
         } else {
             // The kernel from the if path is faster for that specific case, but does not support all mul mats.
+            log_mul_mat_route("batched_sycl");
             ggml_sycl_mul_mat_batched_sycl(ctx, src0, src1, dst);
         }
     } else if (!split && (src0->type == GGML_TYPE_F16
@@ -6990,24 +7007,31 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
 #endif
                          ) && !ggml_is_contiguous(src0) && !ggml_is_transposed(src1) && src1->ne[1] == 1 && src1->ne[3] == 1) {
         // KQV single-batch
+        log_mul_mat_route("vec_nc");
         ggml_sycl_mul_mat_vec_nc(ctx, src0, src1, dst);
     } else if (!split && src0->type == GGML_TYPE_F16 && !ggml_is_transposed(src0) && !ggml_is_transposed(src1) && src1->ne[2] * src1->ne[3] > 1 && src1_f16_ok) {
         // KQ + KQV multi-batch
+        log_mul_mat_route("batched_sycl");
         ggml_sycl_mul_mat_batched_sycl(ctx, src0, src1, dst);
     } else if (ggml_sycl_mul_mat_batched_bf16_ok(src0, src1, dst)) {
+        log_mul_mat_route("batched_bf16");
         ggml_sycl_mul_mat_batched_bf16(ctx, src0, src1, dst);
     } else if (use_dequantize_mul_mat_vec) {
         opt_for_reorder(&ctx, src0, src1, dst, mul_mat_algo::DMMV);
+        log_mul_mat_route("dmmv");
         ggml_sycl_op_mul_mat<no_quantize_q8_1>(ctx, src0, src1, dst, ggml_sycl_op_dequantize_mul_mat_vec);
     } else if (use_mul_mat_vec_q) {
         opt_for_reorder(&ctx, src0, src1, dst, mul_mat_algo::MMVQ);
         ggml_tensor_extra_gpu * extra = static_cast<ggml_tensor_extra_gpu *>(src0->extra);
         if (extra && extra->optimized_feature.reorder) {
+            log_mul_mat_route("mmvq_reorder");
             ggml_sycl_op_mul_mat<quantize_and_reorder_q8_1_soa>(ctx, src0, src1, dst, ggml_sycl_op_mul_mat_vec_q);
         } else {
+            log_mul_mat_route("mmvq");
             ggml_sycl_op_mul_mat<quantize_q8_1>(ctx, src0, src1, dst, ggml_sycl_op_mul_mat_vec_q);
         }
     } else if (use_mul_mat_q) {
+        log_mul_mat_route("mmq");
         ggml_sycl_op_mul_mat<quantize_q8_1>(ctx, src0, src1, dst, ggml_sycl_op_mul_mat_q);
     } else if (ggml_sycl_mul_mat_vec_f32_ok(src0, src1, dst)) {
         // f32 mat-vec. The generic path below runs these through a GEMM library, which
@@ -7018,6 +7042,7 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
         // library's setup cost. Those get a dedicated kernel and a 256-column cap. The cap
         // still matters: these same nodes reach ne[1] == 24*n_tokens and 96*n_tokens, so at
         // prefill ubatch sizes they are real GEMMs and must keep falling through.
+        log_mul_mat_route("vec_f32");
         ggml_sycl_op_mul_mat<no_quantize_q8_1>(ctx, src0, src1, dst, ggml_sycl_op_mul_mat_vec_f32);
     } else {
         // Bootstrap the reorder here too: the GEMM dequant dispatch reads
@@ -7026,6 +7051,7 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
         // waiting for the first decode) moves a fresh server's first prompt
         // off the scalar AoS dequant path.
         opt_for_reorder(&ctx, src0, src1, dst, mul_mat_algo::MUL_MAT_SYCL);
+        log_mul_mat_route("mul_mat_sycl");
         ggml_sycl_op_mul_mat<no_quantize_q8_1>(ctx, src0, src1, dst, ggml_sycl_op_mul_mat_sycl);
     }
 }

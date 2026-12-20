@@ -195,7 +195,8 @@ static void rms_norm_f32(const float* x, float* dst, const int ncols,
     const float scale_mul = 1.0f,
     float* dst2 = nullptr, const int64_t dst2_stride_col = 0, const int64_t dst2_stride_row = 0,
     const int64_t dst2_stride_channel = 0, const int64_t dst2_stride_sample = 0,
-    char * q8_out = nullptr, int q8_kx = 0, int q8_row_stride = 0, sycl::half * mir = nullptr) {
+    char * q8_out = nullptr, int q8_kx = 0, int q8_row_stride = 0, sycl::half * mir = nullptr,
+    const float scale_bias = 0.0f) {
 
     static_assert(!do_add || do_multiply, "fusing add is not supported without multiplying");
     static_assert(!pre_add || (do_multiply && !do_add), "pre_add fuses with multiply only");
@@ -311,7 +312,8 @@ static void rms_norm_f32(const float* x, float* dst, const int ncols,
             // the explicit temporary keeps the float evaluation order identical to
             // running rms_norm and scale as two separate kernels
             const float v = scale * x[col * src_stride_col];
-            dst[col * dst_stride_col] = v * scale_mul;
+            const float s = v * scale_mul;
+            dst[col * dst_stride_col] = scale_bias != 0.0f ? s + scale_bias : s;
         }
     }
 
@@ -491,7 +493,7 @@ static void rms_norm_scale_f32_sycl(const float* x, float* dst, const int ncols,
     const int nchannels, const int nsamples,
     const int64_t src_stride_col, const int64_t src_stride_row, const int64_t src_stride_channel, const int64_t src_stride_sample,
     const int64_t dst_stride_col, const int64_t dst_stride_row, const int64_t dst_stride_channel, const int64_t dst_stride_sample,
-    const float eps, const float scale_mul, queue_ptr stream, int device) {
+    const float eps, const float scale_mul, const float scale_bias, queue_ptr stream, int device) {
     const sycl::range<3> global_dims(nsamples, nchannels, nrows);
     if (ncols < 1024) {
         const sycl::range<3> block_dims(1, 1, WARP_SIZE);
@@ -506,7 +508,10 @@ static void rms_norm_scale_f32_sycl(const float* x, float* dst, const int ncols,
                         eps, item_ct1, nullptr, WARP_SIZE,
                         nullptr, 0, 0, 0, 0, 0, 0,
                         nullptr, 0, 0, 0, 0, 0, 0,
-                        scale_mul);
+                        scale_mul,
+                        nullptr, 0, 0, 0, 0,
+                        nullptr, 0, 0, nullptr,
+                        scale_bias);
                 });
             });
     }
@@ -527,7 +532,10 @@ static void rms_norm_scale_f32_sycl(const float* x, float* dst, const int ncols,
                         eps, item_ct1, get_pointer(s_sum_acc_ct1), work_group_size,
                         nullptr, 0, 0, 0, 0, 0, 0,
                         nullptr, 0, 0, 0, 0, 0, 0,
-                        scale_mul);
+                        scale_mul,
+                        nullptr, 0, 0, 0, 0,
+                        nullptr, 0, 0, nullptr,
+                        scale_bias);
                 });
             });
     }
@@ -844,11 +852,9 @@ void ggml_sycl_op_rms_norm_scale_fused(ggml_backend_sycl_context & ctx, ggml_ten
     const float * src0_dd = static_cast<const float *>(src0->data);
     float *       dst_dd  = static_cast<float *>(scale_tensor->data);
 
-    float eps;
-    memcpy(&eps, dst->op_params, sizeof(float));
-    float scale_mul;
-    memcpy(&scale_mul, scale_tensor->op_params, sizeof(float));
-    GGML_ASSERT(scale_mul >= 0.0f);
+    const float eps        = ggml_get_op_params_f32(dst, 0);
+    const float scale_mul  = ggml_get_op_params_f32(scale_tensor, 0);
+    const float scale_bias = ggml_get_op_params_f32(scale_tensor, 1);
 
     GGML_TENSOR_UNARY_OP_LOCALS
     const size_t ts0 = ggml_type_size(src0->type);
@@ -865,7 +871,7 @@ void ggml_sycl_op_rms_norm_scale_fused(ggml_backend_sycl_context & ctx, ggml_ten
     const int64_t ds2 = scale_tensor->nb[2] / tdst;
     const int64_t ds3 = scale_tensor->nb[3] / tdst;
     rms_norm_scale_f32_sycl(src0_dd, dst_dd, ne00, ne01, ne02, ne03,
-        ss0, ss1, ss2, ss3, ds0, ds1, ds2, ds3, eps, scale_mul, main_stream, ctx.device);
+        ss0, ss1, ss2, ss3, ds0, ds1, ds2, ds3, eps, scale_mul, scale_bias, main_stream, ctx.device);
 }
 
 // Gate + register for the producer-side q8_1 emission. Returns the buffer to write into, or

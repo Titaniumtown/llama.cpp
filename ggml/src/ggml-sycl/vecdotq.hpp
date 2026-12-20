@@ -15,7 +15,6 @@
 
 #include "dpct/helper.hpp"
 #include "ggml.h"
-#include "type.hpp"
 #include "quants.hpp"
 
 typedef float (*vec_dot_q_sycl_t)(const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1,

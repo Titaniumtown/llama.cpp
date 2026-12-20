@@ -12208,7 +12208,7 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
                    input->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 && (whcn || cwhn);
         }
         case GGML_OP_CONV_TRANSPOSE_2D:
-            return true;
+            return ggml_sycl_conv_transpose_2d_supported(op);
         case GGML_OP_UNARY:
             switch (ggml_get_unary_op(op)) {
                 case GGML_UNARY_OP_SGN:
@@ -12605,22 +12605,21 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
             }
         case GGML_OP_POOL_2D:
         case GGML_OP_POOL_1D:
-            // pool2d_nchw_kernel and pool1d_ncw_kernel index src0 with dense
-            // ne-derived strides (src + nc*I_HW, then i_ptr[i*iw + j]) and
-            // never read nb[], while the CPU reference walks src->nb[1] and
-            // src->nb[2] (ggml-cpu/ops.cpp:7705, 7824, 7849). A strided src is
-            // therefore valid input that we misread, not a malformed graph.
-            // Measured: ERR 2.27-3.83 on permuted src, where >1.0 is
-            // uncorrelated output. Decline it so it falls back, the same
-            // treatment ROLL gets.
-            return ggml_is_contiguous(op->src[0]);
+            // pool2d_nchw_kernel and pool1d_ncw_kernel index src0 and dst with dense
+            // ne-derived strides, never read nb[], and instantiate float only.
+            return ggml_sycl_pool_supported(op);
         case GGML_OP_ACC:
             return true;
         case GGML_OP_PAD:
-            if (ggml_get_op_params_i32(op, 8) != 0) {
-                return false;
-            }
-            return true;
+            return op->src[0] != nullptr &&
+                   op->src[0]->type == GGML_TYPE_F32 &&
+                   op->type == GGML_TYPE_F32 &&
+                   ggml_is_contiguous(op) &&
+                   ggml_get_op_params_i32(op, 8) == 0 &&
+                   op->src[0]->nb[0] % sizeof(float) == 0 &&
+                   op->src[0]->nb[1] % sizeof(float) == 0 &&
+                   op->src[0]->nb[2] % sizeof(float) == 0 &&
+                   op->src[0]->nb[3] % sizeof(float) == 0;
         case GGML_OP_LEAKY_RELU:
         case GGML_OP_TIMESTEP_EMBEDDING:
         case GGML_OP_RWKV_WKV6:

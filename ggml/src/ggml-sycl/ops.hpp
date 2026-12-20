@@ -14,6 +14,7 @@ bool ggml_sycl_conv_fold_enabled();
 void ggml_sycl_op_conv_transpose_1d(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
 void ggml_sycl_op_conv2d(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
 void ggml_sycl_op_conv2d_dw(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
+bool ggml_sycl_conv_transpose_2d_supported(const ggml_tensor * dst);
 void ggml_sycl_op_conv2d_transpose(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
 void ggml_sycl_op_conv_3d(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
 
@@ -71,6 +72,7 @@ void ggml_sycl_op_out_prod(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
 void ggml_sycl_op_pad(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
 void ggml_sycl_op_pad_reflect_1d(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
 
+bool ggml_sycl_pool_supported(const ggml_tensor * dst);
 void ggml_sycl_op_pool2d(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
 void ggml_sycl_op_pool1d(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
 

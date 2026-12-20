@@ -4055,7 +4055,7 @@ inline void ggml_sycl_op_mul_mat_sycl(
         DnnlGemmWrapper::row_gemm(ctx, row_diff, src1_ncols, ne10,
                                   src0_dd_i, DnnlGemmWrapper::to_dt<bf16_t>(),
                                   src1_as_bf16.get(), DnnlGemmWrapper::to_dt<bf16_t>(),
-                                  dst_dd_i, DnnlGemmWrapper::to_dt<float>(), stream);
+                                  dst_dd_i, DnnlGemmWrapper::to_dt<float>(), stream, ldc);
         GGML_UNUSED(dst);
         GGML_UNUSED(src1_ddq_i);
         GGML_UNUSED(src1_padded_row_size);
@@ -4200,9 +4200,9 @@ inline void ggml_sycl_op_mul_mat_sycl(
         }
 #if GGML_SYCL_DNNL
         if (g_ggml_sycl_enable_dnn && ggml_sycl_dnnl_has_optimized_gemm(ggml_sycl_get_device())) {
-                DnnlGemmWrapper::row_gemm(ctx,row_diff, src1_ncols , ne10, src0_ptr,
+                DnnlGemmWrapper::row_gemm(ctx, row_diff, src1_ncols, ne10, src0_ptr,
                                      DnnlGemmWrapper::to_dt<sycl::half>(), src1_ptr, DnnlGemmWrapper::to_dt<sycl::half>(),
-                                      dst_dd_i, DnnlGemmWrapper::to_dt<float>(), stream);
+                                      dst_dd_i, DnnlGemmWrapper::to_dt<float>(), stream, ldc);
                 // f16 A and B in, f32 C out, with the dequant and convert charged to their own
                 // rows. The key carries M x N x K because ggml_sycl_op_mul_mat splits one node
                 // into several calls with different N: an aggregated row cannot say how many
@@ -4264,7 +4264,7 @@ inline void ggml_sycl_op_mul_mat_sycl(
             if (g_ggml_sycl_enable_dnn && !use_mkl_direct && ggml_sycl_dnnl_has_optimized_gemm(ggml_sycl_get_device())) {
                 DnnlGemmWrapper::row_gemm(ctx, row_diff, src1_ncols, ne10, src0_ddf_i,
                                           DnnlGemmWrapper::to_dt<float>(), src1_ddf1_i, DnnlGemmWrapper::to_dt<float>(),
-                                          dst_dd_i, DnnlGemmWrapper::to_dt<float>(), stream);
+                                          dst_dd_i, DnnlGemmWrapper::to_dt<float>(), stream, ldc);
             }
             else
 #endif

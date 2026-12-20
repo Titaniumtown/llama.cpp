@@ -38,7 +38,8 @@ public:
     static void gemm(ggml_backend_sycl_context & ctx, int m, int n, int k,
         const void * a, dt at, dnnl_dim_t stra0, dnnl_dim_t stra1, dnnl_dim_t stra2,
         const void * b, dt bt, dnnl_dim_t strb0, dnnl_dim_t strb1, dnnl_dim_t strb2,
-        void * c, dt ct, const queue_ptr & q, dnnl_dim_t batches_a, dnnl_dim_t batches_b) {
+        void * c, dt ct, const queue_ptr & q, dnnl_dim_t batches_a, dnnl_dim_t batches_b,
+        dnnl_dim_t ldc = 0) {
 
         auto & dnnl_ctx = ctx.dnnl();
         auto stream = dnnl_ctx.stream_dnnl(q);
@@ -58,8 +59,9 @@ public:
         dnnl::memory::dims b_strides = { strb2 * rb, strb2, strb0, strb1 };
         const auto b_in_md = dnnl::memory::desc(b_dims, bt, b_strides);
 
+        const dnnl_dim_t eff_ldc = ldc > 0 ? ldc : m;
         dnnl::memory::dims   c_dims    = { outer, std::max(ra, rb), m, n };
-        dnnl::memory::dims   c_strides = { m * n * std::max(ra, rb), m * n, 1, m };
+        dnnl::memory::dims   c_strides = { eff_ldc * n * std::max(ra, rb), eff_ldc * n, 1, eff_ldc };
         const auto c_md    = dnnl::memory::desc(c_dims, ct, c_strides);
         dnnl::primitive_attr primitive_attr;
         primitive_attr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
@@ -88,15 +90,16 @@ public:
         // oneDNN's jit GEMM cannot repair a defective DPAS EU; recompute the rows it wrote wrong.
         if (ct == dt::f32 && (at == dt::f16 || at == dt::bf16) && at == bt) {
             ggml_sycl_dpas_repair_gemm(ctx, a, at == dt::bf16, stra0, stra1, stra2, b, bt == dt::bf16, strb0, strb1,
-                                       strb2, (float *) c, 1, m, (int64_t) m * n, m, n, k, (int) batches_a,
+                                       strb2, (float *) c, 1, eff_ldc, (int64_t) eff_ldc * n, m, n, k, (int) batches_a,
                                        (int) batches_b);
         }
     }
 
     static void row_gemm(ggml_backend_sycl_context & ctx, int m, int n, int k,
-        const void * a, dt at, const void * b, dt bt, void * c, dt ct, const queue_ptr & q) {
+        const void * a, dt at, const void * b, dt bt, void * c, dt ct, const queue_ptr & q,
+        dnnl_dim_t ldc = 0) {
 
-        gemm(ctx, m, n, k, a, at, 1, k, k * m, b, bt, 1, k, n * k, c, ct, q, 1, 1);
+        gemm(ctx, m, n, k, a, at, 1, k, k * m, b, bt, 1, k, n * k, c, ct, q, 1, 1, ldc);
     }
 };
 

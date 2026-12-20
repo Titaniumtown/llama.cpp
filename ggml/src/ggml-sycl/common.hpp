@@ -47,7 +47,6 @@ namespace syclexp = sycl::ext::oneapi::experimental;
 #define GGML_COMMON_DECL_SYCL
 #define GGML_COMMON_IMPL_SYCL
 #define SYCL_FLASH_ATTN //remove it to disable FLASH_ATTENTION in building.
-#define SYCL_FAST_FP16  //don't change. remove it will break fattn-tile.hpp building
 
 /* suppress warning spam */
 #pragma clang diagnostic push
@@ -1451,10 +1450,6 @@ static __dpct_inline__ uint32_t fastmodulo(uint32_t n, const sycl::uint3 fastdiv
     return n - fastdiv(n, fastdiv_values) * fastdiv_values.z();
 }
 
-static bool fast_fp16_available(const int cc) {
-    GGML_UNUSED(cc);
-    return true;   //Intel GPUs always support FP16.
-}
 
 enum class block_reduce_method {
     MAX,

@@ -18,7 +18,7 @@ namespace syclex = sycl::ext::oneapi::experimental;
         return ((nthreads) << 0) | ((occupancy) << 10) | ((nbatch_fa) << 14) | ((nbatch_K) << 23);    \
     }                                                                                                 \
 
-static constexpr uint32_t ggml_sycl_fattn_tile_get_config_fp16(const int DKQ, const int DV, const int ncols) {
+static constexpr uint32_t ggml_sycl_fattn_tile_get_config(const int DKQ, const int DV, const int ncols) {
     GGML_SYCL_FATTN_TILE_CONFIG_CASE( 40,  40,  2,  64, 2,  64,  40)
     GGML_SYCL_FATTN_TILE_CONFIG_CASE( 40,  40,  4, 128, 2,  64,  40)
     GGML_SYCL_FATTN_TILE_CONFIG_CASE( 40,  40,  8, 256, 2,  64,  40)
@@ -120,113 +120,16 @@ static constexpr uint32_t ggml_sycl_fattn_tile_get_config_fp16(const int DKQ, co
     return 0;
 }
 
-static constexpr uint32_t ggml_sycl_fattn_tile_get_config_fp32(const int DKQ, const int DV, const int ncols) {
-    GGML_SYCL_FATTN_TILE_CONFIG_CASE( 40,  40,  2,  64, 2,  32,  40)
-    GGML_SYCL_FATTN_TILE_CONFIG_CASE( 40,  40,  4, 128, 2,  32,  40)
-    GGML_SYCL_FATTN_TILE_CONFIG_CASE( 40,  40,  8, 256, 2,  32,  40)
-    GGML_SYCL_FATTN_TILE_CONFIG_CASE( 40,  40, 16, 256, 2,  32,  40)
-    GGML_SYCL_FATTN_TILE_CONFIG_CASE( 40,  40, 32, 256, 2,  32,  40)
-
-    GGML_SYCL_FATTN_TILE_CONFIG_CASE( 64,  64,  2, 128, 3,  64,  64)
-    GGML_SYCL_FATTN_TILE_CONFIG_CASE( 64,  64,  4, 128, 3,  32,  64)
-    GGML_SYCL_FATTN_TILE_CONFIG_CASE( 64,  64,  8, 128, 3,  32,  64)
-    GGML_SYCL_FATTN_TILE_CONFIG_CASE( 64,  64, 16, 128, 3,  64,  64)
-    GGML_SYCL_FATTN_TILE_CONFIG_CASE( 64,  64, 32, 256, 2,  64,  64)
-
-    GGML_SYCL_FATTN_TILE_CONFIG_CASE( 72,  72,  2,  64, 2,  32,  72)
-    GGML_SYCL_FATTN_TILE_CONFIG_CASE( 72,  72,  4, 128, 2,  32,  72)
-    GGML_SYCL_FATTN_TILE_CONFIG_CASE( 72,  72,  8, 256, 2,  32,  72)
-    GGML_SYCL_FATTN_TILE_CONFIG_CASE( 72,  72, 16, 256, 2,  32,  72)
-    GGML_SYCL_FATTN_TILE_CONFIG_CASE( 72,  72, 32, 256, 2,  32,  72)
-
-    GGML_SYCL_FATTN_TILE_CONFIG_CASE( 80,  80,  2,  64, 2,  32,  40)
-    GGML_SYCL_FATTN_TILE_CONFIG_CASE( 80,  80,  4, 128, 2,  32,  40)
-    GGML_SYCL_FATTN_TILE_CONFIG_CASE( 80,  80,  8, 256, 2,  32,  40)
-    GGML_SYCL_FATTN_TILE_CONFIG_CASE( 80,  80, 16, 256, 2,  32,  40)
-    GGML_SYCL_FATTN_TILE_CONFIG_CASE( 80,  80, 32, 256, 2,  32,  40)
-
-    GGML_SYCL_FATTN_TILE_CONFIG_CASE( 96,  96,  2,  64, 2,  32,  48)
-    GGML_SYCL_FATTN_TILE_CONFIG_CASE( 96,  96,  4, 128, 2,  32,  48)
-    GGML_SYCL_FATTN_TILE_CONFIG_CASE( 96,  96,  8, 256, 2,  32,  48)
-    GGML_SYCL_FATTN_TILE_CONFIG_CASE( 96,  96, 16, 256, 2,  32,  48)
-    GGML_SYCL_FATTN_TILE_CONFIG_CASE( 96,  96, 32, 256, 2,  32,  48)
-
-    GGML_SYCL_FATTN_TILE_CONFIG_CASE(112, 112,  2,  64, 2,  32,  56)
-    GGML_SYCL_FATTN_TILE_CONFIG_CASE(112, 112,  4, 128, 2,  32,  56)
-    GGML_SYCL_FATTN_TILE_CONFIG_CASE(112, 112,  8, 256, 2,  32,  56)
-    GGML_SYCL_FATTN_TILE_CONFIG_CASE(112, 112, 16, 256, 2,  32,  56)
-    GGML_SYCL_FATTN_TILE_CONFIG_CASE(112, 112, 32, 256, 2,  32,  56)
-
-    GGML_SYCL_FATTN_TILE_CONFIG_CASE(128, 128,  2, 128, 3,  64,  64)
-    GGML_SYCL_FATTN_TILE_CONFIG_CASE(128, 128,  4, 128, 3,  32, 128)
-    GGML_SYCL_FATTN_TILE_CONFIG_CASE(128, 128,  8, 128, 3,  64, 128)
-    GGML_SYCL_FATTN_TILE_CONFIG_CASE(128, 128, 16, 128, 3,  32, 128)
-    GGML_SYCL_FATTN_TILE_CONFIG_CASE(128, 128, 32, 256, 2,  64,  64)
-
-    GGML_SYCL_FATTN_TILE_CONFIG_CASE(256, 256,  2, 128, 3,  64,  64)
-    GGML_SYCL_FATTN_TILE_CONFIG_CASE(256, 256,  4, 128, 3,  32,  64)
-    // see the fp16 table above for why 6 and 12 exist and why nthreads is 192
-    GGML_SYCL_FATTN_TILE_CONFIG_CASE(256, 256,  6, 192, 2,  32, 256)
-    GGML_SYCL_FATTN_TILE_CONFIG_CASE(256, 256, 12, 192, 2,  32, 128)
-    GGML_SYCL_FATTN_TILE_CONFIG_CASE(256, 256, 24, 192, 2,  32,  64)
-    GGML_SYCL_FATTN_TILE_CONFIG_CASE(256, 256,  8, 256, 2,  32, 256)
-    GGML_SYCL_FATTN_TILE_CONFIG_CASE(256, 256, 16, 256, 2,  32, 128)
-    GGML_SYCL_FATTN_TILE_CONFIG_CASE(256, 256, 32, 256, 2,  32,  64)
-
-    GGML_SYCL_FATTN_TILE_CONFIG_CASE(512, 512,  2, 128, 2,  64,  64)
-    GGML_SYCL_FATTN_TILE_CONFIG_CASE(512, 512,  4, 128, 2,  64,  64)
-    GGML_SYCL_FATTN_TILE_CONFIG_CASE(512, 512,  8, 256, 2,  64,  64)
-    GGML_SYCL_FATTN_TILE_CONFIG_CASE(512, 512, 16, 256, 2,  64,  64)
-    GGML_SYCL_FATTN_TILE_CONFIG_CASE(512, 512, 32, 256, 2,  64,  64)
-
-    GGML_SYCL_FATTN_TILE_CONFIG_CASE(576, 512,  4, 128, 2,  32,  64)
-    GGML_SYCL_FATTN_TILE_CONFIG_CASE(576, 512,  8, 256, 2,  32,  64)
-    GGML_SYCL_FATTN_TILE_CONFIG_CASE(576, 512, 16, 256, 2,  32,  64)
-
-    return 0;
-}
-
-static constexpr uint32_t ggml_sycl_fattn_tile_get_config(const int DKQ, const int DV, const int ncols, const int cc) {
-    if(fast_fp16_available(cc))
-        return ggml_sycl_fattn_tile_get_config_fp16(DKQ, DV, ncols);
-    else
-        return ggml_sycl_fattn_tile_get_config_fp32(DKQ, DV, ncols);
-}
-
-static constexpr uint32_t ggml_sycl_fattn_tile_get_config(const int DKQ, const int DV, const int ncols) {
-#ifdef SYCL_FAST_FP16
-    return ggml_sycl_fattn_tile_get_config_fp16(DKQ, DV, ncols);
-#else
-    return ggml_sycl_fattn_tile_get_config_fp32(DKQ, DV, ncols);
-#endif // SYCL_FAST_FP16
-}
-
-static int ggml_sycl_fattn_tile_get_nthreads(const int DKQ, const int DV, const int ncols, const int cc) {
-    return (ggml_sycl_fattn_tile_get_config(DKQ, DV, ncols, cc) >> 0) & ((1 << 10) - 1);
-}
-
 static constexpr int ggml_sycl_fattn_tile_get_nthreads(const int DKQ, const int DV, const int ncols) {
     return (ggml_sycl_fattn_tile_get_config(DKQ, DV, ncols) >> 0) & ((1 << 10) - 1);
-}
-
-static int ggml_sycl_fattn_tile_get_occupancy(const int DKQ, const int DV, const int ncols, const int cc) {
-    return (ggml_sycl_fattn_tile_get_config(DKQ, DV, ncols, cc) >> 10) & ((1 << 4) - 1);
 }
 
 static constexpr int ggml_sycl_fattn_tile_get_occupancy(const int DKQ, const int DV, const int ncols) {
     return (ggml_sycl_fattn_tile_get_config(DKQ, DV, ncols) >> 10) & ((1 << 4) - 1);
 }
 
-static int ggml_sycl_fattn_tile_get_nbatch_fa(const int DKQ, const int DV, const int ncols, const int cc) {
-    return (ggml_sycl_fattn_tile_get_config(DKQ, DV, ncols, cc) >> 14) & ((1 << 9) - 1);
-}
-
 static constexpr int ggml_sycl_fattn_tile_get_nbatch_fa(const int DKQ, const int DV, const int ncols) {
     return (ggml_sycl_fattn_tile_get_config(DKQ, DV, ncols) >> 14) & ((1 << 9) - 1);
-}
-
-static int ggml_sycl_fattn_tile_get_nbatch_K(const int DKQ, const int DV, const int ncols, const int cc) {
-    return (ggml_sycl_fattn_tile_get_config(DKQ, DV, ncols, cc) >> 23) & ((1 << 9) - 1);
 }
 
 static constexpr int ggml_sycl_fattn_tile_get_nbatch_K(const int DKQ, const int DV, const int ncols) {
@@ -883,39 +786,23 @@ static __dpct_inline__ void flash_attn_tile_iter_KQ(T_vec_dot * const Q_tmp,
     }
     sycl::group_barrier(item_ct1.get_group());
 
-#ifdef SYCL_FAST_FP16
     static_assert((nbatch_K/2) % cpy_ne == 0, "bad nbatch_K");
 #pragma unroll
     for (int k_KQ_1 = 0; k_KQ_1 < nbatch_K/2; k_KQ_1 += cpy_ne) {
         __dpct_align__(16) sycl::half2 K_k[nbatch_fa / (np * warp_size)][cpy_ne];
         __dpct_align__(16) sycl::half2 Q_k[cpw][cpy_ne];
-#else
-    static_assert(nbatch_K % cpy_ne == 0, "bad nbatch_K");
-#pragma unroll
-    for (int k_KQ_1 = 0; k_KQ_1 < nbatch_K; k_KQ_1 += cpy_ne) {
-        __dpct_align__(16) float K_k[nbatch_fa/(np*warp_size)][cpy_ne];
-        __dpct_align__(16) float Q_k[cpw][cpy_ne];
-#endif // SYCL_FAST_FP16
 
 #pragma unroll
         for (int i_KQ_0 = 0; i_KQ_0 < nbatch_fa; i_KQ_0 += np*warp_size) {
             const int i_KQ = i_KQ_0 + (item_ct1.get_local_id(1) % np) * warp_size + item_ct1.get_local_id(2);
 
-#ifdef SYCL_FAST_FP16
             ggml_sycl_memcpy_1<cpy_nb>(&K_k[i_KQ_0/(np*warp_size)], &KV_tmp[i_KQ*(nbatch_K/2 + cpy_ne) + k_KQ_1]);
-#else
-            ggml_sycl_memcpy_1<cpy_nb>(&K_k[i_KQ_0/(np*warp_size)], &KV_tmp[i_KQ*(nbatch_K   + cpy_ne) + k_KQ_1]);
-#endif // SYCL_FAST_FP16
         }
 #pragma unroll
         for (int jc0 = 0; jc0 < cpw; ++jc0) {
             const int jc = jc0 + (item_ct1.get_local_id(1) / np) * cpw;
 
-#ifdef SYCL_FAST_FP16
             ggml_sycl_memcpy_1<cpy_nb>(&Q_k[jc0], &Q_tmp[jc*(DKQ/2) + k_KQ_0/2 + k_KQ_1]);
-#else
-            ggml_sycl_memcpy_1<cpy_nb>(&Q_k[jc0], &Q_tmp[jc* DKQ    + k_KQ_0   + k_KQ_1]);
-#endif // SYCL_FAST_FP16
         }
 
 #pragma unroll
@@ -995,11 +882,7 @@ static __dpct_inline__ void flash_attn_tile_iter(T_vec_dot * const Q_tmp,
 
     constexpr int DVp = (DV + 2*warp_size - 1) & ~(2*warp_size - 1); // DV padded to multiple of 2*warp_size.
 
-#ifdef SYCL_FAST_FP16
     constexpr int KQ_cs = cpw < 2*cpy_ne ? cpw : 2*cpy_ne;
-#else
-    constexpr int KQ_cs = cpw < 1*cpy_ne ? cpw : 1*cpy_ne;
-#endif // SYCL_FAST_FP16
     static_assert(cpw % KQ_cs == 0, "bad KQ_cs");
     const int k_VKQ_sup = k_VKQ_max - k_VKQ_0; // k supremum, only smaller k values have valid KV data
 
@@ -1031,11 +914,11 @@ static __dpct_inline__ void flash_attn_tile_iter(T_vec_dot * const Q_tmp,
         for (int i_KQ_0 = 0; i_KQ_0 < nbatch_fa; i_KQ_0 += np*warp_size) {
             const int i_KQ = i_KQ_0 + (item_ct1.get_local_id(1) % np) * warp_size + item_ct1.get_local_id(2);
 
-#if defined(SYCL_FAST_FP16) && !defined(GGML_SYCL_F16)
+#ifndef GGML_SYCL_F16
             // Without the v_dot2_f32_f16 instruction there is a higher risk of numerical overflow in the KQ calculation.
             // Therefore, scale down Q values and apply the inverse scale the FP32 KQ values afterwards again.
             KQ_acc[i_KQ_0/(np*warp_size)*cpw + jc0] *= 4.0f;
-#endif // defined(SYCL_FAST_FP16) && !defined(GGML_SYCL_F16)
+#endif // !GGML_SYCL_F16
 
             if (use_logit_softcap) {
                 KQ_acc[(i_KQ_0 / (np * warp_size)) * cpw + jc0] =
@@ -1085,11 +968,7 @@ static __dpct_inline__ void flash_attn_tile_iter(T_vec_dot * const Q_tmp,
     // Calculate KQ softmax, write to shared KQ buffer, re-scale VKQ accumulators:
 #pragma unroll
     for (int jc0 = 0; jc0 < cpw; jc0 += KQ_cs) {
-#ifdef SYCL_FAST_FP16
         __dpct_align__(16) sycl::half tmp[nbatch_fa / (np * warp_size)][KQ_cs];
-#else
-        __dpct_align__(16) float tmp[nbatch_fa/(np*warp_size)][KQ_cs];
-#endif // SYCL_FAST_FP16
 
 #pragma unroll
         for (int jc1 = 0; jc1 < KQ_cs; ++jc1) {
@@ -1111,20 +990,12 @@ static __dpct_inline__ void flash_attn_tile_iter(T_vec_dot * const Q_tmp,
             }
             KQ_sum[jc] = KQ_sum[jc]*KQ_max_scale + KQ_sum_add;
 
-#ifdef SYCL_FAST_FP16
             const sycl::half2 KQ_max_scale_h2 = sycl::half2(KQ_max_scale, KQ_max_scale);
 #pragma unroll
             for (int i0 = 0; i0 < DVp/2; i0 += warp_size) {
                 VKQ[jc*((DVp/2)/warp_size) + i0/warp_size].x() *= KQ_max_scale_h2.x();
                 VKQ[jc*((DVp/2)/warp_size) + i0/warp_size].y() *= KQ_max_scale_h2.y();
             }
-#else
-#pragma unroll
-            for (int i0 = 0; i0 < DVp/2; i0 += warp_size) {
-                VKQ[jc*((DVp/2)/warp_size) + i0/warp_size].x() *= KQ_max_scale;
-                VKQ[jc*((DVp/2)/warp_size) + i0/warp_size].y() *= KQ_max_scale;
-            }
-#endif // SYCL_FAST_FP16
         }
 
 #pragma unroll
@@ -1161,7 +1032,6 @@ static __dpct_inline__ void flash_attn_tile_iter(T_vec_dot * const Q_tmp,
         }
         sycl::group_barrier(item_ct1.get_group());
 
-#ifdef SYCL_FAST_FP16
 #pragma unroll
         for (int k1 = 0; k1 < nbatch_V; k1 += np) {
             __dpct_align__(16) sycl::half2 V_k[(DVp / 2) / warp_size];
@@ -1198,35 +1068,6 @@ static __dpct_inline__ void flash_attn_tile_iter(T_vec_dot * const Q_tmp,
                 }
             }
         }
-#else
-#pragma unroll
-        for (int k1 = 0; k1 < nbatch_V; k1 += np) {
-            __dpct_align__(16) sycl::float2 V_k[(DVp/2)/warp_size];
-            __dpct_align__(16) float  KQ_k[cpw];
-
-            constexpr int cpy_ne_D = cpy_ne < DVp/warp_size ? cpy_ne : DVp/warp_size;
-#pragma unroll
-            for (int i0 = 0; i0 < DVp; i0 += warp_size*cpy_ne_D) {
-                ggml_sycl_memcpy_1<cpy_ne_D*4>(&V_k[i0/(2*warp_size)], &KV_tmp[(k1 + item_ct1.get_local_id(1) % np)*DV + i0 + item_ct1.get_local_id(2)*cpy_ne_D]);
-            }
-#pragma unroll
-            for (int jc_VKQ_0 = 0; jc_VKQ_0 < cpw; jc_VKQ_0 += KQ_cs) {
-                const int jc_KQ = jc_VKQ_0/KQ_cs + (item_ct1.get_local_id(1) / np)*(cpw/KQ_cs);
-
-                ggml_sycl_memcpy_1<KQ_cs*sizeof(float)>(
-                    &KQ_k[jc_VKQ_0], KQ + jc_KQ*(nbatch_fa*KQ_cs) + (k0 + k1 + item_ct1.get_local_id(1) % np)*KQ_cs);
-            }
-
-#pragma unroll
-            for (int i0 = 0; i0 < DVp/2; i0 += warp_size) {
-#pragma unroll
-                for (int jc_VKQ_0 = 0; jc_VKQ_0 < cpw; ++jc_VKQ_0) {
-                    VKQ[jc_VKQ_0*((DVp/2)/warp_size) + i0/warp_size].x() += V_k[i0/warp_size].x()*KQ_k[jc_VKQ_0];
-                    VKQ[jc_VKQ_0*((DVp/2)/warp_size) + i0/warp_size].y() += V_k[i0/warp_size].y()*KQ_k[jc_VKQ_0];
-                }
-            }
-        }
-#endif // SYCL_FAST_FP16
         sycl::group_barrier(item_ct1.get_group());
     }
 }
@@ -1354,7 +1195,6 @@ static void flash_attn_tile(const char *  Q,
     constexpr size_t lsm_int = (q8_KV && int_qk) ?
         (size_t) ncols * DKQ + sizeof(float) * (ncols * (DKQ/32) + nbatch_fa * (nbatch_K/32)) : 0;
 
-#ifdef SYCL_FAST_FP16
     constexpr size_t lsm_size1 = ncols * DKQ/2 ;
     constexpr size_t lsm_size2 = nbatch_fa * (nbatch_K/2 + cpy_ne) + DVp-DV ;
     constexpr size_t lsm_size3 = ncols * nbatch_fa;
@@ -1375,25 +1215,6 @@ static void flash_attn_tile(const char *  Q,
     __dpct_align__(16) sycl::half2 VKQ[cpw * ((DVp / 2) / warp_size)] = {
         { 0.0f, 0.0f }
     };
-#else
-    constexpr size_t lsm_size1 = ncols * DKQ ;
-    constexpr size_t lsm_size2 = nbatch_fa * (nbatch_K + cpy_ne) + DVp-DV;
-    constexpr size_t lsm_size3 = ncols * nbatch_fa;
-    constexpr size_t lsm_size4 = nwarps;
-
-    constexpr size_t local_share_mem_size = (lsm_size1 + lsm_size2 +lsm_size3 + lsm_size4) * sizeof(float) + lsm_int;
-
-    syclex::work_group_static<char[local_share_mem_size]> lsm;
-
-    float *Q_tmp = (float *)&lsm;
-    float *KV_tmp = Q_tmp +lsm_size1;
-    float *KQ = KV_tmp+lsm_size2;
-    float *KQ_max_new_shared = KQ+lsm_size3;
-
-    __dpct_align__(16) sycl::float2 VKQ[cpw * ((DVp/2)/warp_size)] = {{0.0f, 0.0f}};
-
-
-#endif // SYCL_FAST_FP16
 
     char  * Q_i8 = nullptr;
     float * Q_d  = nullptr;
@@ -1438,26 +1259,20 @@ static void flash_attn_tile(const char *  Q,
                     tmp_f[i1] *= scale;
                 }
 
-#ifdef SYCL_FAST_FP16
                 __dpct_align__(16) sycl::half2 tmp_h2[cpy_ne_D / 2];
 #pragma unroll
                 for (int i1 = 0; i1 < cpy_ne_D; i1 += 2) {
                     tmp_h2[i1/2] = make_half2(tmp_f[i1 + 0], tmp_f[i1 + 1]);
-#if defined(SYCL_FAST_FP16) && !defined(GGML_SYCL_F16)
+#ifndef GGML_SYCL_F16
                     // Without the v_dot2_f32_f16 instruction there is a higher risk of numerical overflow in the KQ calculation.
                     // Therefore, scale down Q values and apply the inverse scale the FP32 KQ values afterwards again.
                     tmp_h2[i1 / 2] *= sycl::half2(0.25f, 0.25f);
-#endif // defined(SYCL_FAST_FP16) && !defined(GGML_SYCL_F16)
+#endif // !GGML_SYCL_F16
                 }
                 ggml_sycl_memcpy_1<sizeof(tmp_h2)>(
                     &Q_tmp[jc * (DKQ / 2) + i0 / 2 + (item_ct1.get_local_id(1) % np) * (warp_size * cpy_ne_D / 2) +
                            item_ct1.get_local_id(2) * (cpy_ne_D / 2)],
                     tmp_h2);
-#else
-                ggml_sycl_memcpy_1<sizeof(tmp_f)>(
-                    &Q_tmp[jc* DKQ    + i0   + (item_ct1.get_local_id(1) % np)*(warp_size*cpy_ne_D)   + item_ct1.get_local_id(2)* cpy_ne_D],
-                    tmp_f);
-#endif // SYCL_FAST_FP16
             }
         }
     }
@@ -1476,19 +1291,12 @@ static void flash_attn_tile(const char *  Q,
             const int jc = cb / (DKQ/32);
             const int b  = cb % (DKQ/32);
             float v[32];
-#ifdef SYCL_FAST_FP16
 #pragma unroll
             for (int t = 0; t < 16; ++t) {
                 const sycl::half2 h = Q_tmp[jc*(DKQ/2) + b*16 + t];
                 v[2*t + 0] = (float) h.x();
                 v[2*t + 1] = (float) h.y();
             }
-#else
-#pragma unroll
-            for (int t = 0; t < 32; ++t) {
-                v[t] = Q_tmp[jc*DKQ + b*32 + t];
-            }
-#endif // SYCL_FAST_FP16
             float amax = 0.0f;
 #pragma unroll
             for (int t = 0; t < 32; ++t) {
@@ -1557,17 +1365,11 @@ static void flash_attn_tile(const char *  Q,
         static_assert(cpw == 1, "bad cpw");
         static_assert(nbatch_fa*nbatch_K >= nwarps*DVp, "KV_tmp too small");
 
-#ifdef SYCL_FAST_FP16
         sycl::half2 * VKQ_combine = (sycl::half2 *) KV_tmp;
-#else
-        float * VKQ_combine    = (float *) KV_tmp;
-#endif // SYCL_FAST_FP16
 
         float * KQ_sum_combine = (float *) Q_tmp;
 
         if (item_ct1.get_local_id(1) % np != 0) {
-
-#ifdef SYCL_FAST_FP16
             constexpr int cpy_ne_D = cpy_ne < (DVp/2)/warp_size ? cpy_ne : (DVp/2)/warp_size;
 #pragma unroll
             for (int i0 = 0; i0 < DVp/2; i0 += warp_size*cpy_ne_D) {
@@ -1575,16 +1377,6 @@ static void flash_attn_tile(const char *  Q,
                     &VKQ_combine[item_ct1.get_local_id(1) * (DVp / 2) + i0 + item_ct1.get_local_id(2) * cpy_ne_D],
                     &VKQ[i0 / warp_size]);
             }
-#else
-
-            constexpr int cpy_ne_D = cpy_ne < DVp/warp_size ? cpy_ne : DVp/warp_size;
-
-#pragma unroll
-            for (int i0 = 0; i0 < DVp; i0 += warp_size*cpy_ne_D) {
-                ggml_sycl_memcpy_1<cpy_ne_D*4>(
-                    &VKQ_combine[item_ct1.get_local_id(1)*DVp + i0 + item_ct1.get_local_id(2)*cpy_ne_D], ((const float *) VKQ) + i0/warp_size);
-            }
-#endif // SYCL_FAST_FP16
 
             if (item_ct1.get_local_id(2) == 0) {
                 KQ_sum_combine[item_ct1.get_local_id(1)] = KQ_sum[0];
@@ -1596,7 +1388,6 @@ static void flash_attn_tile(const char *  Q,
 
 #pragma unroll
         for (int ip = 1; ip < np; ++ip) {
-#ifdef SYCL_FAST_FP16
             constexpr int cpy_ne_D = cpy_ne < (DVp/2)/warp_size ? cpy_ne : (DVp/2)/warp_size;
 #pragma unroll
             for (int i0 = 0; i0 < DVp/2; i0 += warp_size*cpy_ne_D) {
@@ -1608,18 +1399,6 @@ static void flash_attn_tile(const char *  Q,
                     VKQ[i0/warp_size + i1] += tmp[i1];
                 }
             }
-#else
-            constexpr int cpy_ne_D = cpy_ne < DVp/warp_size ? cpy_ne : DVp/warp_size;
-#pragma unroll
-            for (int i0 = 0; i0 < DVp; i0 += warp_size*cpy_ne_D) {
-                __dpct_align__(16) float tmp[cpy_ne_D];
-                ggml_sycl_memcpy_1<cpy_ne_D*4>(tmp, &VKQ_combine[(item_ct1.get_local_id(1) + ip)*DVp + i0 + item_ct1.get_local_id(2)*cpy_ne_D]);
-#pragma unroll
-                for (int i1 = 0; i1 < cpy_ne_D; ++i1) {
-                    ((float *)VKQ)[i0/warp_size + i1] += tmp[i1];
-                }
-            }
-#endif // SYCL_FAST_FP16
 
             KQ_sum[0] += KQ_sum_combine[item_ct1.get_local_id(1) + ip];
         }
@@ -1639,19 +1418,11 @@ static void flash_attn_tile(const char *  Q,
             const float val = sycl::native::exp((float) (sink - KQ_max[jc0]));
             KQ_sum[jc0] = KQ_sum[jc0]*KQ_max_scale + val;
 
-#ifdef SYCL_FAST_FP16
             const sycl::half2 KQ_max_scale_h2 = sycl::half2(KQ_max_scale, KQ_max_scale);
 #pragma unroll
             for (int i0 = 0; i0 < DVp/2; i0 += warp_size) {
                 VKQ[jc0*((DVp/2)/warp_size) + i0/warp_size] *= KQ_max_scale_h2;
             }
-#else
-#pragma unroll
-            for (int i0 = 0; i0 < DVp/2; i0 += warp_size) {
-                VKQ[jc0*((DVp/2)/warp_size) + i0/warp_size].x() *= KQ_max_scale;
-                VKQ[jc0*((DVp/2)/warp_size) + i0/warp_size].y() *= KQ_max_scale;
-            }
-#endif // SYCL_FAST_FP16
         }
     }
 
@@ -1673,7 +1444,6 @@ static void flash_attn_tile(const char *  Q,
             ((sequence * int(ne01.z()) + col_Q_0 + j) * ne02 + head0 + c) * item_ct1.get_group_range(1) +
             item_ct1.get_group(1);
 
-#ifdef SYCL_FAST_FP16
         constexpr int cpy_ne_D = cpy_ne/2 < (DVp/2)/warp_size ? cpy_ne/2 : (DVp/2)/warp_size;
 #pragma unroll
         for (int i0 = 0; i0 < DVp/2; i0 += warp_size*cpy_ne_D) {
@@ -1690,22 +1460,6 @@ static void flash_attn_tile(const char *  Q,
                     &dst[j_dst_unrolled * DV + 2 * i0 + item_ct1.get_local_id(2) * (2 * cpy_ne_D)], tmp);
             }
         }
-#else
-        constexpr int cpy_ne_D = cpy_ne < DVp/warp_size ? cpy_ne : DVp/warp_size;
-#pragma unroll
-        for (int i0 = 0; i0 < DVp; i0 += warp_size*cpy_ne_D) {
-            if (i0 + warp_size*cpy_ne_D <= DV || i0 + item_ct1.get_local_id(2)*cpy_ne_D < DV) {
-#pragma unroll
-                for (int i1 = 0; i1 < cpy_ne_D/2; ++i1) {
-                    VKQ[jc0*((DVp/2)/warp_size) + i0/(2*warp_size) + i1].x() *= scale;
-                    VKQ[jc0*((DVp/2)/warp_size) + i0/(2*warp_size) + i1].y() *= scale;
-                }
-                ggml_sycl_memcpy_1<cpy_ne_D*4>(
-                    &dst[j_dst_unrolled*DV + i0 + item_ct1.get_local_id(2)*cpy_ne_D],
-                    &VKQ[jc0*((DVp/2)/warp_size) + i0/(2*warp_size)]);
-            }
-        }
-#endif // SYCL_FAST_FP16
 
         if (item_ct1.get_group_range(1) != 1 && item_ct1.get_local_id(2) == 0) {
             dst_meta[j_dst_unrolled] = make_float2(KQ_max[jc0], KQ_sum[jc0]);
@@ -1830,8 +1584,6 @@ template <int DKQ, int DV, int ncols2, bool use_logit_softcap, bool bias_indexed
 static void launch_fattn_tile_switch_ncols1(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * Q = dst->src[0];
 
-    const int id        = ggml_sycl_get_device();
-    const int cc        = ggml_sycl_info().devices[id].cc;
     const int warp_size = WARP_32_SIZE; //can't support WARP_16_SIZE
 
     constexpr size_t nbytes_shared = 0;
@@ -1840,8 +1592,8 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_sycl_context & ctx, ggm
         static_assert(ncols2 == 1, "bias_indexed requires ncols2 == 1");
         const auto launch = [&](auto cols) {
             constexpr int cols_per_block = decltype(cols)::value;
-            const int nwarps    = ggml_sycl_fattn_tile_get_nthreads (DKQ, DV, cols_per_block, cc) / warp_size;
-            const int nbatch_fa = ggml_sycl_fattn_tile_get_nbatch_fa(DKQ, DV, cols_per_block, cc);
+            const int nwarps    = ggml_sycl_fattn_tile_get_nthreads (DKQ, DV, cols_per_block) / warp_size;
+            const int nbatch_fa = ggml_sycl_fattn_tile_get_nbatch_fa(DKQ, DV, cols_per_block);
             launch_fattn<DV, cols_per_block, 1,
                 flash_attn_tile<DKQ, DV, cols_per_block, 1, use_logit_softcap, warp_size, true>, warp_size>
                 (ctx, dst, nwarps, nbytes_shared, nbatch_fa, true, true);
@@ -1876,16 +1628,16 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_sycl_context & ctx, ggm
         static const int tile_wide = ggml_sycl_get_env("GGML_SYCL_FA_TILE_WIDE", 30);
         if (tile_wide == 30 && Q->ne[1] > 4 && Q->ne[1] <= 5) {
             constexpr int cols_per_block = 30;
-            const int nwarps    = ggml_sycl_fattn_tile_get_nthreads (DKQ, DV, cols_per_block, cc) / warp_size;
-            const int nbatch_fa = ggml_sycl_fattn_tile_get_nbatch_fa(DKQ, DV, cols_per_block, cc);
+            const int nwarps    = ggml_sycl_fattn_tile_get_nthreads (DKQ, DV, cols_per_block) / warp_size;
+            const int nbatch_fa = ggml_sycl_fattn_tile_get_nbatch_fa(DKQ, DV, cols_per_block);
             launch_fattn_tile_one<DKQ, DV, cols_per_block/ncols2, ncols2, use_logit_softcap, warp_size>
                 (ctx, dst, nwarps, nbytes_shared, nbatch_fa);
             return;
         }
         if (tile_wide == 48 && Q->ne[1] > 4 && Q->ne[1] <= 8) {
             constexpr int cols_per_block = 48;
-            const int nwarps    = ggml_sycl_fattn_tile_get_nthreads (DKQ, DV, cols_per_block, cc) / warp_size;
-            const int nbatch_fa = ggml_sycl_fattn_tile_get_nbatch_fa(DKQ, DV, cols_per_block, cc);
+            const int nwarps    = ggml_sycl_fattn_tile_get_nthreads (DKQ, DV, cols_per_block) / warp_size;
+            const int nbatch_fa = ggml_sycl_fattn_tile_get_nbatch_fa(DKQ, DV, cols_per_block);
             launch_fattn_tile_one<DKQ, DV, cols_per_block/ncols2, ncols2, use_logit_softcap, warp_size>
                 (ctx, dst, nwarps, nbytes_shared, nbatch_fa);
             return;
@@ -1895,24 +1647,24 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_sycl_context & ctx, ggm
             // spec-draft-n-max + 1 tokens at once (4 in production), and with
             // ncols1 = 2 that needs two tiles, each re-reading the whole cache.
             constexpr int cols_per_block = 24;
-            const int nwarps    = ggml_sycl_fattn_tile_get_nthreads (DKQ, DV, cols_per_block, cc) / warp_size;
-            const int nbatch_fa = ggml_sycl_fattn_tile_get_nbatch_fa(DKQ, DV, cols_per_block, cc);
+            const int nwarps    = ggml_sycl_fattn_tile_get_nthreads (DKQ, DV, cols_per_block) / warp_size;
+            const int nbatch_fa = ggml_sycl_fattn_tile_get_nbatch_fa(DKQ, DV, cols_per_block);
             launch_fattn_tile_one<DKQ, DV, cols_per_block/ncols2, ncols2, use_logit_softcap, warp_size>
                 (ctx, dst, nwarps, nbytes_shared, nbatch_fa);
             return;
         }
         if (Q->ne[1] > 1) {
             constexpr int cols_per_block = 12;
-            const int nwarps    = ggml_sycl_fattn_tile_get_nthreads (DKQ, DV, cols_per_block, cc) / warp_size;
-            const int nbatch_fa = ggml_sycl_fattn_tile_get_nbatch_fa(DKQ, DV, cols_per_block, cc);
+            const int nwarps    = ggml_sycl_fattn_tile_get_nthreads (DKQ, DV, cols_per_block) / warp_size;
+            const int nbatch_fa = ggml_sycl_fattn_tile_get_nbatch_fa(DKQ, DV, cols_per_block);
             launch_fattn_tile_one<DKQ, DV, cols_per_block/ncols2, ncols2, use_logit_softcap, warp_size>
                 (ctx, dst, nwarps, nbytes_shared, nbatch_fa);
             return;
         }
         {
             constexpr int cols_per_block = 6;
-            const int nwarps    = ggml_sycl_fattn_tile_get_nthreads (DKQ, DV, cols_per_block, cc) / warp_size;
-            const int nbatch_fa = ggml_sycl_fattn_tile_get_nbatch_fa(DKQ, DV, cols_per_block, cc);
+            const int nwarps    = ggml_sycl_fattn_tile_get_nthreads (DKQ, DV, cols_per_block) / warp_size;
+            const int nbatch_fa = ggml_sycl_fattn_tile_get_nbatch_fa(DKQ, DV, cols_per_block);
             launch_fattn_tile_one<DKQ, DV, cols_per_block/ncols2, ncols2, use_logit_softcap, warp_size>
                 (ctx, dst, nwarps, nbytes_shared, nbatch_fa);
             return;
@@ -1927,8 +1679,8 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_sycl_context & ctx, ggm
         if constexpr (ncols2 <= 32 && ncols2 != 6) {
             if (Q->ne[1] > 16/ncols2) {
                 constexpr int cols_per_block = 32;
-                const int nwarps    = ggml_sycl_fattn_tile_get_nthreads (DKQ, DV, cols_per_block, cc) / warp_size;
-                const int nbatch_fa = ggml_sycl_fattn_tile_get_nbatch_fa(DKQ, DV, cols_per_block, cc);
+                const int nwarps    = ggml_sycl_fattn_tile_get_nthreads (DKQ, DV, cols_per_block) / warp_size;
+                const int nbatch_fa = ggml_sycl_fattn_tile_get_nbatch_fa(DKQ, DV, cols_per_block);
                 launch_fattn_tile_one<DKQ, DV, cols_per_block/ncols2, ncols2, use_logit_softcap, warp_size>
                     (ctx, dst, nwarps, nbytes_shared, nbatch_fa);
                 return;
@@ -1937,8 +1689,8 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_sycl_context & ctx, ggm
         if constexpr (ncols2 <= 16) {
             if (Q->ne[1] > 8/ncols2) {
                 constexpr int cols_per_block = 16;
-                const int nwarps    = ggml_sycl_fattn_tile_get_nthreads (DKQ, DV, cols_per_block, cc) / warp_size;
-                const int nbatch_fa = ggml_sycl_fattn_tile_get_nbatch_fa(DKQ, DV, cols_per_block, cc);
+                const int nwarps    = ggml_sycl_fattn_tile_get_nthreads (DKQ, DV, cols_per_block) / warp_size;
+                const int nbatch_fa = ggml_sycl_fattn_tile_get_nbatch_fa(DKQ, DV, cols_per_block);
                 launch_fattn_tile_one<DKQ, DV, cols_per_block/ncols2, ncols2, use_logit_softcap, warp_size>
                     (ctx, dst, nwarps, nbytes_shared, nbatch_fa);
                 return;
@@ -1947,8 +1699,8 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_sycl_context & ctx, ggm
         if constexpr (ncols2 <= 8) {
             if (Q->ne[1] > 4/ncols2) {
                 constexpr int cols_per_block = 8;
-                const int nwarps    = ggml_sycl_fattn_tile_get_nthreads (DKQ, DV, cols_per_block, cc) / warp_size;
-                const int nbatch_fa = ggml_sycl_fattn_tile_get_nbatch_fa(DKQ, DV, cols_per_block, cc);
+                const int nwarps    = ggml_sycl_fattn_tile_get_nthreads (DKQ, DV, cols_per_block) / warp_size;
+                const int nbatch_fa = ggml_sycl_fattn_tile_get_nbatch_fa(DKQ, DV, cols_per_block);
                 launch_fattn_tile_one<DKQ, DV, cols_per_block/ncols2, ncols2, use_logit_softcap, warp_size>
                     (ctx, dst, nwarps, nbytes_shared, nbatch_fa);
                 return;
@@ -1959,8 +1711,8 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_sycl_context & ctx, ggm
     if constexpr (ncols2 <= 4) {
         if (Q->ne[1] > 2/ncols2) {
             constexpr int cols_per_block = 4;
-            const int nwarps    = ggml_sycl_fattn_tile_get_nthreads (DKQ, DV, cols_per_block, cc) / warp_size;
-            const int nbatch_fa = ggml_sycl_fattn_tile_get_nbatch_fa(DKQ, DV, cols_per_block, cc);
+            const int nwarps    = ggml_sycl_fattn_tile_get_nthreads (DKQ, DV, cols_per_block) / warp_size;
+            const int nbatch_fa = ggml_sycl_fattn_tile_get_nbatch_fa(DKQ, DV, cols_per_block);
             launch_fattn_tile_one<DKQ, DV, cols_per_block/ncols2, ncols2, use_logit_softcap, warp_size>
                 (ctx, dst, nwarps, nbytes_shared, nbatch_fa);
             return;
@@ -1969,8 +1721,8 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_sycl_context & ctx, ggm
 
     if constexpr (ncols2 <= 2) {
         constexpr int cols_per_block = 2;
-        const int nwarps    = ggml_sycl_fattn_tile_get_nthreads (DKQ, DV, cols_per_block, cc) / warp_size;
-        const int nbatch_fa = ggml_sycl_fattn_tile_get_nbatch_fa(DKQ, DV, cols_per_block, cc);
+        const int nwarps    = ggml_sycl_fattn_tile_get_nthreads (DKQ, DV, cols_per_block) / warp_size;
+        const int nbatch_fa = ggml_sycl_fattn_tile_get_nbatch_fa(DKQ, DV, cols_per_block);
         launch_fattn_tile_one<DKQ, DV, cols_per_block/ncols2, ncols2, use_logit_softcap, warp_size>
             (ctx, dst, nwarps, nbytes_shared, nbatch_fa);
         return;
@@ -1978,8 +1730,8 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_sycl_context & ctx, ggm
 
     {
         constexpr int cols_per_block = ncols2*2;
-        const int nwarps    = ggml_sycl_fattn_tile_get_nthreads (DKQ, DV, cols_per_block, cc) / warp_size;
-        const int nbatch_fa = ggml_sycl_fattn_tile_get_nbatch_fa(DKQ, DV, cols_per_block, cc);
+        const int nwarps    = ggml_sycl_fattn_tile_get_nthreads (DKQ, DV, cols_per_block) / warp_size;
+        const int nbatch_fa = ggml_sycl_fattn_tile_get_nbatch_fa(DKQ, DV, cols_per_block);
         launch_fattn_tile_one<DKQ, DV, cols_per_block/ncols2, ncols2, use_logit_softcap, warp_size>
             (ctx, dst, nwarps, nbytes_shared, nbatch_fa);
         return;

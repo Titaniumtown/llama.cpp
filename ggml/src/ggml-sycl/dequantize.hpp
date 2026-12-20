@@ -23,9 +23,9 @@ typedef void (*dequantize_kernel_t_reorder)(const void *d, const int64_t ib, con
                                             const int iqs, dfloat2 &v);
 typedef void (*dequantize_kernel_f32_t)(const void * vx, const int64_t ib, const int iqs, float & v0, float & v1);
 
-#if QK_K == 256
+static_assert(QK_K == 256, "K-quant and IQ dequant assumes QK_K == 256");
+
 static inline void get_scale_min_k4(int j, const uint8_t * q, uint8_t & d, uint8_t & m);
-#endif
 
 static __dpct_inline__ void dequantize_q2_0(const void *vx, const int64_t ib,
                                             const int iqs, dfloat2 &v) {
@@ -95,21 +95,6 @@ static __dpct_inline__ void dequantize_q4_0_reorder(const void *d_ptr, const int
 #endif // GGML_SYCL_F16
 }
 
-static __dpct_inline__ void dequantize_q1_0_reorder(const void *d_ptr, const int64_t ib, const void *qs,
-                                            const int iqs, dfloat2 &v) {
-    // Q1_0 reorder layout: scale values followed by quantized bits
-    const dfloat d = (const dfloat)*((const sycl::half*)d_ptr+ib);
-
-    const int bit_index_0 = iqs + 0;
-    const int bit_index_1 = iqs + 1;
-
-    const int bit_0 = (*((const uint8_t *)qs + bit_index_0 / 8) >> (bit_index_0 % 8)) & 1;
-    const int bit_1 = (*((const uint8_t *)qs + bit_index_1 / 8) >> (bit_index_1 % 8)) & 1;
-
-    v.x() = (2 * bit_0 - 1) * d;
-    v.y() = (2 * bit_1 - 1) * d;
-}
-
 static __dpct_inline__ void dequantize_q1_0(const void *vx, const int64_t ib,
                                             const int iqs, dfloat2 &v) {
     const block_q1_0 * x = (const block_q1_0 *) vx;
@@ -151,7 +136,6 @@ static __dpct_inline__ void dequantize_q4_1(const void *vx, const int64_t ib,
 
 static __dpct_inline__ void dequantize_q4_K(const void *vx, const int64_t ib,
                                             const int iqs, dfloat2 &v) {
-#if QK_K == 256
     const block_q4_K * x = (const block_q4_K *) vx;
     const sycl::half2 dm = x[ib].dm;
     const float dall = dm[0];
@@ -175,14 +159,10 @@ static __dpct_inline__ void dequantize_q4_K(const void *vx, const int64_t ib,
 
     v.x() = dequantize_one(iqs + 0);
     v.y() = dequantize_one(iqs + 1);
-#else
-    GGML_ABORT("Q4_K dequantize not supported for QK_K != 256");
-#endif
 }
 
 static __dpct_inline__ void dequantize_q4_K_f32(const void *vx, const int64_t ib,
                                                 const int iqs, float &v0, float &v1) {
-#if QK_K == 256
     const block_q4_K * x = (const block_q4_K *) vx;
     const sycl::half2 dm = x[ib].dm;
     const float dall = dm[0];
@@ -208,14 +188,10 @@ static __dpct_inline__ void dequantize_q4_K_f32(const void *vx, const int64_t ib
 
     v0 = dequantize_one(iqs + 0);
     v1 = dequantize_one(iqs + 1);
-#else
-    GGML_ABORT("Q4_K dequantize not supported for QK_K != 256");
-#endif
 }
 
 static __dpct_inline__ void dequantize_q2_K(const void *vx, const int64_t ib,
                                             const int iqs, dfloat2 &v) {
-#if QK_K == 256
     const block_q2_K * x = (const block_q2_K *) vx;
     const float dall = x[ib].dm[0];
     const float dmin = x[ib].dm[1];
@@ -237,14 +213,10 @@ static __dpct_inline__ void dequantize_q2_K(const void *vx, const int64_t ib,
 
     v.x() = dequantize_one(iqs + 0);
     v.y() = dequantize_one(iqs + 1);
-#else
-    GGML_ABORT("Q2_K dequantize not supported for QK_K != 256");
-#endif
 }
 
 static __dpct_inline__ void dequantize_q2_K_f32(const void *vx, const int64_t ib,
                                                 const int iqs, float &v0, float &v1) {
-#if QK_K == 256
     const block_q2_K * x = (const block_q2_K *) vx;
     const float dall = x[ib].dm[0];
     const float dmin = x[ib].dm[1];
@@ -266,14 +238,10 @@ static __dpct_inline__ void dequantize_q2_K_f32(const void *vx, const int64_t ib
 
     v0 = dequantize_one(iqs + 0);
     v1 = dequantize_one(iqs + 1);
-#else
-    GGML_ABORT("Q2_K dequantize not supported for QK_K != 256");
-#endif
 }
 
 static __dpct_inline__ void dequantize_q3_K(const void *vx, const int64_t ib,
                                             const int iqs, dfloat2 &v) {
-#if QK_K == 256
     const block_q3_K * x = (const block_q3_K *) vx;
     const float d_all = x[ib].d;
 
@@ -303,14 +271,10 @@ static __dpct_inline__ void dequantize_q3_K(const void *vx, const int64_t ib,
 
     v.x() = dequantize_one(iqs + 0);
     v.y() = dequantize_one(iqs + 1);
-#else
-    GGML_ABORT("Q3_K dequantize not supported for QK_K != 256");
-#endif
 }
 
 static __dpct_inline__ void dequantize_q5_K(const void *vx, const int64_t ib,
                                             const int iqs, dfloat2 &v) {
-#if QK_K == 256
     const block_q5_K * x = (const block_q5_K *) vx;
     const float dall = x[ib].dm[0];
     const float dmin = x[ib].dm[1];
@@ -339,14 +303,10 @@ static __dpct_inline__ void dequantize_q5_K(const void *vx, const int64_t ib,
 
     v.x() = dequantize_one(iqs + 0);
     v.y() = dequantize_one(iqs + 1);
-#else
-    GGML_ABORT("Q5_K dequantize not supported for QK_K != 256");
-#endif
 }
 
 static __dpct_inline__ void dequantize_q5_K_f32(const void *vx, const int64_t ib,
                                                 const int iqs, float &v0, float &v1) {
-#if QK_K == 256
     const block_q5_K * x = (const block_q5_K *) vx;
     const float dall = x[ib].dm[0];
     const float dmin = x[ib].dm[1];
@@ -375,14 +335,10 @@ static __dpct_inline__ void dequantize_q5_K_f32(const void *vx, const int64_t ib
 
     v0 = dequantize_one(iqs + 0);
     v1 = dequantize_one(iqs + 1);
-#else
-    GGML_ABORT("Q5_K dequantize not supported for QK_K != 256");
-#endif
 }
 
 static __dpct_inline__ void dequantize_q6_K(const void *vx, const int64_t ib,
                                             const int iqs, dfloat2 &v) {
-#if QK_K == 256
     const block_q6_K * x = (const block_q6_K *) vx;
     const float d = x[ib].d;
 
@@ -419,9 +375,6 @@ static __dpct_inline__ void dequantize_q6_K(const void *vx, const int64_t ib,
 
     v.x() = dequantize_one(iqs + 0);
     v.y() = dequantize_one(iqs + 1);
-#else
-    GGML_ABORT("Q6_K dequantize not supported for QK_K != 256");
-#endif
 }
 
 static __dpct_inline__ void dequantize_mxfp4(const void *vx, const int64_t ib,
@@ -456,7 +409,6 @@ static __dpct_inline__ void dequantize_nvfp4(const void *vx, const int64_t ib,
 
 static __dpct_inline__ void dequantize_iq2_xxs(const void *vx, const int64_t ib,
                                                const int iqs, dfloat2 &v) {
-#if QK_K == 256
     const block_iq2_xxs * x = (const block_iq2_xxs *) vx;
 
     auto dequantize_one = [&](const int idx) -> dfloat {
@@ -477,14 +429,10 @@ static __dpct_inline__ void dequantize_iq2_xxs(const void *vx, const int64_t ib,
 
     v.x() = dequantize_one(iqs + 0);
     v.y() = dequantize_one(iqs + 1);
-#else
-    GGML_ABORT("IQ2_XXS dequantize not supported for QK_K != 256");
-#endif
 }
 
 static __dpct_inline__ void dequantize_iq2_xs(const void *vx, const int64_t ib,
                                               const int iqs, dfloat2 &v) {
-#if QK_K == 256
     const block_iq2_xs * x = (const block_iq2_xs *) vx;
 
     auto dequantize_one = [&](const int idx) -> dfloat {
@@ -503,14 +451,10 @@ static __dpct_inline__ void dequantize_iq2_xs(const void *vx, const int64_t ib,
 
     v.x() = dequantize_one(iqs + 0);
     v.y() = dequantize_one(iqs + 1);
-#else
-    GGML_ABORT("IQ2_XS dequantize not supported for QK_K != 256");
-#endif
 }
 
 static __dpct_inline__ void dequantize_iq2_s(const void *vx, const int64_t ib,
                                              const int iqs, dfloat2 &v) {
-#if QK_K == 256
     const block_iq2_s * x = (const block_iq2_s *) vx;
 
     auto dequantize_one = [&](const int idx) -> dfloat {
@@ -529,14 +473,10 @@ static __dpct_inline__ void dequantize_iq2_s(const void *vx, const int64_t ib,
 
     v.x() = dequantize_one(iqs + 0);
     v.y() = dequantize_one(iqs + 1);
-#else
-    GGML_ABORT("IQ2_S dequantize not supported for QK_K != 256");
-#endif
 }
 
 static __dpct_inline__ void dequantize_iq3_xxs(const void *vx, const int64_t ib,
                                                const int iqs, dfloat2 &v) {
-#if QK_K == 256
     const block_iq3_xxs * x = (const block_iq3_xxs *) vx;
 
     auto dequantize_one = [&](const int idx) -> dfloat {
@@ -561,14 +501,10 @@ static __dpct_inline__ void dequantize_iq3_xxs(const void *vx, const int64_t ib,
 
     v.x() = dequantize_one(iqs + 0);
     v.y() = dequantize_one(iqs + 1);
-#else
-    GGML_ABORT("IQ3_XXS dequantize not supported for QK_K != 256");
-#endif
 }
 
 static __dpct_inline__ void dequantize_iq3_s(const void *vx, const int64_t ib,
                                              const int iqs, dfloat2 &v) {
-#if QK_K == 256
     const block_iq3_s * x = (const block_iq3_s *) vx;
 
     auto dequantize_one = [&](const int idx) -> dfloat {
@@ -593,14 +529,10 @@ static __dpct_inline__ void dequantize_iq3_s(const void *vx, const int64_t ib,
 
     v.x() = dequantize_one(iqs + 0);
     v.y() = dequantize_one(iqs + 1);
-#else
-    GGML_ABORT("IQ3_S dequantize not supported for QK_K != 256");
-#endif
 }
 
 static __dpct_inline__ void dequantize_iq1_s(const void *vx, const int64_t ib,
                                              const int iqs, dfloat2 &v) {
-#if QK_K == 256
     const block_iq1_s * x = (const block_iq1_s *) vx;
 
     auto dequantize_one = [&](const int idx) -> dfloat {
@@ -620,14 +552,10 @@ static __dpct_inline__ void dequantize_iq1_s(const void *vx, const int64_t ib,
 
     v.x() = dequantize_one(iqs + 0);
     v.y() = dequantize_one(iqs + 1);
-#else
-    GGML_ABORT("IQ1_S dequantize not supported for QK_K != 256");
-#endif
 }
 
 static __dpct_inline__ void dequantize_iq1_m(const void *vx, const int64_t ib,
                                              const int iqs, dfloat2 &v) {
-#if QK_K == 256
     const block_iq1_m * x = (const block_iq1_m *) vx;
 
     auto dequantize_one = [&](const int idx) -> dfloat {
@@ -655,9 +583,6 @@ static __dpct_inline__ void dequantize_iq1_m(const void *vx, const int64_t ib,
 
     v.x() = dequantize_one(iqs + 0);
     v.y() = dequantize_one(iqs + 1);
-#else
-    GGML_ABORT("IQ1_M dequantize not supported for QK_K != 256");
-#endif
 }
 
 static __dpct_inline__ void dequantize_iq4_nl(const void *vx, const int64_t ib,
@@ -687,7 +612,6 @@ static __dpct_inline__ void dequantize_iq4_nl_reorder(const void * d_ptr, const 
 
 static __dpct_inline__ void dequantize_iq4_xs(const void *vx, const int64_t ib,
                                               const int iqs, dfloat2 &v) {
-#if QK_K == 256
     const block_iq4_xs * x = (const block_iq4_xs *) vx;
 
     auto dequantize_one = [&](const int idx) -> dfloat {
@@ -704,9 +628,6 @@ static __dpct_inline__ void dequantize_iq4_xs(const void *vx, const int64_t ib,
 
     v.x() = dequantize_one(iqs + 0);
     v.y() = dequantize_one(iqs + 1);
-#else
-    GGML_ABORT("IQ4_XS dequantize not supported for QK_K != 256");
-#endif
 }
 
 static __dpct_inline__ void dequantize_q5_0(const void *vx, const int64_t ib,
@@ -858,25 +779,6 @@ static void dequantize_block_q4_0_reorder_wide(const void * __restrict__ vx, dst
     *reinterpret_cast<sycl::vec<dst_t, 4> *>(yb + QK4_0/2) = hi.convert<dst_t, sycl::rounding_mode::automatic>();
 }
 
-// Dequantize Q8_0 from reorder layout: [all qs (k bytes)][all d values]
-template<typename dst_t>
-static void dequantize_block_q8_0_reorder(const void * __restrict__ vx, dst_t * __restrict__ yy, int64_t k,
-                                  const sycl::nd_item<3> &item_ct1) {
-    // two values per thread, like dequantize_block<dequantize_q8_0>; the reorder layout keeps all qs contiguous
-    // grid-stride loop because the launcher may shrink the work-group to keep the global range below INT_MAX
-    // float math, not dequantize_q8_0_reorder: that helper computes in half with GGML_SYCL_F16, which changes f32 output
-    const int8_t *     qs     = (const int8_t *) vx;
-    const sycl::half * d_ptr  = (const sycl::half *) ((const uint8_t *) vx + k);
-    const int64_t      stride = 2 * item_ct1.get_local_range(2) * item_ct1.get_group_range(2);
-
-    for (int64_t i = 2 * item_ct1.get_global_id(2); i < k; i += stride) {
-        const float d = float(d_ptr[i / QK8_0]);
-
-        yy[i + 0] = d * qs[i + 0];
-        yy[i + 1] = d * qs[i + 1];
-    }
-}
-
 template<typename dst_t>
 static void dequantize_block_q8_0_reorder_wide(const void * __restrict__ vx, dst_t * __restrict__ yy, int64_t k,
                                                const sycl::id<1> idx) {
@@ -937,7 +839,6 @@ static void dequantize_block_q2_K(const void * __restrict__ vx, dst_t * __restri
     const block_q2_K * x = (const block_q2_K *) vx;
 
     const int64_t tid = item_ct1.get_local_id(2);
-#if QK_K == 256
     const int64_t n   = tid/32;
     const int64_t l   = tid - 32*n;
     const int64_t is  = 8*n + l/16;
@@ -951,24 +852,11 @@ static void dequantize_block_q2_K(const void * __restrict__ vx, dst_t * __restri
     y[l+32] = dall * (x[i].scales[is+2] & 0xF) * ((q >> 2) & 3) - dmin * (x[i].scales[is+2] >> 4);
     y[l+64] = dall * (x[i].scales[is+4] & 0xF) * ((q >> 4) & 3) - dmin * (x[i].scales[is+4] >> 4);
     y[l+96] = dall * (x[i].scales[is+6] & 0xF) * ((q >> 6) & 3) - dmin * (x[i].scales[is+6] >> 4);
-#else
-    const int64_t is = tid/16;  // 0 or 1
-    const int64_t il = tid%16;  // 0...15
-    const uint8_t q = x[i].qs[il] >> (2*is);
-    dst_t * y = yy + i*QK_K + 16*is + il;
-
-    float dall = x[i].dm[0];
-    float dmin = x[i].dm[1];
-    y[ 0] = dall * (x[i].scales[is+0] & 0xF) * ((q >> 0) & 3) - dmin * (x[i].scales[is+0] >> 4);
-    y[32] = dall * (x[i].scales[is+2] & 0xF) * ((q >> 4) & 3) - dmin * (x[i].scales[is+2] >> 4);
-#endif
-
 }
 
 template<typename dst_t>
 static void dequantize_block_q2_K_reorder(const void * __restrict__ vx, dst_t * __restrict__ yy, const int64_t i,
                                           const sycl::nd_item<3> & item_ct1, int64_t n_blocks) {
-#if QK_K == 256
     if (i >= n_blocks) {
         return;
     }
@@ -1002,14 +890,6 @@ static void dequantize_block_q2_K_reorder(const void * __restrict__ vx, dst_t * 
         v[j] = dall * (sc0 & 0xF) * ((q4[j] >> shift) & 3) - dmin * (sc0 >> 4);
     }
     *reinterpret_cast<sycl::vec<dst_t, 4> *>(yy + 128 * n + eh0) = v;
-#else
-    GGML_UNUSED(vx);
-    GGML_UNUSED(yy);
-    GGML_UNUSED(i);
-    GGML_UNUSED(item_ct1);
-    GGML_UNUSED(n_blocks);
-    GGML_ABORT("Q2_K reorder dequantize not supported for QK_K != 256");
-#endif
 }
 
 template<typename dst_t>
@@ -1019,7 +899,6 @@ static void dequantize_block_q3_K(const void * __restrict__ vx, dst_t * __restri
     const int64_t i = item_ct1.get_group(2);
     const block_q3_K * x = (const block_q3_K *) vx;
 
-#if QK_K == 256
     const int64_t r = item_ct1.get_local_id(2) / 4;
     const int64_t tid = r/2;
     const int64_t is0 = r%2;
@@ -1043,34 +922,11 @@ static void dequantize_block_q3_K(const void * __restrict__ vx, dst_t * __restri
     const uint8_t * hm = x[i].hmask;
 
     for (int l = l0; l < l0+4; ++l) y[l] = dl * ((int8_t)((q[l] >> shift) & 3) - ((hm[l] & m) ? 0 : 4));
-#else
-    const int64_t tid = item_ct1.get_local_id(2);
-    const int64_t is  = tid/16;  // 0 or 1
-    const int64_t il  = tid%16;  // 0...15
-    const int64_t im  = il/8;    // 0...1
-    const int64_t in  = il%8;    // 0...7
-
-    dst_t * y = yy + i*QK_K + 16*is + il;
-
-    const uint8_t q = x[i].qs[il] >> (2*is);
-    const uint8_t h = x[i].hmask[in] >> (2*is + im);
-    const float   d = (float)x[i].d;
-
-    if (is == 0) {
-        y[ 0] = d * ((x[i].scales[0] & 0xF) - 8) * ((int8_t)((q >> 0) & 3) - ((h >> 0) & 1 ? 0 : 4));
-        y[32] = d * ((x[i].scales[1] & 0xF) - 8) * ((int8_t)((q >> 4) & 3) - ((h >> 4) & 1 ? 0 : 4));
-    } else {
-        y[ 0] = d * ((x[i].scales[0] >>  4) - 8) * ((int8_t)((q >> 0) & 3) - ((h >> 0) & 1 ? 0 : 4));
-        y[32] = d * ((x[i].scales[1] >>  4) - 8) * ((int8_t)((q >> 4) & 3) - ((h >> 4) & 1 ? 0 : 4));
-    }
-#endif
-
 }
 
 template<typename dst_t>
 static void dequantize_block_q3_K_reorder(const void * __restrict__ vx, dst_t * __restrict__ yy, const int64_t i,
                                           const sycl::nd_item<3> & item_ct1, int64_t n_blocks) {
-#if QK_K == 256
     if (i >= n_blocks) {
         return;
     }
@@ -1117,17 +973,8 @@ static void dequantize_block_q3_K_reorder(const void * __restrict__ vx, dst_t * 
         v[jj] = dl * ((int8_t) ((q[l0 + jj] >> shift) & 3) - ((hm[l0 + jj] & m) ? 0 : 4));
     }
     *reinterpret_cast<sycl::vec<dst_t, 4> *>(y + l0) = v;
-#else
-    GGML_UNUSED(vx);
-    GGML_UNUSED(yy);
-    GGML_UNUSED(i);
-    GGML_UNUSED(item_ct1);
-    GGML_UNUSED(n_blocks);
-    GGML_ABORT("Q3_K reorder dequantize not supported for QK_K != 256");
-#endif
 }
 
-#if QK_K == 256
 static inline void get_scale_min_k4(int j, const uint8_t * q, uint8_t & d, uint8_t & m) {
     if (j < 4) {
         d = q[j] & 63;
@@ -1137,7 +984,6 @@ static inline void get_scale_min_k4(int j, const uint8_t * q, uint8_t & d, uint8
         m = (q[j+4] >>  4) | ((q[j-0] >> 6) << 4);
     }
 }
-#endif
 
 // Work-items that cover one 256-weight K-quant block: four 64-element chunks, 8 work-items
 // per chunk, 4 qs bytes per work-item.
@@ -1174,7 +1020,6 @@ static inline void dequantize_q4_K_wide_one(dst_t * __restrict__ y, const uint8_
 template <typename dst_t>
 static void dequantize_block_q4_K_wide(const void * __restrict__ vx, dst_t * __restrict__ yy, int64_t nb,
                                        const sycl::nd_item<1> & it) {
-    static_assert(QK_K == 256, "wide K-quant dequant assumes QK_K == 256");
     const int64_t g   = it.get_global_id(0);
     const int64_t b   = g / SYCL_DEQK_WI_PER_BLOCK;
     const int     tid = (int) (g % SYCL_DEQK_WI_PER_BLOCK);
@@ -1277,7 +1122,6 @@ static inline void dequantize_q5_K_wide_one(dst_t * __restrict__ y, const uint8_
 template <typename dst_t>
 static void dequantize_block_q5_K_wide(const void * __restrict__ vx, dst_t * __restrict__ yy, int64_t nb,
                                        const sycl::nd_item<1> & it) {
-    static_assert(QK_K == 256, "wide K-quant dequant assumes QK_K == 256");
     const int64_t g   = it.get_global_id(0);
     const int64_t b   = g / SYCL_DEQK_WI_PER_BLOCK;
     const int     tid = (int) (g % SYCL_DEQK_WI_PER_BLOCK);
@@ -1291,8 +1135,6 @@ static void dequantize_block_q5_K_wide(const void * __restrict__ vx, dst_t * __r
 template <typename dst_t>
 static void dequantize_block_q5_K_reorder(const void * __restrict__ vx, dst_t * __restrict__ yy, const int64_t ib,
                                           uint8_t * scales_local, const sycl::nd_item<3> & item_ct1, int64_t n_blocks) {
-
-#if QK_K == 256
     // remapped decomposition: 32 threads, each emitting two aligned vec<dst_t,4>
     // from four consecutive ql/qh bytes; a 4-element run shares one scale pair,
     // so the per-element math and output are identical to the 64-thread kernel.
@@ -1346,10 +1188,6 @@ static void dequantize_block_q5_K_reorder(const void * __restrict__ vx, dst_t * 
 
     *reinterpret_cast<sycl::vec<dst_t, 4> *>(y +  0) = lo;
     *reinterpret_cast<sycl::vec<dst_t, 4> *>(y + 32) = hi;
-#else
-    GGML_UNUSED(ib); GGML_UNUSED(tid); GGML_UNUSED(yy); GGML_UNUSED(scales_local); GGML_UNUSED(n_blocks);
-    GGML_ABORT("Q5_K reorder dequantize not supported for QK_K != 256");
-#endif
 }
 
 template<typename dst_t>
@@ -1358,7 +1196,6 @@ static void dequantize_block_q6_K(const void * __restrict__ vx, dst_t * __restri
     const block_q6_K * x = (const block_q6_K *) vx;
 
     const int64_t i = item_ct1.get_group(2);
-#if QK_K == 256
 
     // assume 64 threads - this is very slightly better than the one below
     const int64_t tid = item_ct1.get_local_id(2);
@@ -1378,24 +1215,6 @@ static void dequantize_block_q6_K(const void * __restrict__ vx, dst_t * __restri
     y[32] = d * sc[2] * ((int8_t)((ql[32] & 0xF) | (((qh >> 2) & 3) << 4)) - 32);
     y[64] = d * sc[4] * ((int8_t)((ql[ 0]  >> 4) | (((qh >> 4) & 3) << 4)) - 32);
     y[96] = d * sc[6] * ((int8_t)((ql[32]  >> 4) | (((qh >> 6) & 3) << 4)) - 32);
-#else
-
-    // assume 32 threads
-    const int64_t tid = item_ct1.get_local_id(2);
-    const int64_t ip  = tid/16;         // 0 or 1
-    const int64_t il  = tid - 16*ip;    // 0...15
-
-    dst_t * y = yy + i*QK_K + 16*ip + il;
-
-    const float d = x[i].d;
-
-    const uint8_t   ql = x[i].ql[16*ip + il];
-    const uint8_t   qh = x[i].qh[il] >> (2*ip);
-    const int8_t  * sc = x[i].scales;
-
-    y[ 0] = d * sc[ip+0] * ((int8_t)((ql & 0xF) | (((qh >> 0) & 3) << 4)) - 32);
-    y[32] = d * sc[ip+2] * ((int8_t)((ql  >> 4) | (((qh >> 4) & 3) << 4)) - 32);
-#endif
 }
 
 // Each thread owns `m` CONSECUTIVE elements of each of the four output runs, so each run is
@@ -1590,7 +1409,6 @@ static void dequantize_block_iq2_xxs(const void * __restrict__ vx, dst_t * __res
     const block_iq2_xxs * x = (const block_iq2_xxs  *) vx;
 
     const int64_t tid = item_ct1.get_local_id(2);
-#if QK_K == 256
     const int64_t il = tid/8; // 0...3
     const int64_t ib = tid%8; // 0...7
     dst_t * y = yy + i*QK_K + 32*ib + 8*il;
@@ -1601,10 +1419,6 @@ static void dequantize_block_iq2_xxs(const void * __restrict__ vx, dst_t * __res
     const float d = (float)x[i].d * (0.5f + (aux32 >> 28)) * 0.25f;
     const uint8_t signs = ksigns_iq2xs_ptr[(aux32 >> 7*il) & 127];
     for (int j = 0; j < 8; ++j) y[j] = d * grid[j] * (signs & kmask_iq2xs_ptr[j] ? -1.f : 1.f);
-#else
-    assert(false);
-#endif
-
 }
 
 template<typename dst_t>
@@ -1618,7 +1432,6 @@ static void dequantize_block_iq2_xs(const void * __restrict__ vx, dst_t * __rest
     const block_iq2_xs * x = (const block_iq2_xs *) vx;
 
     const int64_t tid = item_ct1.get_local_id(2);
-#if QK_K == 256
     const int64_t il = tid/8; // 0...3
     const int64_t ib = tid%8; // 0...7
     dst_t * y = yy + i*QK_K + 32*ib + 8*il;
@@ -1627,10 +1440,6 @@ static void dequantize_block_iq2_xs(const void * __restrict__ vx, dst_t * __rest
     const float d = (float)x[i].d * (0.5f + ((x[i].scales[ib] >> 4*(il/2)) & 0xf)) * 0.25f;
     const uint8_t signs = ksigns_iq2xs[q2[il] >> 9];
     for (int j = 0; j < 8; ++j) y[j] = d * grid[j] * (signs & kmask_iq2xs[j] ? -1.f : 1.f);
-#else
-    assert(false);
-#endif
-
 }
 
 template <typename dst_t>
@@ -1642,7 +1451,6 @@ dequantize_block_iq2_s(const void *__restrict__ vx, dst_t *__restrict__ yy,
     const block_iq2_s * x = (const block_iq2_s *) vx;
 
     const int64_t tid = item_ct1.get_local_id(2);
-#if QK_K == 256
     const int64_t il = tid/8; // 0...3
     const int64_t ib = tid%8; // 0...7
     dst_t * y = yy + i*QK_K + 32*ib + 8*il;
@@ -1652,11 +1460,6 @@ dequantize_block_iq2_s(const void *__restrict__ vx, dst_t *__restrict__ yy,
 #pragma unroll
     for (int j = 0; j < 8; ++j)
         y[j] = d * grid[j] * (signs & kmask_iq2xs[j] ? -1.f : 1.f);
-#else
-    assert(false);
-
-#endif
-
 }
 
 template<typename dst_t>
@@ -1670,7 +1473,6 @@ static void dequantize_block_iq3_xxs(const void * __restrict__ vx, dst_t * __res
     const block_iq3_xxs * x = (const block_iq3_xxs  *) vx;
 
     const int64_t tid = item_ct1.get_local_id(2);
-#if QK_K == 256
     const int64_t il = tid/8; // 0...3
     const int64_t ib = tid%8; // 0...7
     dst_t * y = yy + i*QK_K + 32*ib + 8*il;
@@ -1685,10 +1487,6 @@ static void dequantize_block_iq3_xxs(const void * __restrict__ vx, dst_t * __res
         y[j+0] = d * grid1[j] * (signs & kmask_iq2xs[j+0] ? -1.f : 1.f);
         y[j+4] = d * grid2[j] * (signs & kmask_iq2xs[j+4] ? -1.f : 1.f);
     }
-#else
-    assert(false);
-#endif
-
 }
 
 template<typename dst_t>
@@ -1698,7 +1496,6 @@ static void dequantize_block_iq3_xxs_reorder(const void * __restrict__ vx, dst_t
                                              const uint8_t * ksigns_iq2xs,
                                              const uint8_t * kmask_iq2xs) {
     const int64_t tid = item_ct1.get_local_id(2);
-#if QK_K == 256
     const int64_t il = tid / 8;
     const int64_t ib = tid % 8;
     const uint8_t * base = static_cast<const uint8_t *>(vx);
@@ -1720,17 +1517,6 @@ static void dequantize_block_iq3_xxs_reorder(const void * __restrict__ vx, dst_t
     }
     *reinterpret_cast<sycl::vec<dst_t, 4> *>(y + 0) = lo;
     *reinterpret_cast<sycl::vec<dst_t, 4> *>(y + 4) = hi;
-#else
-    GGML_UNUSED(vx);
-    GGML_UNUSED(yy);
-    GGML_UNUSED(i);
-    GGML_UNUSED(item_ct1);
-    GGML_UNUSED(nb);
-    GGML_UNUSED(iq3xxs_grid);
-    GGML_UNUSED(ksigns_iq2xs);
-    GGML_UNUSED(kmask_iq2xs);
-    GGML_ABORT("IQ3_XXS reorder dequantization requires QK_K == 256");
-#endif
 }
 
 template <typename dst_t>
@@ -1743,7 +1529,6 @@ dequantize_block_iq3_s(const void *__restrict__ vx, dst_t *__restrict__ yy,
     const block_iq3_s * x = (const block_iq3_s *) vx;
 
     const int64_t tid = item_ct1.get_local_id(2);
-#if QK_K == 256
     const int64_t il = tid/8; // 0...3
     const int64_t ib = tid%8; // 0...7
     dst_t * y = yy + i*QK_K + 32*ib + 8*il;
@@ -1757,10 +1542,6 @@ dequantize_block_iq3_s(const void *__restrict__ vx, dst_t *__restrict__ yy,
         y[j+0] = d * grid1[j] * (signs & kmask_iq2xs[j+0] ? -1.f : 1.f);
         y[j+4] = d * grid2[j] * (signs & kmask_iq2xs[j+4] ? -1.f : 1.f);
     }
-#else
-    assert(false);
-#endif
-
 }
 
 template <typename dst_t>
@@ -1769,7 +1550,6 @@ dequantize_block_iq3_s_reorder(const void * __restrict__ vx, dst_t * __restrict_
                                const sycl::nd_item<3> & item_ct1, const int64_t nb,
                                const uint8_t * kmask_iq2xs, const uint32_t * iq3s_grid) {
     const int64_t tid = item_ct1.get_local_id(2);
-#if QK_K == 256
     const int64_t il = tid / 8;
     const int64_t ib = tid % 8;
     const uint8_t * base = static_cast<const uint8_t *>(vx);
@@ -1796,16 +1576,6 @@ dequantize_block_iq3_s_reorder(const void * __restrict__ vx, dst_t * __restrict_
     }
     *reinterpret_cast<sycl::vec<dst_t, 4> *>(y + 0) = lo;
     *reinterpret_cast<sycl::vec<dst_t, 4> *>(y + 4) = hi;
-#else
-    GGML_UNUSED(vx);
-    GGML_UNUSED(yy);
-    GGML_UNUSED(i);
-    GGML_UNUSED(item_ct1);
-    GGML_UNUSED(nb);
-    GGML_UNUSED(kmask_iq2xs);
-    GGML_UNUSED(iq3s_grid);
-    GGML_ABORT("IQ3_S reorder dequantization requires QK_K == 256");
-#endif
 }
 
 template <typename dst_t>
@@ -1818,7 +1588,6 @@ dequantize_block_iq1_s(const void *__restrict__ vx, dst_t *__restrict__ yy,
     const block_iq1_s * x = (const block_iq1_s  *) vx;
 
     const int64_t tid = item_ct1.get_local_id(2);
-#if QK_K == 256
     const int64_t il = tid/8; // 0...3
     const int64_t ib = tid%8; // 0...7
     dst_t * y = yy + i*QK_K + 32*ib + 8*il;
@@ -1832,10 +1601,6 @@ dequantize_block_iq1_s(const void *__restrict__ vx, dst_t *__restrict__ yy,
     for (int j = 0; j < 8; ++j) {
         y[j] = d * (q[j] + delta);
     }
-#else
-    assert(false);
-#endif
-
 }
 
 template <typename dst_t>
@@ -1848,7 +1613,6 @@ dequantize_block_iq1_m(const void *__restrict__ vx, dst_t *__restrict__ yy,
     const block_iq1_m * x = (const block_iq1_m  *) vx;
 
     const int64_t tid = item_ct1.get_local_id(2);
-#if QK_K == 256
     const int64_t il = tid/8; // 0...3
     const int64_t ib = tid%8; // 0...7
     dst_t * y = yy + i*QK_K + 32*ib + 8*il;
@@ -1866,10 +1630,6 @@ dequantize_block_iq1_m(const void *__restrict__ vx, dst_t *__restrict__ yy,
     for (int j = 0; j < 8; ++j) {
         y[j] = d * (q[j] + delta);
     }
-#else
-    assert(false);
-#endif
-
 }
 
 template <typename dst_t>
@@ -2030,7 +1790,6 @@ static __dpct_inline__ void dequantize_block_iq4_xs_reorder(const void * __restr
 template <typename dst_t>
 static void dequantize_block_iq3_s_reorder_wide(const void * __restrict__ vx, dst_t * __restrict__ yy, int64_t nb,
                                                 const sycl::nd_item<1> & it) {
-    static_assert(QK_K == 256, "wide iq3_s dequant assumes QK_K == 256");
     // Compile-time guard for the index rules documented above: a plane's width must
     // equal the span its index rule actually addresses, or the rule leaves part of the
     // plane DEAD. The signs plane is the one that bites -- indexing it 4*(p>>1) + il

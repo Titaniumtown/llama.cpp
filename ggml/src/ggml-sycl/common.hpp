@@ -398,6 +398,7 @@ struct ggml_sycl_pool {
 
     virtual void * alloc(size_t size, size_t * actual_size) = 0;
     virtual void free(void * ptr, size_t size) = 0;
+    virtual int device_id() const { return -1; }
 };
 
 template<typename T>
@@ -421,9 +422,22 @@ struct ggml_sycl_pool_alloc {
 
     T * realloc(size_t size) {
         GGML_ASSERT(pool != nullptr);
-        if (ptr)
+        if (ptr) {
             pool->free(ptr, actual_size);
-        ptr = (T *) pool->alloc(size * sizeof(T), &this->actual_size);
+            ptr = nullptr;
+            actual_size = 0;
+        }
+        if (size == 0) {
+            return nullptr;
+        }
+        if (size > std::numeric_limits<size_t>::max() / sizeof(T)) {
+            GGML_ABORT("ggml-sycl: pool allocation overflow for %zu elements on device %d", size, pool->device_id());
+        }
+        const size_t bytes = size * sizeof(T);
+        ptr = (T *) pool->alloc(bytes, &this->actual_size);
+        if (ptr == nullptr) {
+            GGML_ABORT("ggml-sycl: pool allocation of %zu bytes failed on device %d", bytes, pool->device_id());
+        }
         return ptr;
     }
 
@@ -431,7 +445,18 @@ struct ggml_sycl_pool_alloc {
     T * alloc(size_t size) {
         GGML_ASSERT(pool != nullptr);
         GGML_ASSERT(ptr == nullptr);
-        ptr = (T *) pool->alloc(size * sizeof(T), &this->actual_size);
+        if (size == 0) {
+            actual_size = 0;
+            return nullptr;
+        }
+        if (size > std::numeric_limits<size_t>::max() / sizeof(T)) {
+            GGML_ABORT("ggml-sycl: pool allocation overflow for %zu elements on device %d", size, pool->device_id());
+        }
+        const size_t bytes = size * sizeof(T);
+        ptr = (T *) pool->alloc(bytes, &this->actual_size);
+        if (ptr == nullptr) {
+            GGML_ABORT("ggml-sycl: pool allocation of %zu bytes failed on device %d", bytes, pool->device_id());
+        }
         return ptr;
     }
 

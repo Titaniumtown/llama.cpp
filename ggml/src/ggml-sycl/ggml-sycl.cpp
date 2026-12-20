@@ -2198,6 +2198,8 @@ struct ggml_sycl_pool_leg : public ggml_sycl_pool {
 
     explicit ggml_sycl_pool_leg(queue_ptr qptr_, int device_) : device(device_), qptr(qptr_) {}
 
+    int device_id() const override { return device; }
+
     ~ggml_sycl_pool_leg() {
 #ifdef DEBUG_SYCL_POOL
         int    n_cached    = 0;
@@ -2289,7 +2291,7 @@ struct ggml_sycl_pool_leg : public ggml_sycl_pool {
 
         SYCL_CHECK(CHECK_TRY_ERROR(ptr = (void *)ggml_sycl_malloc_device(look_ahead_size, *qptr, GGML_SYCL_MEM_POOL_LEG)));
         if (!ptr) {
-            GGML_LOG_ERROR("%s: can't allocate %zu Bytes of memory on device/GPU\n", __func__, look_ahead_size);
+            GGML_LOG_ERROR("%s: can't allocate %zu Bytes of memory on device %d\n", __func__, look_ahead_size, device);
             return nullptr;
         }
 
@@ -2350,6 +2352,8 @@ struct ggml_sycl_pool_vmm : public ggml_sycl_pool {
         size_t    size;
     };
     std::vector<block> free_blocks;
+
+    int device_id() const override { return device; }
 
     explicit ggml_sycl_pool_vmm(queue_ptr qptr_, int device_) :
         device(device_),
@@ -2513,6 +2517,8 @@ struct ggml_sycl_pool_host : public ggml_sycl_pool {
     std::vector<ggml_sycl_buffer> buffer_pool = std::vector<ggml_sycl_buffer>(MAX_POOL_SIZE);
     size_t                        pool_size   = 0;
     int                           counter     = 0;
+
+    int device_id() const override { return device; }
 
     explicit ggml_sycl_pool_host(queue_ptr qptr_, int device_) : qptr(qptr_), device(device_) {}
 

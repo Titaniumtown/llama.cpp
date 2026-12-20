@@ -3534,7 +3534,7 @@ static void top_k_f32_sycl(
 
                 // NaN is never preferred, and every round still has a winner since k <= ncols
                 const float x     = tid < ncols ? src[row * ncols + tid] : -INFINITY;
-                const float val   = sycl::isnan(x) ? -INFINITY : x;
+                const float val   = ggml_sycl_f32_isnan(x) ? -INFINITY : x;
                 bool        taken = tid >= ncols;
                 for (int i = 0; i < k; i++) {
                     const float cand   = taken ? -INFINITY : val;

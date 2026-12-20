@@ -133,7 +133,7 @@ static void topk_moe_kernel(const float * __restrict__ logits,
     // always return false, which would cause the same expert to be selected repeatedly.
 #pragma unroll
     for (int i = 0; i < experts_per_thread; i++) {
-        if (sycl::isnan(wt[i])) {
+        if (ggml_sycl_f32_isnan(wt[i])) {
             wt[i] = -FLT_MAX;
         }
     }

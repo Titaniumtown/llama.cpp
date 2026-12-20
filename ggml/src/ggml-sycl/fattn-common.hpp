@@ -776,9 +776,8 @@ static void flash_attn_mask_to_KV_max(const sycl::half2 * __restrict__ mask,
 
 #pragma unroll
         for (int j = 0; j < ncols1; ++j) {
-            const sycl::float2 tmp =
-                mask[j * s31 + KV_max_sj / 2 + tid].template convert<float, sycl::rounding_mode::automatic>();
-            all_inf = all_inf && int(sycl::isinf((float) (tmp.x()))) && int(sycl::isinf((float) (tmp.y())));
+            const sycl::half2 tmp = mask[j * s31 + KV_max_sj / 2 + tid];
+            all_inf = all_inf && int(ggml_sycl_f16_isinf(tmp.x())) && int(ggml_sycl_f16_isinf(tmp.y()));
         }
 
         all_inf = warp_reduce_all<warp_size>(all_inf);

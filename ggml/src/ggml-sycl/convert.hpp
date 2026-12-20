@@ -42,25 +42,26 @@ to_fp16_nc_sycl_t ggml_get_src1_to_fp16_nc_sycl(ggml_type type);
 // AOT device images have no frexpf, and the kernels that call it share an image with every ADD and REPEAT kernel
 // (binbcast.cpp), so none of those could load.
 static inline uint8_t ggml_sycl_fp32_to_f8_e4m3(float x) {
-    const uint8_t sign = sycl::signbit(x) ? 0x80 : 0;
-    x                  = sycl::fabs(x);
-    if (sycl::isnan(x)) {
+    const uint32_t u     = sycl::bit_cast<uint32_t>(x);
+    const uint8_t  sign  = (uint8_t) ((u >> 24) & 0x80u);
+    const uint32_t abs_u = u & 0x7FFFFFFFu;
+    if (abs_u > 0x7F800000u) {
         return 0x7F;
     }
-    if (x == 0.0f) {
+    if (abs_u == 0u) {
         return sign;
     }
-    if (sycl::isinf(x) || x >= 448.0f) {
+    if (abs_u >= 0x43E00000u) {
         return sign | 0x7E;
     }
+    x = sycl::bit_cast<float>(abs_u);
     if (x < 0.015625f) {
         return sign | (uint8_t) ggml_round_to_nearest_even(x * 512.0f);
     }
     // x >= 2^-6 is normal: frexpf gives exponent (biased - 126) and twice its mantissa is x with exponent 0
-    const uint32_t bits        = sycl::bit_cast<uint32_t>(x);
-    const float    mantissa    = sycl::bit_cast<float>((bits & 0x7FFFFFu) | 0x3F800000u);
-    int            encoded_exp = (int) ((bits >> 23) & 0xFF) - 126 + 6;
-    int            encoded_man = ggml_round_to_nearest_even((mantissa - 1.0f) * 8.0f);
+    const float mantissa    = sycl::bit_cast<float>((abs_u & 0x7FFFFFu) | 0x3F800000u);
+    int         encoded_exp = (int) ((abs_u >> 23) & 0xFF) - 126 + 6;
+    int         encoded_man = ggml_round_to_nearest_even((mantissa - 1.0f) * 8.0f);
     if (encoded_man == 8) {
         encoded_man = 0;
         encoded_exp++;

@@ -166,6 +166,26 @@ static inline sycl::half ggml_sycl_f32_to_f16_sat(float x) {
     }
     return static_cast<sycl::half>(x);
 }
+
+static inline bool ggml_sycl_f32_isnan(float x) {
+    return (sycl::bit_cast<uint32_t>(x) & 0x7FFFFFFFu) > 0x7F800000u;
+}
+
+static inline bool ggml_sycl_f32_isinf(float x) {
+    return (sycl::bit_cast<uint32_t>(x) & 0x7FFFFFFFu) == 0x7F800000u;
+}
+
+static inline bool ggml_sycl_f32_isfinite(float x) {
+    return (sycl::bit_cast<uint32_t>(x) & 0x7F800000u) != 0x7F800000u;
+}
+
+static inline bool ggml_sycl_f16_isinf(sycl::half x) {
+    return (sycl::bit_cast<uint16_t>(x) & 0x7FFFu) == 0x7C00u;
+}
+
+static inline bool ggml_sycl_f16_isfinite(sycl::half x) {
+    return (sycl::bit_cast<uint16_t>(x) & 0x7C00u) != 0x7C00u;
+}
 extern int g_ggml_sycl_enable_flash_attention;
 extern int g_ggml_sycl_dev2dev_memcpy;
 extern int g_ggml_sycl_fa_onednn;

@@ -4462,6 +4462,7 @@ static bool ggml_sycl_mul_mat_vec_q_xmx(const ggml_backend_sycl_context & ctx,
                                         const char *                      src1_ddq_i,
                                         float *                           dst_dd_i,
                                         int64_t                           row_diff,
+                                        int64_t                           nrows_dst,
                                         int64_t                           src1_ncols,
                                         int64_t                           src1_padded_col_size,
                                         dpct::queue_ptr                   stream) {
@@ -4479,7 +4480,7 @@ static bool ggml_sycl_mul_mat_vec_q_xmx(const ggml_backend_sycl_context & ctx,
     }
 
     const int ne00 = src0->ne[0];
-    const int ldd  = dst->ne[0];
+    const int ldd  = (int) nrows_dst;
     if (!ggml_sycl_esimd::xmx_supported(src0_dd_i, ne00)) {
         return false;
     }
@@ -4547,17 +4548,13 @@ bool ggml_sycl_mul_mat_vec_q_glu_xmx(int              device,
 static void mul_mat_vec_q_col_group(ggml_backend_sycl_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
                                 ggml_tensor * dst, const char * src0_dd_i, const float * src1_ddf_i,
                                 const char * src1_ddq_i, float * dst_dd_i, const int64_t row_low,
-                                const int64_t row_high, const int64_t src1_ncols, const int64_t src1_padded_col_size,
-                                const dpct::queue_ptr & stream) {
+                                const int64_t row_high, const int64_t nrows_dst, const int64_t src1_ncols,
+                                const int64_t src1_padded_col_size, const dpct::queue_ptr & stream) {
     const int64_t ne00     = src0->ne[0];
     const int64_t row_diff = row_high - row_low;
 
-    int id;
-    SYCL_CHECK(CHECK_TRY_ERROR(id = get_current_device_id()));
     const size_t q8_1_ts = sizeof(block_q8_1);
     const size_t q8_1_bs = QK8_1;
-    // the main device has a larger memory buffer to hold the results from all GPUs
-    // nrows_dst == nrows of the matrix that the kernel writes into
 
     const auto * src0_extra = static_cast<const ggml_tensor_extra_gpu *>(dst->src[0]->extra);
     const bool   reordered  = src0_extra && src0_extra->optimized_feature.reorder;
@@ -4565,14 +4562,14 @@ static void mul_mat_vec_q_col_group(ggml_backend_sycl_context & ctx, const ggml_
     for (int i = 0; i < src1_ncols; i++) {
         const size_t src1_ddq_i_offset = i * src1_padded_col_size * q8_1_ts / q8_1_bs;
         const char * src1_ddq_i_bs     = src1_ddq_i + src1_ddq_i_offset;
-        float *      dst_dd_i_bs       = dst_dd_i + i * dst->ne[0];
+        float *      dst_dd_i_bs       = dst_dd_i + i * nrows_dst;
         // a reordered iq2 weight (MoE experts): true when it did every column at once
         auto reorder_iq = [&](auto tc) {
             constexpr ggml_type type = decltype(tc)::value;
             if (i == 0 && src1_ncols > 1 && src1_ncols <= 8) {
                 const int stride_col_y_bytes = src1_padded_col_size * q8_1_ts / q8_1_bs;
                 reorder_mul_mat_vec_iq_q8_1_sycl_switch_ncols<type>(src0_dd_i, src1_ddq_i, dst_dd_i, ne00, row_diff,
-                                                                     src1_ncols, stride_col_y_bytes, dst->ne[0], stream);
+                                                                     src1_ncols, stride_col_y_bytes, (int) nrows_dst, stream);
                 return true;
             }
             reorder_mul_mat_vec_iq_q8_1_sycl<type>(src0_dd_i, src1_ddq_i_bs, dst_dd_i_bs, ne00, row_diff, stream);
@@ -4584,7 +4581,7 @@ static void mul_mat_vec_q_col_group(ggml_backend_sycl_context & ctx, const ggml_
                     ((ggml_tensor_extra_gpu *) dst->src[0]->extra)->optimized_feature.reorder) {
                     if (i == 0 && src1_ncols > 1 && src1_ncols <= 8) {
                         const int stride_col_y_bytes = src1_padded_col_size * q8_1_ts / q8_1_bs;
-                        const int stride_col_dst     = dst->ne[0];
+                        const int stride_col_dst     = (int) nrows_dst;
                         GGML_SYCL_DEBUG("Calling reorder_mul_mat_vec_q4_0_q8_1_sycl_switch_ncols ncols=%d\n", (int)src1_ncols);
                         reorder_mul_mat_vec_q4_0_q8_1_sycl_switch_ncols(
                             src0_dd_i, src1_ddq_i, dst_dd_i, ne00, row_diff,
@@ -4596,7 +4593,7 @@ static void mul_mat_vec_q_col_group(ggml_backend_sycl_context & ctx, const ggml_
                     }
                 } else if (i == 0 && src1_ncols > 1 && src1_ncols <= 8) {
                     const int stride_col_y   = src1_padded_col_size / QK8_1;
-                    const int stride_col_dst = dst->ne[0];
+                    const int stride_col_dst = (int) nrows_dst;
                     GGML_SYCL_DEBUG("Calling mul_mat_vec_q4_0_q8_1_sycl_switch_ncols ncols=%d\n", (int)src1_ncols);
                     mul_mat_vec_q4_0_q8_1_sycl_switch_ncols(
                         src0_dd_i, src1_ddq_i, dst_dd_i, ne00, row_diff,
@@ -4610,7 +4607,7 @@ static void mul_mat_vec_q_col_group(ggml_backend_sycl_context & ctx, const ggml_
             case GGML_TYPE_Q4_1:
                 if (i == 0 && src1_ncols > 1 && src1_ncols <= 8) {
                     const int stride_col_y   = src1_padded_col_size / QK8_1;
-                    const int stride_col_dst = dst->ne[0];
+                    const int stride_col_dst = (int) nrows_dst;
                     GGML_SYCL_DEBUG("Calling mul_mat_vec_q4_1_q8_1_sycl_switch_ncols ncols=%d\n", (int)src1_ncols);
                     mul_mat_vec_q4_1_q8_1_sycl_switch_ncols(
                         src0_dd_i, src1_ddq_i, dst_dd_i, ne00, row_diff,
@@ -4623,7 +4620,7 @@ static void mul_mat_vec_q_col_group(ggml_backend_sycl_context & ctx, const ggml_
             case GGML_TYPE_Q5_0:
                 if (i == 0 && src1_ncols > 1 && src1_ncols <= 8) {
                     const int stride_col_y   = src1_padded_col_size / QK8_1;
-                    const int stride_col_dst = dst->ne[0];
+                    const int stride_col_dst = (int) nrows_dst;
                     GGML_SYCL_DEBUG("Calling mul_mat_vec_q5_0_q8_1_sycl_switch_ncols ncols=%d\n", (int)src1_ncols);
                     mul_mat_vec_q5_0_q8_1_sycl_switch_ncols(
                         src0_dd_i, src1_ddq_i, dst_dd_i, ne00, row_diff,
@@ -4636,7 +4633,7 @@ static void mul_mat_vec_q_col_group(ggml_backend_sycl_context & ctx, const ggml_
             case GGML_TYPE_Q5_1:
                 if (i == 0 && src1_ncols > 1 && src1_ncols <= 8) {
                     const int stride_col_y   = src1_padded_col_size / QK8_1;
-                    const int stride_col_dst = dst->ne[0];
+                    const int stride_col_dst = (int) nrows_dst;
                     GGML_SYCL_DEBUG("Calling mul_mat_vec_q5_1_q8_1_sycl_switch_ncols ncols=%d\n", (int)src1_ncols);
                     mul_mat_vec_q5_1_q8_1_sycl_switch_ncols(
                         src0_dd_i, src1_ddq_i, dst_dd_i, ne00, row_diff,
@@ -4651,7 +4648,7 @@ static void mul_mat_vec_q_col_group(ggml_backend_sycl_context & ctx, const ggml_
                     ((ggml_tensor_extra_gpu *) dst->src[0]->extra)->optimized_feature.reorder) {
                     if (i == 0 && src1_ncols > 1 && src1_ncols <= 8) {
                         const int stride_col_y_bytes = src1_padded_col_size * q8_1_ts / q8_1_bs;
-                        const int stride_col_dst     = dst->ne[0];
+                        const int stride_col_dst     = (int) nrows_dst;
                         GGML_SYCL_DEBUG("Calling reorder_mul_mat_vec_q8_0_q8_1_sycl_switch_ncols ncols=%d\n", (int)src1_ncols);
                         reorder_mul_mat_vec_q8_0_q8_1_sycl_switch_ncols(
                             src0_dd_i, src1_ddq_i, dst_dd_i, ne00, row_diff,
@@ -4663,7 +4660,7 @@ static void mul_mat_vec_q_col_group(ggml_backend_sycl_context & ctx, const ggml_
                     }
                 } else if (i == 0 && src1_ncols > 1 && src1_ncols <= 8) {
                     const int stride_col_y   = src1_padded_col_size / QK8_1;
-                    const int stride_col_dst = dst->ne[0];
+                    const int stride_col_dst = (int) nrows_dst;
                     GGML_SYCL_DEBUG("Calling mul_mat_vec_q8_0_q8_1_sycl_switch_ncols ncols=%d\n", (int)src1_ncols);
                     mul_mat_vec_q8_0_q8_1_sycl_switch_ncols(
                         src0_dd_i, src1_ddq_i, dst_dd_i, ne00, row_diff,
@@ -4677,7 +4674,7 @@ static void mul_mat_vec_q_col_group(ggml_backend_sycl_context & ctx, const ggml_
             case GGML_TYPE_Q1_0:
                 if (i == 0 && src1_ncols > 1 && src1_ncols <= 8) {
                     const int stride_col_y   = src1_padded_col_size / QK8_1;
-                    const int stride_col_dst = dst->ne[0];
+                    const int stride_col_dst = (int) nrows_dst;
                     GGML_SYCL_DEBUG("Calling mul_mat_vec_q1_0_q8_1_sycl_switch_ncols ncols=%d\n", (int)src1_ncols);
                     mul_mat_vec_q1_0_q8_1_sycl_switch_ncols(
                         src0_dd_i, src1_ddq_i, dst_dd_i, ne00, row_diff,
@@ -4691,7 +4688,7 @@ static void mul_mat_vec_q_col_group(ggml_backend_sycl_context & ctx, const ggml_
             case GGML_TYPE_Q2_0:
                 if (i == 0 && src1_ncols > 1 && src1_ncols <= 8) {
                     const int stride_col_y   = src1_padded_col_size / QK8_1;
-                    const int stride_col_dst = dst->ne[0];
+                    const int stride_col_dst = (int) nrows_dst;
                     GGML_SYCL_DEBUG("Calling mul_mat_vec_q2_0_q8_1_sycl_switch_ncols ncols=%d\n", (int)src1_ncols);
                     mul_mat_vec_q2_0_q8_1_sycl_switch_ncols(
                         src0_dd_i, src1_ddq_i, dst_dd_i, ne00, row_diff,
@@ -4707,7 +4704,7 @@ static void mul_mat_vec_q_col_group(ggml_backend_sycl_context & ctx, const ggml_
                     ((ggml_tensor_extra_gpu *) dst->src[0]->extra)->optimized_feature.reorder) {
                     if (i == 0 && src1_ncols > 1 && src1_ncols <= 8) {
                         const int stride_col_y_bytes = src1_padded_col_size * q8_1_ts / q8_1_bs;
-                        const int stride_col_dst     = dst->ne[0];
+                        const int stride_col_dst     = (int) nrows_dst;
                         GGML_SYCL_DEBUG("Calling reorder_mul_mat_vec_q2_k_q8_1_sycl_switch_ncols ncols=%d\n", (int)src1_ncols);
                         reorder_mul_mat_vec_q2_k_q8_1_sycl_switch_ncols(
                             src0_dd_i, src1_ddq_i, dst_dd_i, ne00, row_diff,
@@ -4719,7 +4716,7 @@ static void mul_mat_vec_q_col_group(ggml_backend_sycl_context & ctx, const ggml_
                     }
                 } else if (i == 0 && src1_ncols > 1 && src1_ncols <= 8) {
                     const int stride_col_y   = src1_padded_col_size / QK8_1;
-                    const int stride_col_dst = dst->ne[0];
+                    const int stride_col_dst = (int) nrows_dst;
                     GGML_SYCL_DEBUG("Calling mul_mat_vec_q2_K_q8_1_sycl_switch_ncols ncols=%d\n", (int)src1_ncols);
                     mul_mat_vec_q2_K_q8_1_sycl_switch_ncols(
                         src0_dd_i, src1_ddq_i, dst_dd_i, ne00, row_diff,
@@ -4735,7 +4732,7 @@ static void mul_mat_vec_q_col_group(ggml_backend_sycl_context & ctx, const ggml_
                     ((ggml_tensor_extra_gpu *) dst->src[0]->extra)->optimized_feature.reorder) {
                     if (i == 0 && src1_ncols > 1 && src1_ncols <= 8) {
                         const int stride_col_y_bytes = src1_padded_col_size * q8_1_ts / q8_1_bs;
-                        const int stride_col_dst     = dst->ne[0];
+                        const int stride_col_dst     = (int) nrows_dst;
                         GGML_SYCL_DEBUG("Calling reorder_mul_mat_vec_q3_k_q8_1_sycl_switch_ncols ncols=%d\n", (int)src1_ncols);
                         reorder_mul_mat_vec_q3_k_q8_1_sycl_switch_ncols(
                             src0_dd_i, src1_ddq_i, dst_dd_i, ne00, row_diff,
@@ -4747,7 +4744,7 @@ static void mul_mat_vec_q_col_group(ggml_backend_sycl_context & ctx, const ggml_
                     }
                 } else if (i == 0 && src1_ncols > 1 && src1_ncols <= 8) {
                     const int stride_col_y   = src1_padded_col_size / QK8_1;
-                    const int stride_col_dst = dst->ne[0];
+                    const int stride_col_dst = (int) nrows_dst;
                     GGML_SYCL_DEBUG("Calling mul_mat_vec_q3_K_q8_1_sycl_switch_ncols ncols=%d\n", (int)src1_ncols);
                     mul_mat_vec_q3_K_q8_1_sycl_switch_ncols(
                         src0_dd_i, src1_ddq_i, dst_dd_i, ne00, row_diff,
@@ -4767,7 +4764,7 @@ static void mul_mat_vec_q_col_group(ggml_backend_sycl_context & ctx, const ggml_
                                                ? ggml_sycl_mmvq_wide_batch_size() : MMVQ_MAX_BATCH_SIZE;
                     if (i == 0 && src1_ncols > 1 && src1_ncols <= wide_ok_q4) {
                         const int stride_col_y_bytes = src1_padded_col_size * q8_1_ts / q8_1_bs;
-                        const int stride_col_dst     = dst->ne[0];
+                        const int stride_col_dst     = (int) nrows_dst;
                         if (ctx.mmvq_glu_epi_out != nullptr) {
                             int    q8_kx  = 0;
                             char * q8_out = mmvq_glu_epi_q8_target(ctx, src1_ddq_i, row_diff, &q8_kx);
@@ -4835,7 +4832,7 @@ static void mul_mat_vec_q_col_group(ggml_backend_sycl_context & ctx, const ggml_
                     }
                 } else if (i == 0 && src1_ncols > 1 && src1_ncols <= 8) {
                     const int stride_col_y   = src1_padded_col_size / QK8_1;
-                    const int stride_col_dst = dst->ne[0];
+                    const int stride_col_dst = (int) nrows_dst;
                     GGML_SYCL_DEBUG("Calling mul_mat_vec_q4_K_q8_1_sycl_switch_ncols ncols=%d\n", (int)src1_ncols);
                     mul_mat_vec_q4_K_q8_1_sycl_switch_ncols(
                         src0_dd_i, src1_ddq_i, dst_dd_i, ne00, row_diff,
@@ -4854,7 +4851,7 @@ static void mul_mat_vec_q_col_group(ggml_backend_sycl_context & ctx, const ggml_
                                                ? ggml_sycl_mmvq_wide_batch_size() : MMVQ_MAX_BATCH_SIZE;
                     if (i == 0 && src1_ncols > 1 && src1_ncols <= wide_ok_q5) {
                         const int stride_col_y_bytes = src1_padded_col_size * q8_1_ts / q8_1_bs;
-                        const int stride_col_dst     = dst->ne[0];
+                        const int stride_col_dst     = (int) nrows_dst;
                         if (ctx.mmvq_glu_epi_out != nullptr) {
                             int    q8_kx  = 0;
                             char * q8_out = mmvq_glu_epi_q8_target(ctx, src1_ddq_i, row_diff, &q8_kx);
@@ -4899,7 +4896,7 @@ static void mul_mat_vec_q_col_group(ggml_backend_sycl_context & ctx, const ggml_
                     }
                 } else if (i == 0 && src1_ncols > 1 && src1_ncols <= 8) {
                     const int stride_col_y   = src1_padded_col_size / QK8_1;
-                    const int stride_col_dst = dst->ne[0];
+                    const int stride_col_dst = (int) nrows_dst;
                     GGML_SYCL_DEBUG("Calling mul_mat_vec_q5_K_q8_1_sycl_switch_ncols ncols=%d\n", (int)src1_ncols);
                     mul_mat_vec_q5_K_q8_1_sycl_switch_ncols(
                         src0_dd_i, src1_ddq_i, dst_dd_i, ne00, row_diff,
@@ -4917,7 +4914,7 @@ static void mul_mat_vec_q_col_group(ggml_backend_sycl_context & ctx, const ggml_
                                                ? ggml_sycl_mmvq_wide_batch_size() : MMVQ_MAX_BATCH_SIZE;
                     if (i == 0 && src1_ncols > 1 && src1_ncols <= wide_ok_q6) {
                         const int stride_col_y_bytes = src1_padded_col_size * q8_1_ts / q8_1_bs;
-                        const int stride_col_dst     = dst->ne[0];
+                        const int stride_col_dst     = (int) nrows_dst;
                         GGML_SYCL_DEBUG("Calling reorder_mul_mat_vec_q6_k_q8_1_sycl_switch_ncols ncols=%d\n", (int)src1_ncols);
                         reorder_mul_mat_vec_q6_k_q8_1_sycl_switch_ncols(
                             src0_dd_i, src1_ddq_i, dst_dd_i, ne00, row_diff,
@@ -4931,7 +4928,7 @@ static void mul_mat_vec_q_col_group(ggml_backend_sycl_context & ctx, const ggml_
                     }
                 } else if (i == 0 && src1_ncols > 1 && src1_ncols <= 8) {
                     const int stride_col_y   = src1_padded_col_size / QK8_1;
-                    const int stride_col_dst = dst->ne[0];
+                    const int stride_col_dst = (int) nrows_dst;
                     GGML_SYCL_DEBUG("Calling mul_mat_vec_q6_K_q8_1_sycl_switch_ncols ncols=%d\n", (int)src1_ncols);
                     mul_mat_vec_q6_K_q8_1_sycl_switch_ncols(
                         src0_dd_i, src1_ddq_i, dst_dd_i, ne00, row_diff,
@@ -4980,7 +4977,7 @@ static void mul_mat_vec_q_col_group(ggml_backend_sycl_context & ctx, const ggml_
                     ((ggml_tensor_extra_gpu *) dst->src[0]->extra)->optimized_feature.reorder) {
                     if (i == 0 && src1_ncols > 1 && src1_ncols <= 8) {
                         const int stride_col_y_bytes = src1_padded_col_size * q8_1_ts / q8_1_bs;
-                        const int stride_col_dst     = dst->ne[0];
+                        const int stride_col_dst     = (int) nrows_dst;
                         GGML_SYCL_DEBUG("Calling reordered IQ3_XXS multi-col MMVQ ncols=%d\n", (int) src1_ncols);
                         reorder_mul_mat_vec_iq_q8_1_sycl_switch_ncols<GGML_TYPE_IQ3_XXS>(
                             src0_dd_i, src1_ddq_i, dst_dd_i, ne00, row_diff,
@@ -5001,7 +4998,7 @@ static void mul_mat_vec_q_col_group(ggml_backend_sycl_context & ctx, const ggml_
                     ((ggml_tensor_extra_gpu *) dst->src[0]->extra)->optimized_feature.reorder) {
                     if (i == 0 && src1_ncols > 1 && src1_ncols <= 8) {
                         const int stride_col_y_bytes = src1_padded_col_size * q8_1_ts / q8_1_bs;
-                        const int stride_col_dst     = dst->ne[0];
+                        const int stride_col_dst     = (int) nrows_dst;
                         GGML_SYCL_DEBUG("Calling mul_mat_vec_iq3_s_q8_1_sycl_reorder_switch_ncols ncols=%d\n", (int)src1_ncols);
                         mul_mat_vec_iq3_s_q8_1_sycl_reorder_switch_ncols(
                             src0_dd_i, src1_ddq_i, dst_dd_i, ne00, row_diff,
@@ -5021,7 +5018,7 @@ static void mul_mat_vec_q_col_group(ggml_backend_sycl_context & ctx, const ggml_
                     ((ggml_tensor_extra_gpu *) dst->src[0]->extra)->optimized_feature.reorder) {
                     if (i == 0 && src1_ncols > 1 && src1_ncols <= 8) {
                         const int stride_col_y_bytes = src1_padded_col_size * q8_1_ts / q8_1_bs;
-                        const int stride_col_dst     = dst->ne[0];
+                        const int stride_col_dst     = (int) nrows_dst;
                         GGML_SYCL_DEBUG("Calling reordered IQ4_NL multi-col MMVQ ncols=%d\n", (int) src1_ncols);
                         reorder_mul_mat_vec_iq_q8_1_sycl_switch_ncols<GGML_TYPE_IQ4_NL>(
                             src0_dd_i, src1_ddq_i, dst_dd_i, ne00, row_diff,
@@ -5044,7 +5041,7 @@ static void mul_mat_vec_q_col_group(ggml_backend_sycl_context & ctx, const ggml_
                     const int wide_ok_iq4 = ggml_sycl_mmvq_type_max_group_cols(src0->type);
                     if (i == 0 && src1_ncols > 1 && src1_ncols <= wide_ok_iq4) {
                         const int stride_col_y_bytes = src1_padded_col_size * q8_1_ts / q8_1_bs;
-                        const int stride_col_dst     = dst->ne[0];
+                        const int stride_col_dst     = (int) nrows_dst;
                         GGML_SYCL_DEBUG("Calling reordered IQ4_XS multi-col MMVQ ncols=%d\n", (int) src1_ncols);
                         reorder_mul_mat_vec_iq_q8_1_sycl_switch_ncols<GGML_TYPE_IQ4_XS>(
                             src0_dd_i, src1_ddq_i, dst_dd_i, ne00, row_diff,
@@ -5057,7 +5054,7 @@ static void mul_mat_vec_q_col_group(ggml_backend_sycl_context & ctx, const ggml_
                     }
                 } else if (i == 0 && src1_ncols > 1 && src1_ncols <= 8) {
                     const int stride_col_y   = src1_padded_col_size / QK8_1;
-                    const int stride_col_dst = dst->ne[0];
+                    const int stride_col_dst = (int) nrows_dst;
                     GGML_SYCL_DEBUG("Calling mul_mat_vec_iq4_xs_q8_1_sycl_switch_ncols ncols=%d\n", (int)src1_ncols);
                     mul_mat_vec_iq4_xs_q8_1_sycl_switch_ncols(
                         src0_dd_i, src1_ddq_i, dst_dd_i, ne00, row_diff,
@@ -5072,7 +5069,7 @@ static void mul_mat_vec_q_col_group(ggml_backend_sycl_context & ctx, const ggml_
                     ((ggml_tensor_extra_gpu *) dst->src[0]->extra)->optimized_feature.reorder) {
                     if (i == 0 && src1_ncols > 1 && src1_ncols <= 8) {
                         const int stride_col_y_bytes = src1_padded_col_size * q8_1_ts / q8_1_bs;
-                        const int stride_col_dst     = dst->ne[0];
+                        const int stride_col_dst     = (int) nrows_dst;
                         GGML_SYCL_DEBUG("Calling reorder_mul_mat_vec_mxfp4_q8_1_sycl_switch_ncols ncols=%d\n", (int)src1_ncols);
                         reorder_mul_mat_vec_mxfp4_q8_1_sycl_switch_ncols(
                             src0_dd_i, src1_ddq_i, dst_dd_i, ne00, row_diff,
@@ -5084,7 +5081,7 @@ static void mul_mat_vec_q_col_group(ggml_backend_sycl_context & ctx, const ggml_
                     }
                 } else if (i == 0 && src1_ncols > 1 && src1_ncols <= 8) {
                     const int stride_col_y   = src1_padded_col_size / QK8_1;
-                    const int stride_col_dst = dst->ne[0];
+                    const int stride_col_dst = (int) nrows_dst;
                     GGML_SYCL_DEBUG("Calling mul_mat_vec_mxfp4_q8_1_sycl_switch_ncols ncols=%d\n", (int)src1_ncols);
                     mul_mat_vec_mxfp4_q8_1_sycl_switch_ncols(
                         src0_dd_i, src1_ddq_i, dst_dd_i, ne00, row_diff,
@@ -5097,7 +5094,7 @@ static void mul_mat_vec_q_col_group(ggml_backend_sycl_context & ctx, const ggml_
             case GGML_TYPE_NVFP4:
                 if (i == 0 && src1_ncols > 1 && src1_ncols <= 8) {
                     const int stride_col_y   = src1_padded_col_size / QK8_1;
-                    const int stride_col_dst = dst->ne[0];
+                    const int stride_col_dst = (int) nrows_dst;
                     GGML_SYCL_DEBUG("Calling mul_mat_vec_nvfp4_q8_1_sycl_switch_ncols ncols=%d\n", (int)src1_ncols);
                     mul_mat_vec_nvfp4_q8_1_sycl_switch_ncols(
                         src0_dd_i, src1_ddq_i, dst_dd_i, ne00, row_diff,
@@ -5125,16 +5122,22 @@ void ggml_sycl_op_mul_mat_vec_q(ggml_backend_sycl_context & ctx, const ggml_tens
     const int64_t ne10 = src1->ne[0];
     GGML_ASSERT(ne10 % QK8_1 == 0);
 
+    int id;
+    SYCL_CHECK(CHECK_TRY_ERROR(id = get_current_device_id()));
+    // the main device has a larger memory buffer to hold the results from all GPUs
+    // nrows_dst == nrows of the matrix that the kernel writes into
+    const int64_t nrows_dst = id == ctx.device ? dst->ne[0] : (row_high - row_low);
+
 #ifdef GGML_SYCL_MMVQ_HAS_XMX
     // one launch for the whole batch; the 16-wide chunker below never sees a batch this kernel took
-    if (ggml_sycl_mul_mat_vec_q_xmx(ctx, src0, dst, src0_dd_i, src1_ddq_i, dst_dd_i, row_high - row_low, src1_ncols,
-                                    src1_padded_col_size, stream)) {
+    if (ggml_sycl_mul_mat_vec_q_xmx(ctx, src0, dst, src0_dd_i, src1_ddq_i, dst_dd_i, row_high - row_low, nrows_dst,
+                                    src1_ncols, src1_padded_col_size, stream)) {
         return;
     }
 #endif
     if (src1_ncols <= MMVQ_MAX_BATCH_SIZE) {
         mul_mat_vec_q_col_group(ctx, src0, src1, dst, src0_dd_i, src1_ddf_i, src1_ddq_i, dst_dd_i, row_low, row_high,
-                                src1_ncols, src1_padded_col_size, stream);
+                                nrows_dst, src1_ncols, src1_padded_col_size, stream);
         return;
     }
 
@@ -5146,7 +5149,7 @@ void ggml_sycl_op_mul_mat_vec_q(ggml_backend_sycl_context & ctx, const ggml_tens
     auto emit = [&](int64_t col0, int64_t n) {
         mul_mat_vec_q_col_group(ctx, src0, src1, dst, src0_dd_i, src1_ddf_i,
                                 src1_ddq_i + (size_t) col0 * y_stride_bytes,
-                                dst_dd_i + col0 * dst->ne[0], row_low, row_high, n, src1_padded_col_size, stream);
+                                dst_dd_i + col0 * nrows_dst, row_low, row_high, nrows_dst, n, src1_padded_col_size, stream);
     };
 
     // A group's cost is dominated by reading the weight once, so take the widest
@@ -5181,13 +5184,13 @@ void ggml_sycl_op_mul_mat_vec_q(ggml_backend_sycl_context & ctx, const ggml_tens
                 const int row_diff = (int) (row_high - row_low);
                 ggml_sycl_mmvq_interleave_pack(src1_ddq_i + (size_t) col0 * y_stride_bytes, ilv_ptr,
                                                ncols, (int) wide, (int) y_stride_bytes, stream);
-                float * dst_ptr = dst_dd_i + col0 * dst->ne[0];
+                float * dst_ptr = dst_dd_i + col0 * nrows_dst;
                 if (src0->type == GGML_TYPE_Q4_K) {
                     reorder_mul_mat_vec_q4_k_q8_1_sycl_ncols<16, true>(
-                        src0_dd_i, ilv_ptr, dst_ptr, ncols, row_diff, 0, (int) dst->ne[0], stream);
+                        src0_dd_i, ilv_ptr, dst_ptr, ncols, row_diff, 0, (int) nrows_dst, stream);
                 } else {
                     reorder_mul_mat_vec_q5_k_q8_1_sycl_ncols<16, true>(
-                        src0_dd_i, ilv_ptr, dst_ptr, ncols, row_diff, 0, (int) dst->ne[0], stream);
+                        src0_dd_i, ilv_ptr, dst_ptr, ncols, row_diff, 0, (int) nrows_dst, stream);
                 }
             } else {
                 emit(col0, wide);
@@ -5202,7 +5205,7 @@ void ggml_sycl_op_mul_mat_vec_q(ggml_backend_sycl_context & ctx, const ggml_tens
         if (wide_rem > MMVQ_MAX_BATCH_SIZE) {
             const int ncols          = (int) src1->ne[0];
             const int row_diff       = (int) (row_high - row_low);
-            const int stride_col_dst = (int) dst->ne[0];
+            const int stride_col_dst = (int) nrows_dst;
             const int nact           = (int) wide_rem;
             float *      dst_ptr = dst_dd_i + col0 * stride_col_dst;
             const char * vy_ptr  = src1_ddq_i + (size_t) col0 * y_stride_bytes;

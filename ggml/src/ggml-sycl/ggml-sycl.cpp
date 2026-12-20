@@ -3199,29 +3199,38 @@ static void top_k_scan_merge_f32(
     int * li = shared_idx + tid;
 
     for (int i = 0; i < k; i++) {
-        lv[i * block_size] = -FLT_MAX;
+        lv[i * block_size] = -INFINITY;
         li[i * block_size] = -1;
     }
 
     // The k-th best, cached in a register. The reject test is taken for the large
     // majority of elements scanned, and in that case touches no memory.
-    float kth = -FLT_MAX;
+    // Track nfill so fewer than k finite elements (including -INFINITY/-FLT_MAX)
+    // still populate valid indices rather than keeping -1 sentinels.
+    float kth = -INFINITY;
+    int nfill = 0;
 
     for (int col = begin + tid; col < end; col += block_size) {
-        float val = src_vals[col];
+        const float raw = src_vals[col];
+        const uint32_t u = sycl::bit_cast<uint32_t>(raw);
+        const float val = ((u & 0x7fffffffu) > 0x7f800000u) ? -INFINITY : raw;
 
-        if (val > kth) {
-            int pos = k - 1;
+        if (nfill < k || val > kth) {
+            int pos = nfill < k ? nfill : k - 1;
             while (pos > 0 && val > lv[(pos - 1) * block_size]) {
                 pos--;
             }
 
-            for (int i = k - 1; i > pos; i--) {
+            const int top = nfill < k ? nfill : k - 1;
+            for (int i = top; i > pos; i--) {
                 lv[i * block_size] = lv[(i - 1) * block_size];
                 li[i * block_size] = li[(i - 1) * block_size];
             }
             lv[pos * block_size] = val;
             li[pos * block_size] = src_map ? src_map[col] : col;
+            if (nfill < k) {
+                nfill++;
+            }
 
             kth = lv[(k - 1) * block_size];
         }
@@ -3238,19 +3247,24 @@ static void top_k_scan_merge_f32(
     int * fi = shared_idx + (size_t) k * block_size;
 
     for (int i = 0; i < k; i++) {
-        fv[i] = -FLT_MAX;
+        fv[i] = -INFINITY;
         fi[i] = -1;
     }
 
-    float fkth = -FLT_MAX;
+    float fkth = -INFINITY;
+    int fnfill = 0;
 
     // Candidates are visited in the same (t, i) order as before, so tie-breaking is
     // unchanged.
     for (int t = 0; t < block_size; t++) {
         for (int i = 0; i < k; i++) {
+            int idx = shared_idx[i * block_size + t];
+            if (idx < 0) {
+                break;
+            }
             float val = shared_vals[i * block_size + t];
 
-            if (val <= fkth) {
+            if (fnfill == k && val <= fkth) {
                 // Lane t's list is sorted descending, so once one of its entries loses
                 // to the k-th best, every later entry loses too. fkth only rises, so
                 // that stays true for the rest of the merge. This turns the merge from
@@ -3259,19 +3273,21 @@ static void top_k_scan_merge_f32(
                 break;
             }
 
-            int idx = shared_idx[i * block_size + t];
-
-            int pos = k - 1;
+            int pos = fnfill < k ? fnfill : k - 1;
             while (pos > 0 && val > fv[pos - 1]) {
                 pos--;
             }
 
-            for (int j = k - 1; j > pos; j--) {
+            const int top = fnfill < k ? fnfill : k - 1;
+            for (int j = top; j > pos; j--) {
                 fv[j] = fv[j - 1];
                 fi[j] = fi[j - 1];
             }
             fv[pos] = val;
             fi[pos] = idx;
+            if (fnfill < k) {
+                fnfill++;
+            }
 
             fkth = fv[k - 1];
         }

@@ -79,8 +79,6 @@ if (WIN32)
     # To generate a Visual Studio solution, using Intel C++ Compiler for ggml-sycl is mandatory
     if( ${CMAKE_GENERATOR} MATCHES "Visual Studio" AND NOT (${CMAKE_GENERATOR_TOOLSET} MATCHES "Intel C"))
         set_target_properties(ggml-sycl PROPERTIES VS_PLATFORM_TOOLSET "Intel C++ Compiler 2025")
-        set(CMAKE_CXX_COMPILER "icx")
-        set(CMAKE_CXX_COMPILER_ID "IntelLLVM")
     endif()
     # Level Zero SDK path for Windows (only when GGML_SYCL_SUPPORT_LEVEL_ZERO_API is enabled)
     if(GGML_SYCL_SUPPORT_LEVEL_ZERO_API)
@@ -264,27 +262,21 @@ if (GGML_SYCL_XMX_EMULATION)
     add_compile_definitions(GGML_SYCL_XMX_EMULATION)
 endif()
 
-if (GGML_SYCL_TARGET STREQUAL "INTEL")
-    add_compile_definitions(GGML_SYCL_WARP_SIZE=16)
-    # With AOT the option goes to ocloc inside -options (see GGML_SYCL_DEVICE_ARCH below): a bare
-    # -Xs hands it to ocloc as a command-line flag, which fails the device link.
-    if (NOT GGML_SYCL_DEVICE_ARCH)
-        target_link_options(ggml-sycl PRIVATE -Xs -ze-intel-greater-than-4GB-buffer-required)
-    else()
-        message(STATUS "spir64_gen AOT: -ze-intel-greater-than-4GB-buffer-required passed to ocloc")
-    endif()
-
-    # Link against Intel oneMKL
-    if (CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
-        set(SYCL_COMPILER ON)
-    endif()
-    find_package(MKL REQUIRED)
-    target_link_libraries(ggml-sycl PRIVATE MKL::MKL_SYCL::BLAS)
+add_compile_definitions(GGML_SYCL_WARP_SIZE=16)
+# With AOT the option goes to ocloc inside -options (see GGML_SYCL_DEVICE_ARCH below): a bare
+# -Xs hands it to ocloc as a command-line flag, which fails the device link.
+if (NOT GGML_SYCL_DEVICE_ARCH)
+    target_link_options(ggml-sycl PRIVATE -Xs -ze-intel-greater-than-4GB-buffer-required)
 else()
-    # default for other target
-    message(FATAL_ERROR "GGML_SYCL_TARGET is not supported")
-    add_compile_definitions(GGML_SYCL_WARP_SIZE=32)
+    message(STATUS "spir64_gen AOT: -ze-intel-greater-than-4GB-buffer-required passed to ocloc")
 endif()
+
+# Link against Intel oneMKL
+if (CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+    set(SYCL_COMPILER ON)
+endif()
+find_package(MKL REQUIRED)
+target_link_libraries(ggml-sycl PRIVATE MKL::MKL_SYCL::BLAS)
 
 if (GGML_SYCL_GRAPH)
     message(STATUS "find GGML_SYCL_GRAPH")

@@ -390,12 +390,13 @@ static ggml_sycl_device_info ggml_sycl_init() {
 #endif
 
         info.max_work_group_sizes[i] = prop.get_max_work_group_size();
-        info.devices[i].max_wg_per_cu = info.max_work_group_sizes[i] / prop.get_max_compute_units();
+        const int max_cu = std::max(1, (int) prop.get_max_compute_units());
+        info.devices[i].max_wg_per_cu = std::max(1, (int) (info.max_work_group_sizes[i] / max_cu));
         info.devices[i].hw_info = get_device_hw_info(&device);
         // nsm from the LOCAL struct (not ggml_sycl_info()/is_bmg_g31_arch): we are inside
         // ggml_sycl_init(), which initializes that global's static local - re-entering it is UB,
         // and devices[i].hw_info.arch would not be in the global yet anyway.
-        info.devices[i].nsm = prop.get_max_compute_units() / xve_engines_per_core(info.devices[i].hw_info.arch);
+        info.devices[i].nsm = std::max(1, max_cu / xve_engines_per_core(info.devices[i].hw_info.arch));
 
         // Only check GPU devices; CPU devices use OpenCL and would otherwise
         // disable Level Zero for the GPUs on systems without ONEAPI_DEVICE_SELECTOR set.

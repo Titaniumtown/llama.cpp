@@ -19,11 +19,11 @@ static void dequantize_block(const void * __restrict__ vx, dst_t * __restrict__ 
     const int64_t y_offset = qr == 1 ? 1 : qk/2;
 
     // dequantize
-    dfloat2 v;
+    sycl::float2 v;
     dequantize_kernel(vx, ib, iqs, v);
 
-    y[iybs + iqs + 0] = v.x();
-    y[iybs + iqs + y_offset] = v.y();
+    y[iybs + iqs + 0]        = ggml_sycl_cast<dst_t>(v.x());
+    y[iybs + iqs + y_offset] = ggml_sycl_cast<dst_t>(v.y());
 }
 
 template <int qk, int qr, dequantize_kernel_t dequantize_kernel, typename dst_t>
@@ -661,11 +661,7 @@ static void dequantize_block_nc(const void * __restrict__ vx, dst_t * __restrict
     const int64_t y_offset = qr == 1 ? 1 : qk/2;
 
     // dequantize
-    #ifdef GGML_SYCL_F16
-        sycl::half2 v;
-    #else
-        sycl::float2 v;
-    #endif
+    sycl::float2 v;
 
     dequantize_kernel(vx, ib, iqs, v);
 

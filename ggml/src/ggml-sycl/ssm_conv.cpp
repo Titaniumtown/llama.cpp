@@ -20,18 +20,19 @@ static void kernel_ssm_conv_impl(
     const float *src_data,
     const float *weights,
     float *dst_data,
-    int d_conv,
-    int d_inner,
-    int n_t,
-    int n_s,
-    int ncs __attribute__((unused)),
-    int src_stride_inner,
-    int src_stride_seq,
-    int dst_stride_token,
-    int dst_stride_seq,
+    int64_t d_conv,
+    int64_t d_inner,
+    int64_t n_t,
+    int64_t n_s,
+    int64_t ncs __attribute__((unused)),
+    int64_t src_stride_inner,
+    int64_t src_stride_seq,
+    int64_t weights_stride,
+    int64_t dst_stride_token,
+    int64_t dst_stride_seq,
     bool apply_silu,
     float *state_out,
-    int state_stride_seq
+    int64_t state_stride_seq
 ) {
     const size_t total_work = static_cast<size_t>(d_inner) * static_cast<size_t>(n_t) * static_cast<size_t>(n_s);
     const size_t work_group_size = 256;
@@ -58,23 +59,23 @@ static void kernel_ssm_conv_impl(
                 // strided instead -- but a strided *load* of DC contiguous floats touches one
                 // line per lane (16 B of 64 B used, 4x), while the strided store touches one
                 // line per lane for 4 B (16x), and only the store side pays read-for-ownership.
-                int token;
-                int channel;
+                int64_t token;
+                int64_t channel;
                 if constexpr (CHANNEL_FASTEST) {
-                    channel = static_cast<int>(idx % d_inner);
-                    token   = static_cast<int>((idx / d_inner) % n_t);
+                    channel = static_cast<int64_t>(idx % static_cast<size_t>(d_inner));
+                    token   = static_cast<int64_t>((idx / static_cast<size_t>(d_inner)) % static_cast<size_t>(n_t));
                 } else {
-                    token   = static_cast<int>(idx % n_t);
-                    channel = static_cast<int>((idx / n_t) % d_inner);
+                    token   = static_cast<int64_t>(idx % static_cast<size_t>(n_t));
+                    channel = static_cast<int64_t>((idx / static_cast<size_t>(n_t)) % static_cast<size_t>(d_inner));
                 }
-                const int seq     = static_cast<int>(idx / (static_cast<size_t>(n_t) * static_cast<size_t>(d_inner)));
+                const int64_t seq = static_cast<int64_t>(idx / (static_cast<size_t>(n_t) * static_cast<size_t>(d_inner)));
 
                 const float *s = src_data
                     + static_cast<size_t>(seq) * static_cast<size_t>(src_stride_seq)
                     + static_cast<size_t>(channel) * static_cast<size_t>(src_stride_inner)
                     + static_cast<size_t>(token);
 
-                const float *c = weights + static_cast<size_t>(channel) * static_cast<size_t>(d_conv);
+                const float *c = weights + static_cast<size_t>(channel) * static_cast<size_t>(weights_stride);
 
                 float sumf = 0.0f;
                 if constexpr (DC > 0) {
@@ -129,35 +130,35 @@ static void kernel_ssm_conv_impl(
 template <int DC>
 static void kernel_ssm_conv_tiled(
     queue &q, const float *src_data, const float *weights, float *dst_data,
-    int d_inner, int n_t, int n_s, int src_stride_inner, int src_stride_seq,
-    int dst_stride_token, int dst_stride_seq, bool apply_silu
+    int64_t d_inner, int64_t n_t, int64_t n_s, int64_t src_stride_inner, int64_t src_stride_seq,
+    int64_t weights_stride, int64_t dst_stride_token, int64_t dst_stride_seq, bool apply_silu
 ) {
     constexpr int TT = 32, TC = 32, WG = 256;
-    const int nt_tiles = (n_t + TT - 1) / TT;
-    const int nc_tiles = d_inner / TC;
-    const size_t groups = static_cast<size_t>(nt_tiles) * nc_tiles * n_s;
+    const int64_t nt_tiles = (n_t + TT - 1) / TT;
+    const int64_t nc_tiles = d_inner / TC;
+    const size_t  groups   = static_cast<size_t>(nt_tiles) * static_cast<size_t>(nc_tiles) * static_cast<size_t>(n_s);
 
     q.submit([&](handler &h) {
         local_accessor<float, 1> tile(range<1>(TC * (TT + 1)), h);
         h.parallel_for(nd_range<1>(range<1>(groups * WG), range<1>(WG)), [=](nd_item<1> it) {
-            const int    lid = static_cast<int>(it.get_local_id(0));
-            const size_t g   = it.get_group(0);
-            const int    tt  = static_cast<int>(g % nt_tiles);
-            const int    ct  = static_cast<int>((g / nt_tiles) % nc_tiles);
-            const int    seq = static_cast<int>(g / (static_cast<size_t>(nt_tiles) * nc_tiles));
-            const int    t0 = tt * TT, c0 = ct * TC;
+            const int64_t lid = static_cast<int64_t>(it.get_local_id(0));
+            const size_t  g   = it.get_group(0);
+            const int64_t tt  = static_cast<int64_t>(g % static_cast<size_t>(nt_tiles));
+            const int64_t ct  = static_cast<int64_t>((g / static_cast<size_t>(nt_tiles)) % static_cast<size_t>(nc_tiles));
+            const int64_t seq = static_cast<int64_t>(g / (static_cast<size_t>(nt_tiles) * static_cast<size_t>(nc_tiles)));
+            const int64_t t0  = tt * TT, c0 = ct * TC;
 
-            const int ti = lid % TT;
-            const int cj = lid / TT;
+            const int64_t ti = lid % TT;
+            const int64_t cj = lid / TT;
 #pragma unroll
             for (int r = 0; r < TC / (WG / TT); ++r) {
-                const int c   = cj + r * (WG / TT);
-                const int tok = t0 + ti;
+                const int64_t c   = cj + r * (WG / TT);
+                const int64_t tok = t0 + ti;
                 float sumf = 0.0f;
                 if (tok < n_t) {
                     const float *s = src_data + static_cast<size_t>(seq) * src_stride_seq
                                    + static_cast<size_t>(c0 + c) * src_stride_inner + tok;
-                    const float *cw = weights + static_cast<size_t>(c0 + c) * DC;
+                    const float *cw = weights + static_cast<size_t>(c0 + c) * static_cast<size_t>(weights_stride);
 #pragma unroll
                     for (int i = 0; i < DC; ++i) sumf += s[i] * cw[i];
                     if (apply_silu) sumf = sumf / (1.0f + sycl::exp(-sumf));
@@ -166,12 +167,12 @@ static void kernel_ssm_conv_tiled(
             }
             it.barrier(access::fence_space::local_space);
 
-            const int cc = lid % TC;
-            const int tj = lid / TC;
+            const int64_t cc = lid % TC;
+            const int64_t tj = lid / TC;
 #pragma unroll
             for (int r = 0; r < TT / (WG / TC); ++r) {
-                const int t   = tj + r * (WG / TC);
-                const int tok = t0 + t;
+                const int64_t t   = tj + r * (WG / TC);
+                const int64_t tok = t0 + t;
                 if (tok < n_t) {
                     dst_data[static_cast<size_t>(seq) * dst_stride_seq
                              + static_cast<size_t>(tok) * dst_stride_token + c0 + cc]
@@ -617,18 +618,19 @@ static bool kernel_ssm_conv(
     const float *src_data,
     const float *weights,
     float *dst_data,
-    int d_conv,
-    int d_inner,
-    int n_t,
-    int n_s,
-    int ncs,
-    int src_stride_inner,
-    int src_stride_seq,
-    int dst_stride_token,
-    int dst_stride_seq,
+    int64_t d_conv,
+    int64_t d_inner,
+    int64_t n_t,
+    int64_t n_s,
+    int64_t ncs,
+    int64_t src_stride_inner,
+    int64_t src_stride_seq,
+    int64_t weights_stride,
+    int64_t dst_stride_token,
+    int64_t dst_stride_seq,
     bool apply_silu,
     float *state_out,
-    int state_stride_seq
+    int64_t state_stride_seq
 ) {
     static const bool unroll = ggml_sycl_get_env("GGML_SYCL_SSM_CONV_UNROLL", 1) != 0;
     // GGML_SYCL_SSM_CONV_MAP=0 restores the token-fastest mapping, for A/B.
@@ -640,15 +642,16 @@ static bool kernel_ssm_conv(
     // a second code path. Reporting false leaves the caller to run the CPY normally.
     if (map_mode == 2 && d_conv == 4 && n_t >= 32 && (d_inner % 32) == 0 && state_out == nullptr) {
         kernel_ssm_conv_tiled<4>(q, src_data, weights, dst_data, d_inner, n_t, n_s,
-                                 src_stride_inner, src_stride_seq, dst_stride_token,
-                                 dst_stride_seq, apply_silu);
+                                 src_stride_inner, src_stride_seq, weights_stride,
+                                 dst_stride_token, dst_stride_seq, apply_silu);
         return false;
     }
 
 #define GGML_SYCL_SSM_CONV_CALL(DC_, MAP_)                                                        \
     kernel_ssm_conv_impl<DC_, MAP_>(q, src_data, weights, dst_data, d_conv, d_inner, n_t, n_s,    \
-                                    ncs, src_stride_inner, src_stride_seq, dst_stride_token,      \
-                                    dst_stride_seq, apply_silu, state_out, state_stride_seq)
+                                    ncs, src_stride_inner, src_stride_seq, weights_stride,        \
+                                    dst_stride_token, dst_stride_seq, apply_silu, state_out,      \
+                                    state_stride_seq)
 
     if (unroll && d_conv == 4) {
         if (chan_fastest) { GGML_SYCL_SSM_CONV_CALL(4, true); } else { GGML_SYCL_SSM_CONV_CALL(4, false); }
@@ -706,11 +709,13 @@ static bool ggml_sycl_op_ssm_conv(ggml_backend_sycl_context & ctx, ggml_tensor *
     GGML_ASSERT(src1->type == GGML_TYPE_F32);
     GGML_ASSERT(dst->type  == GGML_TYPE_F32);
 
-    const int d_conv   = src1->ne[0];
-    const int ncs      = src0->ne[0];
-    const int d_inner  = src0->ne[1];
-    const int n_t      = dst->ne[1];
-    const int n_s      = dst->ne[2];
+    const ggml_tensor * out_tensor = silu_dst ? silu_dst : dst;
+
+    const int64_t d_conv  = src1->ne[0];
+    const int64_t ncs     = src0->ne[0];
+    const int64_t d_inner = src0->ne[1];
+    const int64_t n_t     = dst->ne[1];
+    const int64_t n_s     = dst->ne[2];
 
     GGML_ASSERT(src0->ne[0] == d_conv - 1 + n_t);
     GGML_ASSERT(src0->ne[1] == d_inner);
@@ -722,13 +727,19 @@ static bool ggml_sycl_op_ssm_conv(ggml_backend_sycl_context & ctx, ggml_tensor *
 
     GGML_ASSERT(src0->nb[0] == sizeof(float));
     GGML_ASSERT(src1->nb[0] == sizeof(float));
+    GGML_ASSERT(out_tensor->nb[0] == sizeof(float));
 
-    GGML_ASSERT(src0->nb[1] == src0->ne[0] * sizeof(float));
+    GGML_ASSERT(src0->nb[1] % sizeof(float) == 0);
+    GGML_ASSERT(src0->nb[2] % sizeof(float) == 0);
+    GGML_ASSERT(src1->nb[1] % sizeof(float) == 0);
+    GGML_ASSERT(out_tensor->nb[1] % sizeof(float) == 0);
+    GGML_ASSERT(out_tensor->nb[2] % sizeof(float) == 0);
 
-    const int src_stride_inner = ncs;
-    const int src_stride_seq   = ncs * d_inner;
-    const int dst_stride_token = d_inner;
-    const int dst_stride_seq   = d_inner * n_t;
+    const int64_t src_stride_inner = (int64_t) (src0->nb[1] / sizeof(float));
+    const int64_t src_stride_seq   = (int64_t) (src0->nb[2] / sizeof(float));
+    const int64_t weights_stride   = (int64_t) (src1->nb[1] / sizeof(float));
+    const int64_t dst_stride_token = (int64_t) (out_tensor->nb[1] / sizeof(float));
+    const int64_t dst_stride_seq   = (int64_t) (out_tensor->nb[2] / sizeof(float));
 
     try {
         queue *q = ctx.stream();
@@ -736,7 +747,7 @@ static bool ggml_sycl_op_ssm_conv(ggml_backend_sycl_context & ctx, ggml_tensor *
         const float *src_data = static_cast<const float *>(src0->data);
         const float *weights  = static_cast<const float *>(src1->data);
         const bool   apply_silu = silu_dst != nullptr;
-        float *dst_data       = static_cast<float *>((silu_dst ? silu_dst : dst)->data);
+        float *dst_data       = static_cast<float *>(out_tensor->data);
 
         GGML_ASSERT(src_data && weights && dst_data);
 
@@ -744,13 +755,14 @@ static bool ggml_sycl_op_ssm_conv(ggml_backend_sycl_context & ctx, ggml_tensor *
         // cache. Its destination view is contiguous per sequence with nb[1] the cache's
         // row stride, and ggml_cpy's flat element order puts channel c at c*(d_conv-1).
         float * state_out        = nullptr;
-        int     state_stride_seq = 0;
+        int64_t state_stride_seq = 0;
         if (wb != nullptr) {
             const ggml_tensor * dv = wb->src[1];
             GGML_ASSERT(dv->type == GGML_TYPE_F32 && dv->nb[0] == sizeof(float));
-            GGML_ASSERT(dv->ne[0] == (int64_t) (d_conv - 1) * d_inner && dv->ne[1] == n_s);
+            GGML_ASSERT(dv->ne[0] == (d_conv - 1) * d_inner && dv->ne[1] == n_s);
+            GGML_ASSERT(dv->nb[1] % sizeof(float) == 0);
             state_out        = (float *) dv->data;
-            state_stride_seq = (int) (dv->nb[1] / sizeof(float));
+            state_stride_seq = (int64_t) (dv->nb[1] / sizeof(float));
         }
 
         const bool wrote = kernel_ssm_conv(
@@ -765,6 +777,7 @@ static bool ggml_sycl_op_ssm_conv(ggml_backend_sycl_context & ctx, ggml_tensor *
             ncs,
             src_stride_inner,
             src_stride_seq,
+            weights_stride,
             dst_stride_token,
             dst_stride_seq,
             apply_silu,

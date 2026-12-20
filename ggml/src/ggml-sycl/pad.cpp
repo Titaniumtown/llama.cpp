@@ -11,7 +11,7 @@
 //
 
 //#include "common.hpp"
-#include "pad.hpp"
+#include "ops.hpp"
 
 static void pad_f32(const float * src, size_t s00, size_t s01, size_t s02, size_t s03,
                     float * dst,
@@ -89,9 +89,4 @@ void ggml_sycl_op_pad(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     pad_f32_sycl(src0_d, s00, s01, s02, s03, dst_d,
                  lp0, rp0, lp1, rp1, lp2, rp2, lp3, rp3,
                  dst->ne[0], dst->ne[1], dst->ne[2], dst->ne[3], stream);
-}
-
-void ggml_sycl_pad(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
-    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/1);
-    ggml_sycl_op_pad(ctx, dst);
 }

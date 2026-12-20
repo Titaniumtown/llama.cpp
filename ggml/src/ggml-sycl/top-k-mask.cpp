@@ -1,4 +1,4 @@
-#include "top-k-mask.hpp"
+#include "ops.hpp"
 #include "ggml-impl.h"
 
 #include <algorithm>
@@ -178,7 +178,6 @@ static void top_k_mask_sycl(ggml_backend_sycl_context & ctx, ggml_tensor * dst) 
 }
 
 void ggml_sycl_op_top_k_mask(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
-    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/5);
     switch (dst->type) {
         case GGML_TYPE_F16:
             top_k_mask_sycl<sycl::half>(ctx, dst);
@@ -483,7 +482,6 @@ static void top_k_rows_sycl(ggml_backend_sycl_context & ctx, ggml_tensor * dst) 
 }
 
 void ggml_sycl_op_top_k_rows(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
-    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/4);
     switch (dst->type) {
         case GGML_TYPE_I32:
             top_k_rows_sycl<int32_t>(ctx, dst);

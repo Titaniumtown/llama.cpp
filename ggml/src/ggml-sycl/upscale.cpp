@@ -1,4 +1,4 @@
-#include "upscale.hpp"
+#include "ops.hpp"
 
 static void upscale_f32(const float * x, float * dst,
         const int nb00, const int nb01, const int nb02, const int nb03,
@@ -405,6 +405,5 @@ static void ggml_sycl_op_upscale(ggml_backend_sycl_context & ctx, ggml_tensor * 
 }
 
 void ggml_sycl_upscale(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
-    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/1);
     ggml_sycl_op_upscale(ctx, dst);
 }

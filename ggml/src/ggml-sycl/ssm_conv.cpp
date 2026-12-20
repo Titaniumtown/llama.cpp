@@ -817,7 +817,6 @@ bool ggml_sycl_ssm_conv_collapsed(ggml_backend_sycl_context & ctx, ggml_tensor *
 }
 
 bool ggml_sycl_ssm_conv(ggml_backend_sycl_context & ctx, ggml_tensor * dst, const ggml_tensor * wb) {
-    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/2);
     return ggml_sycl_op_ssm_conv(ctx, dst, nullptr, wb);
 }
 

@@ -1,4 +1,6 @@
-#include "conv2d-dw.hpp"
+#include "ops.hpp"
+
+#define SYCL_CONV2D_DW_BLOCK_SIZE 256
 
 struct conv2d_dw_params {
     int in_w, in_h;
@@ -127,8 +129,6 @@ static void conv2d_dw_sycl_launch(const ggml_tensor * input, const float * x_d, 
 }
 
 void ggml_sycl_op_conv2d_dw(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
-    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/2);
-
     const ggml_tensor * kernel = dst->src[0];
     const ggml_tensor * input  = dst->src[1];
 

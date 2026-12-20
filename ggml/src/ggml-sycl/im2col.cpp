@@ -10,7 +10,7 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 
-#include "im2col.hpp"
+#include "ops.hpp"
 
 #define MAX_GRIDDIM_Z 65535
 

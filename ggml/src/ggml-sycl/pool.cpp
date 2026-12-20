@@ -10,7 +10,8 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 
-#include "pool.hpp"
+#include "ops.hpp"
+#include "presets.hpp"
 #include <float.h>
 
 template <typename Ti, typename To>

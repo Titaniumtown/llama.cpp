@@ -1,4 +1,4 @@
-#include "cumsum.hpp"
+#include "ops.hpp"
 #include "common.hpp"
 
 #include <algorithm>
@@ -143,6 +143,5 @@ inline void ggml_sycl_op_cumsum(ggml_backend_sycl_context & ctx, ggml_tensor * d
 }
 
 void ggml_sycl_cumsum(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
-    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/1);
     ggml_sycl_op_cumsum(ctx, dst);
 }

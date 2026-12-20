@@ -1,4 +1,4 @@
-#include "opt-step.hpp"
+#include "ops.hpp"
 
 #define SYCL_OPT_STEP_BLOCK_SIZE 256
 
@@ -55,8 +55,6 @@ static void opt_step_sgd_f32_kernel(
 }
 
 void ggml_sycl_opt_step_adamw(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
-    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/5);
-
     const ggml_tensor * src0         = dst->src[0];
     const ggml_tensor * src0_grad    = dst->src[1];
     const ggml_tensor * src0_grad_m  = dst->src[2];
@@ -98,8 +96,6 @@ void ggml_sycl_opt_step_adamw(ggml_backend_sycl_context & ctx, ggml_tensor * dst
 }
 
 void ggml_sycl_opt_step_sgd(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
-    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/3);
-
     const ggml_tensor * src0       = dst->src[0];
     const ggml_tensor * src0_grad  = dst->src[1];
     const ggml_tensor * sgd_params = dst->src[2];

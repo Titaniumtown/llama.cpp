@@ -1,4 +1,4 @@
-#include "diag.hpp"
+#include "ops.hpp"
 #include "common.hpp"
 
 #define SYCL_DIAG_BLOCK_SIZE 256
@@ -62,6 +62,5 @@ inline void ggml_sycl_op_diag(ggml_backend_sycl_context & ctx, ggml_tensor * dst
 }
 
 void ggml_sycl_diag(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
-    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/1);
     ggml_sycl_op_diag(ctx, dst);
 }

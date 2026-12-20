@@ -1,6 +1,6 @@
 #include <sycl/sycl.hpp>
 #include "common.hpp"
-#include "add-id.hpp"
+#include "ops.hpp"
 
 static void add_id_kernel(
     const float* src0,

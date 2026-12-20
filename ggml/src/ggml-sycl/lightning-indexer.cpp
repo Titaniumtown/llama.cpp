@@ -1,4 +1,4 @@
-#include "lightning-indexer.hpp"
+#include "ops.hpp"
 #include "dequantize.hpp"
 #include "xmx.hpp"
 
@@ -519,7 +519,6 @@ static bool lightning_indexer_fast_sycl(ggml_backend_sycl_context & ctx, ggml_te
 static constexpr int LI_XMX_PREFER = 1 << 1;
 
 void ggml_sycl_op_lightning_indexer(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
-    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/4);
     const ggml_tensor * q = dst->src[0];
     const ggml_tensor * k = dst->src[1];
     const ggml_tensor * w = dst->src[2]; // weights

@@ -305,7 +305,7 @@ static void rms_norm_f32(const float* x, float* dst, const int ncols,
             const float v = scale * x[col * src_stride_col] * mul[col];
             dst[col * dst_stride_col] = v;
             if constexpr (do_mirror) {
-                mir[col] = static_cast<sycl::half>(v);
+                mir[col] = ggml_sycl_f32_to_f16_sat(v);
             }
         } else {
             // folded epilogue of a fused GGML_OP_SCALE consumer (qwen35 GDN l2 norms);
@@ -1171,7 +1171,9 @@ static void add_rms_norm_mul_f32(const float *            a,
                 d4[i] = u;
             }
             if constexpr (do_mirror) {
-                h4[i] = u.convert<sycl::half, sycl::rounding_mode::automatic>();
+                h4[i] = sycl::vec<sycl::half, 4>(
+                    ggml_sycl_f32_to_f16_sat(u[0]), ggml_sycl_f32_to_f16_sat(u[1]),
+                    ggml_sycl_f32_to_f16_sat(u[2]), ggml_sycl_f32_to_f16_sat(u[3]));
             }
         }
     }

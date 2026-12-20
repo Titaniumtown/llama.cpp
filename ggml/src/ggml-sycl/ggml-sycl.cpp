@@ -4160,7 +4160,7 @@ inline void ggml_sycl_op_mul_mat_sycl(
                 ggml_sycl_elide_f32_check_read(ctx, src1_ddf_i, ne * sizeof(float), src1);
                 scope_op_debug_print scope_dbg_print(__func__, "/to_fp16_sycl", dst, /*num_src=*/2,
                                                      " : converting src1 to fp16");
-                const to_fp16_sycl_t to_fp16_sycl = ggml_get_to_fp16_sycl(src1->type, dst);
+                const to_fp16_sycl_t to_fp16_sycl = ggml_get_src1_to_fp16_sycl(src1->type, dst);
                 GGML_ASSERT(to_fp16_sycl != nullptr);
                 sycl::half * out;
                 if (cache) {
@@ -4598,7 +4598,7 @@ static void scale_silu_f32_sycl(const float * x, float * scaled, float * act, sy
                         a[e]                   = op_silu(v);
                         act[row * act_ne0 + j] = a[e];
                         if constexpr (MIRROR) {
-                            mir[row * act_ne0 + j] = sycl::half(a[e]);
+                            mir[row * act_ne0 + j] = ggml_sycl_f32_to_f16_sat(a[e]);
                         }
                     }
                 }
@@ -5231,13 +5231,13 @@ static void ggml_sycl_mul_mat_batched_sycl(ggml_backend_sycl_context & ctx, cons
         // oneDNN handles strided data and does not need overhead of ggml_get_to_fp16_nc_sycl
         const int64_t ne_src1 = src1->nb[last_str] * src1->ne[last_dim] / type_size_src1;
         src1_f16_alloc.alloc(ne_src1);
-        const to_fp16_sycl_t to_fp16_sycl = ggml_get_to_fp16_sycl(src1->type, dst);
+        const to_fp16_sycl_t to_fp16_sycl = ggml_get_src1_to_fp16_sycl(src1->type, dst);
         GGML_ASSERT(to_fp16_sycl != nullptr);
         to_fp16_sycl(src1_f16, src1_f16_alloc.get(), ne_src1, queue);
 # else
         const int64_t ne_src1 = ggml_nelements(src1);
         src1_f16_alloc.alloc(ne_src1);
-        const to_fp16_nc_sycl_t to_fp16_nc_sycl = ggml_get_to_fp16_nc_sycl(src1->type);
+        const to_fp16_nc_sycl_t to_fp16_nc_sycl = ggml_get_src1_to_fp16_nc_sycl(src1->type);
         GGML_ASSERT(to_fp16_nc_sycl != nullptr);
         to_fp16_nc_sycl(src1_f16, src1_f16_alloc.get(), ne10, ne11, ne12, ne13, s11, s12, s13, queue);
 #endif

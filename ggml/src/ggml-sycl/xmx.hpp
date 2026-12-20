@@ -32,7 +32,7 @@ template <> struct xmx_elem<sycl::half> {
     static constexpr ggml_type       src   = GGML_TYPE_F16;
     static constexpr int             mant  = 10;
     static constexpr int             slow  = 0;
-    static store cvt(float x) { return (store) x; }
+    static store cvt(float x) { return ggml_sycl_f32_to_f16_sat(x); }
     static pair make(float x, float y) { return pair((store) x, (store) y); }
 };
 

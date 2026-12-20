@@ -14,6 +14,7 @@
 #define GGML_SYCL_COMMON_HPP
 
 #include <cstddef>
+#include <cstdint>
 #include <fstream>
 #include <iostream>
 #include <limits>
@@ -152,6 +153,16 @@ static inline bool ggml_sycl_src1_f16_ok(const ggml_tensor * dst) {
     const int32_t src1_prec = ggml_sycl_src1_prec(dst);
     return g_ggml_sycl_dynamic_precision != GGML_SYCL_DYNAMIC_PRECISION_F32 &&
            (src1_prec == GGML_PREC_UNDEFINED || src1_prec >= GGML_PREC_F16);
+}
+
+static inline sycl::half ggml_sycl_f32_to_f16_sat(float x) {
+    const uint32_t u     = sycl::bit_cast<uint32_t>(x);
+    const uint32_t abs_u = u & 0x7FFFFFFFu;
+    // Clamp finite f32 overflow (> 65504.0f) to +/-65504.0f while preserving +/-inf and NaN.
+    if (abs_u > 0x477FE000u && abs_u < 0x7F800000u) {
+        x = sycl::bit_cast<float>((u & 0x80000000u) | 0x477FE000u);
+    }
+    return static_cast<sycl::half>(x);
 }
 extern int g_ggml_sycl_enable_flash_attention;
 extern int g_ggml_sycl_dev2dev_memcpy;

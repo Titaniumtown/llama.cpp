@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run opt-in SYCL test-backend-ops matrices covering S-0003, S-0077, S-0078, and S-0079.
+# Run opt-in SYCL test-backend-ops matrices covering S-0003, S-0077, S-0078, S-0079, and S-0167.
 set -euo pipefail
 
 BIN=""
@@ -12,7 +12,7 @@ usage() {
     cat <<'EOF'
 Usage: test-sycl-env-matrix.sh [--bin PATH] [--backend NAME] [--slice SLICE] [-p REGEX] [--dry-run]
 
-Slices: all, s0003, s0077, s0078, s0079
+Slices: all, s0003, s0077, s0078, s0079, s0167
 EOF
 }
 
@@ -121,11 +121,24 @@ run_s0079() {
     run_case "s0079-split" "" -o MUL_MAT_SPLIT
 }
 
+run_s0167() {
+    run_case "s0167-dmmv-no-esimd" "GGML_SYCL_PRIORITIZE_DMMV=1 GGML_SYCL_ENABLE_ESIMD=0" -o MUL_MAT
+    run_case "s0167-dmmv-esimd"    "GGML_SYCL_PRIORITIZE_DMMV=1 GGML_SYCL_ENABLE_ESIMD=1" -o MUL_MAT
+    run_case "s0167-sparse-fa"     "GGML_SYCL_SPARSE_FA=1"                                 -o FLASH_ATTN_EXT,FA_KV_CACHE
+    run_case "s0167-no-mkl-fa"     "GGML_SYCL_ENABLE_MKL_FA=0"                             -o FLASH_ATTN_EXT
+    run_case "s0167-fa-onednn-0"   "GGML_SYCL_FA_ONEDNN=0"                                 -o FLASH_ATTN_EXT
+    run_case "s0167-fa-onednn-1"   "GGML_SYCL_FA_ONEDNN=1"                                 -o FLASH_ATTN_EXT
+    run_case "s0167-kv-q51-cache"  "GGML_SYCL_KV_REORDER_Q5_1=1"                           -o FA_KV_CACHE
+    run_case "s0167-kv-q51-rows"   "GGML_SYCL_KV_REORDER_Q5_1=1"                           -o FLASH_ATTN_EXT -p "${EXTRA_PARAMS:-type_KV=q4_0.*set_rows=1}"
+    run_case "s0167-indexer"       "GGML_SYCL_LIGHTNING_INDEXER=1"                         -o LIGHTNING_INDEXER
+}
+
 case "$SLICE" in
-    all)   run_s0003; run_s0077; run_s0078; run_s0079 ;;
+    all)   run_s0003; run_s0077; run_s0078; run_s0079; run_s0167 ;;
     s0003) run_s0003 ;;
     s0077) run_s0077 ;;
     s0078) run_s0078 ;;
     s0079) run_s0079 ;;
+    s0167) run_s0167 ;;
     *)     echo "Unknown slice: $SLICE" >&2; exit 2 ;;
 esac

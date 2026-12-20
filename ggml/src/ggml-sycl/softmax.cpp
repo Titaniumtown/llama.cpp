@@ -56,7 +56,6 @@ static void soft_max_f32(const float *         x,
                                : block_size_template;
     const int nthreads = block_size;
     const int nwarps = nthreads / WARP_SIZE;
-    const size_t nreduce = nwarps / WARP_SIZE;
 
     const int tid = item_ct1.get_local_id(2);
 
@@ -134,22 +133,14 @@ static void soft_max_f32(const float *         x,
     tmp = warp_reduce_sum<WARP_SIZE>(tmp);
     if (block_size > WARP_SIZE) {
         sycl::group_barrier(item_ct1.get_group());
-        if (warp_id == 0) {
-            buf_iw[lane_id] = 0.0f;
-            for (size_t i = 1; i < nreduce; i += 1) {
-                buf_iw[lane_id + i * WARP_SIZE] = 0.f;
-            }
-        }
-        sycl::group_barrier(item_ct1.get_group());
-
         if (lane_id == 0) {
             buf_iw[warp_id] = tmp;
         }
         sycl::group_barrier(item_ct1.get_group());
 
-        tmp = buf_iw[lane_id];
-        for (size_t i = 1; i < nreduce; i += 1) {
-            tmp += buf_iw[lane_id + i * WARP_SIZE];
+        tmp = 0.0f;
+        for (int i = lane_id; i < nwarps; i += WARP_SIZE) {
+            tmp += buf_iw[i];
         }
         tmp = warp_reduce_sum<WARP_SIZE>(tmp);
     }
@@ -261,16 +252,18 @@ static void soft_max_f32_sycl(const float *x, const T *mask,
                               const soft_max_params &params,
                               dpct::queue_ptr stream, int device) {
     int nth = WARP_SIZE;
-    int max_block_size = ggml_sycl_info().max_work_group_sizes[device];
+    const int max_block_size = std::min(1024, ggml_sycl_info().max_work_group_sizes[device]);
     const int64_t ncols_x = params.ncols;
 
     while (nth < ncols_x && nth < max_block_size) nth *= 2;
     if (nth>max_block_size) nth = max_block_size;
 
+    const int nwarps = nth / WARP_SIZE;
+    const size_t nreduce_slots = std::max(nwarps, WARP_SIZE);
     const dpct::dim3 block_dims(nth, 1, 1);
     const dpct::dim3 block_nums(params.ne01, params.ne02, params.ne03);
     const size_t nbytes_shared =
-        (GGML_PAD(ncols_x, WARP_SIZE) + WARP_SIZE) * sizeof(float);
+        (GGML_PAD(ncols_x, WARP_SIZE) + nreduce_slots) * sizeof(float);
 
     const int id       = get_current_device_id();
     const size_t smpbo = ggml_sycl_info().devices[id].smpbo;
@@ -280,7 +273,7 @@ static void soft_max_f32_sycl(const float *x, const T *mask,
             x, mask, sinks, dst, params, stream, block_dims, block_nums,
             nbytes_shared);
     } else {
-        const size_t nbytes_shared_low = WARP_SIZE * sizeof(float);
+        const size_t nbytes_shared_low = nreduce_slots * sizeof(float);
 
         stream->submit([&](sycl::handler &cgh) {
             sycl::local_accessor<uint8_t, 1> dpct_local_acc_ct1(

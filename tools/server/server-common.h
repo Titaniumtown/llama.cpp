@@ -600,6 +600,13 @@ struct server_metrics {
     uint64_t n_kv_preempted        = 0; // Requests paused because the KV cache was full
     uint64_t n_kv_preempted_tokens = 0; // Tokens whose KV cells were freed by it and must be recomputed
 
+    // per-concurrency decode counters: [0] = solo (1 active slot), [1] = shared (2+ active slots)
+    struct decode_concurrency_bucket {
+        uint64_t tokens  = 0;
+        uint64_t time_us = 0;
+    };
+    decode_concurrency_bucket decode_by_slots[2] = {};
+
     uint64_t n_draft_tokens      = 0; // Total draft tokens generated
     uint64_t n_draft_accepted    = 0; // Draft tokens actually accepted
     uint64_t n_draft_verif_steps = 0; // Total draft token verification steps by the target model

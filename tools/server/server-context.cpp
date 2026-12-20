@@ -597,11 +597,13 @@ struct server_slot {
     // this is for printing timings with slot progress, not part of metrics
     int64_t t_print_last = 0;
     int32_t n_gen_last = 0;
+    int64_t t_gen_step_prev = 0;
 
     void reset() {
         SLT_DBG(*this, "%s", "\n");
 
         spec_is_replay = false;
+        t_gen_step_prev = 0;
 
         last_nl_pos    = 0;
         generated      = {};
@@ -5657,6 +5659,7 @@ private:
             }
 
             if (slot.audio_stream && !slot_audio_step(slot)) {
+                slot.t_gen_step_prev = 0;
                 return; // waiting for audio, or the stream ended
             }
             // adaptive step scheduler: a held slot contributes nothing, so the sibling
@@ -5664,6 +5667,7 @@ private:
             // left untouched (handle_last_sampled_token computes positions at call time),
             // so the slot resumes exactly where it stopped
             if (sched_hold) {
+                slot.t_gen_step_prev = 0;
                 if (!slot.sched_hold) {
                     slot.sched_hold = true;
                     SLT_DBG(slot, "%s", "step sched: holding the pending token while a sibling prompt is processed\n");
@@ -6715,8 +6719,9 @@ private:
         // cells shared with another slot (see copy_prefix_to) stay with it, only the cells of this request are freed
         // prompt_clear() ends the sharing, the recompute fills cells of its own
         victim->prompt_clear();
-        victim->state         = SLOT_STATE_PREEMPTED;
-        victim->preempt_epoch = n_slot_release;
+        victim->state           = SLOT_STATE_PREEMPTED;
+        victim->preempt_epoch   = n_slot_release;
+        victim->t_gen_step_prev = 0;
 
         return true;
     }
@@ -6895,6 +6900,23 @@ private:
                 slot.task->params.sampling.preserved_tokens.find(token) != slot.task->params.sampling.preserved_tokens.end();
         };
 
+        // Snapshot pure-decode slot concurrency and prompt presence BEFORE any slot.release()
+        // runs in this post-decode pass so shared steps are never misattributed on release order.
+        bool batch_has_prompt = false;
+        for (int32_t i = off; i < off + n_batch_tokens; ++i) {
+            if (batch.tokens[i].is_prompt) {
+                batch_has_prompt = true;
+                break;
+            }
+        }
+        int n_gen_in_batch = 0;
+        for (const auto & s : slots) {
+            if (s.state == SLOT_STATE_GENERATING &&
+                (is_inside_view(s.i_batch) || (!s.spec_i_batch.empty() && is_inside_view(s.spec_i_batch.front())))) {
+                n_gen_in_batch++;
+            }
+        }
+
         iterate(slots, [&](server_slot & slot) {
             // optionally send prompt processing progress
             if (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_DONE_PROMPT) {
@@ -6972,6 +6994,7 @@ private:
             }
 
             slot.stats.update_gen_last();
+            metrics_record_decode_step(slot, t_now, 1, n_gen_in_batch, batch_has_prompt);
 
             completion_token_output result;
             result.tok          = id;
@@ -7118,6 +7141,8 @@ private:
 
             slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
 
+            const int64_t t_spec_now = ggml_time_us();
+            uint64_t n_spec_emitted = 0;
             for (size_t i = 0; i < ids.size(); ++i) {
                 completion_token_output result;
 
@@ -7131,8 +7156,10 @@ private:
                 }
 
                 slot.stats.n_gen += 1;
+                n_spec_emitted += 1;
 
                 if (!process_token(result, slot)) {
+                    metrics_record_decode_step(slot, t_spec_now, n_spec_emitted, n_gen_in_batch, batch_has_prompt);
                     slot.print_timings();
                     send_final_response(slot);
                     slot.release();
@@ -7140,6 +7167,7 @@ private:
                     return;
                 }
             }
+            metrics_record_decode_step(slot, t_spec_now, n_spec_emitted, n_gen_in_batch, batch_has_prompt);
 
             slot.print_timings_tg();
 
@@ -7248,6 +7276,25 @@ private:
 
         llama_synchronize(ctx_tgt);
         metrics_flush_prompt();
+    }
+
+    void metrics_record_decode_step(server_slot & slot, int64_t t_now, uint64_t n_emitted, int n_gen_in_batch, bool batch_has_prompt) {
+        if (n_emitted == 0) {
+            return;
+        }
+        // Reset step anchor on first token or mixed prompt+decode batch so prompt time never leaks into decode metrics
+        if (slot.t_gen_step_prev == 0 || batch_has_prompt) {
+            slot.t_gen_step_prev = t_now;
+            return;
+        }
+        const int64_t dt_us = t_now - slot.t_gen_step_prev;
+        slot.t_gen_step_prev = t_now;
+        if (dt_us <= 0) {
+            return;
+        }
+        const size_t bucket = n_gen_in_batch >= 2 ? 1 : 0;
+        metrics.decode_by_slots[bucket].tokens  += n_emitted;
+        metrics.decode_by_slots[bucket].time_us += (uint64_t) dt_us;
     }
 
     void metrics_on_prediction(const server_slot & slot) {

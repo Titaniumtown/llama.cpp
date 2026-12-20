@@ -490,8 +490,8 @@ template <> struct reorder_vec_dot_q_sycl<GGML_TYPE_Q4_0> {
         return d4 * (sumi * ds8f.x() - (8 * q4_0_traits::vdr_mmvq / q4_0_traits::qi) * ds8f.y());
     }
 
-    __dpct_inline__ float operator()(const void * __restrict__ vbq, const std::pair<int, int> ibx_offset,
-                                     const std::pair<int, int> d_offset, const int8_t * q8_1_quant_ptr,
+    __dpct_inline__ float operator()(const void * __restrict__ vbq, const std::pair<int64_t, int64_t> ibx_offset,
+                                     const std::pair<int64_t, int64_t> d_offset, const int8_t * q8_1_quant_ptr,
                                      const sycl::half2 * q8_1_ds, const int & iqs) {
         const uint8_t * bq4_0 = static_cast<const uint8_t *>(vbq) + ibx_offset.first;
         const ggml_half d = *(reinterpret_cast<const ggml_half *>(static_cast<const uint8_t *>(vbq) + d_offset.first));
@@ -517,8 +517,8 @@ struct reorder_vec_dot_q8_0_wide {
     using q8_0_block  = ggml_sycl_reordered::block_q_t<GGML_TYPE_Q8_0>;
     using q8_0_traits = typename q8_0_block::traits;
 
-    __dpct_inline__ float operator()(const void * __restrict__ vbq, const std::pair<int, int> ibx_offset,
-                                     const std::pair<int, int> d_offset, const int8_t * q8_1_quant_ptr,
+    __dpct_inline__ float operator()(const void * __restrict__ vbq, const std::pair<int64_t, int64_t> ibx_offset,
+                                     const std::pair<int64_t, int64_t> d_offset, const int8_t * q8_1_quant_ptr,
                                      const sycl::half2 * q8_1_ds, const int & iqs) {
         static_assert(q8_0_traits::vdr_mmvq == 4, "the wide load moves exactly four dwords");
 
@@ -546,8 +546,8 @@ template <> struct reorder_vec_dot_q_sycl<GGML_TYPE_Q8_0> {
     using q8_0_block  = ggml_sycl_reordered::block_q_t<GGML_TYPE_Q8_0>;
     using q8_0_traits = typename q8_0_block::traits;
 
-    __dpct_inline__ float operator()(const void * __restrict__ vbq, const std::pair<int, int> ibx_offset,
-                                     const std::pair<int, int> d_offset, const int8_t * q8_1_quant_ptr,
+    __dpct_inline__ float operator()(const void * __restrict__ vbq, const std::pair<int64_t, int64_t> ibx_offset,
+                                     const std::pair<int64_t, int64_t> d_offset, const int8_t * q8_1_quant_ptr,
                                      const sycl::half2 * q8_1_ds, const int & iqs,
                                      const int vdr = q8_0_traits::vdr_mmvq) {
         const uint8_t * base = static_cast<const uint8_t *>(vbq);
@@ -589,8 +589,8 @@ template <> struct reorder_vec_dot_q_sycl<GGML_TYPE_Q2_K> {
     using q2_k_block  = ggml_sycl_reordered::block_q_t<GGML_TYPE_Q2_K>;
     using q2_k_traits = typename q2_k_block::traits;
 
-    __dpct_inline__ float operator()(const void * __restrict__ vbq, const std::pair<int, int> ibx_offset,
-                                     const std::pair<int, int> d_offset, const int8_t * q8_1_quant_ptr,
+    __dpct_inline__ float operator()(const void * __restrict__ vbq, const std::pair<int64_t, int64_t> ibx_offset,
+                                     const std::pair<int64_t, int64_t> d_offset, const int8_t * q8_1_quant_ptr,
                                      const sycl::half2 * q8_1_ds, const int & iqs) {
         const uint8_t *    base   = static_cast<const uint8_t *>(vbq);
         const uint8_t *    qs     = base + ibx_offset.first;
@@ -622,8 +622,8 @@ template <> struct reorder_vec_dot_q_sycl<GGML_TYPE_Q3_K> {
     using q3_k_block  = ggml_sycl_reordered::block_q_t<GGML_TYPE_Q3_K>;
     using q3_k_traits = typename q3_k_block::traits;
 
-    __dpct_inline__ float operator()(const void * __restrict__ vbq, const std::pair<int, int> ibx_offset,
-                                     const std::pair<int, int> d_offset, const int8_t * q8_1_quant_ptr,
+    __dpct_inline__ float operator()(const void * __restrict__ vbq, const std::pair<int64_t, int64_t> ibx_offset,
+                                     const std::pair<int64_t, int64_t> d_offset, const int8_t * q8_1_quant_ptr,
                                      const sycl::half2 * q8_1_ds, const int & iqs) {
         const uint8_t *  base   = static_cast<const uint8_t *>(vbq);
         const uint8_t *  qs     = base + ibx_offset.first;
@@ -708,8 +708,8 @@ template <> struct reorder_vec_dot_q_sycl<GGML_TYPE_Q4_K> {
         bool  add_min;
     };
 
-    __dpct_inline__ static weights load(const void * __restrict__ vbq, const std::pair<int, int> ibx_offset,
-                                        const std::pair<int, int> d_offset, const int & iqs) {
+    __dpct_inline__ static weights load(const void * __restrict__ vbq, const std::pair<int64_t, int64_t> ibx_offset,
+                                        const std::pair<int64_t, int64_t> d_offset, const int & iqs) {
         const uint8_t *    base = static_cast<const uint8_t *>(vbq);
         const uint8_t *    qs   = base + ibx_offset.first;
         const uint8_t *    scs  = base + d_offset.first;
@@ -772,8 +772,8 @@ template <> struct reorder_vec_dot_q_sycl<GGML_TYPE_Q4_K> {
         return apply(w, a);
     }
 
-    __dpct_inline__ float operator()(const void * __restrict__ vbq, const std::pair<int, int> ibx_offset,
-                                     const std::pair<int, int> d_offset, const int8_t * q8_1_quant_ptr,
+    __dpct_inline__ float operator()(const void * __restrict__ vbq, const std::pair<int64_t, int64_t> ibx_offset,
+                                     const std::pair<int64_t, int64_t> d_offset, const int8_t * q8_1_quant_ptr,
                                      const sycl::half2 * q8_1_ds, const int & iqs) {
         return dot(load(vbq, ibx_offset, d_offset, iqs), q8_1_quant_ptr, q8_1_ds, iqs);
     }
@@ -785,8 +785,8 @@ template <> struct reorder_vec_dot_q_sycl<GGML_TYPE_Q5_K> {
     using q5_k_block  = ggml_sycl_reordered::block_q_t<GGML_TYPE_Q5_K>;
     using q5_k_traits = typename q5_k_block::traits;
 
-    __dpct_inline__ float operator()(const void * __restrict__ vbq, const std::pair<int, int> ibx_offset,
-                                     const std::pair<int, int> d_offset, const int8_t * q8_1_quant_ptr,
+    __dpct_inline__ float operator()(const void * __restrict__ vbq, const std::pair<int64_t, int64_t> ibx_offset,
+                                     const std::pair<int64_t, int64_t> d_offset, const int8_t * q8_1_quant_ptr,
                                      const sycl::half2 * q8_1_ds, const int & iqs) {
         const uint8_t *    base           = static_cast<const uint8_t *>(vbq);
         const uint8_t *    qs             = base + ibx_offset.first;   // low 4 bits
@@ -854,8 +854,8 @@ template <> struct reorder_vec_dot_q_sycl<GGML_TYPE_Q6_K> {
             vl, vh, u[0], u[1], scales[0], scales[4], d, d8[0], d8[1]);
     }
 
-    __dpct_inline__ float operator()(const void * __restrict__ vbq, const std::pair<int, int> ibx_offset,
-                     const std::pair<int, int> d_offset, const int8_t * q8_1_quant_ptr, const sycl::half2 * q8_1_ds,
+    __dpct_inline__ float operator()(const void * __restrict__ vbq, const std::pair<int64_t, int64_t> ibx_offset,
+                     const std::pair<int64_t, int64_t> d_offset, const int8_t * q8_1_quant_ptr, const sycl::half2 * q8_1_ds,
                      const int iqs) {
         const uint8_t *   base   = static_cast<const uint8_t *>(vbq);
         const uint8_t *   ql     = base + ibx_offset.first;
@@ -896,8 +896,8 @@ template <> struct reorder_vec_dot_q_sycl<GGML_TYPE_MXFP4> {
     using mxfp4_block  = ggml_sycl_reordered::block_q_t<GGML_TYPE_MXFP4>;
     using mxfp4_traits = typename mxfp4_block::traits;
 
-    __dpct_inline__ float operator()(const void * __restrict__ vbq, const std::pair<int, int> ibx_offset,
-                                     const std::pair<int, int> d_offset, const int8_t * q8_1_quant_ptr,
+    __dpct_inline__ float operator()(const void * __restrict__ vbq, const std::pair<int64_t, int64_t> ibx_offset,
+                                     const std::pair<int64_t, int64_t> d_offset, const int8_t * q8_1_quant_ptr,
                                      const sycl::half2 * q8_1_ds, const int & iqs) {
         static_assert(mxfp4_traits::vdr_mmvq == 2, "vector load assumes vdr_mmvq == 2");
         const uint8_t * base = static_cast<const uint8_t *>(vbq);
@@ -1662,8 +1662,8 @@ vec_dot_iq3_xxs_q8_1(const void *__restrict__ vbq,
 template <> struct reorder_vec_dot_q_sycl<GGML_TYPE_IQ3_XXS> {
     static constexpr ggml_type gtype = GGML_TYPE_IQ3_XXS;
 
-    __dpct_inline__ float operator()(const void * __restrict__ vbq, const std::pair<int, int> ibx_offset,
-                                     const std::pair<int, int> d_offset, const int8_t * q8_1_quant_ptr,
+    __dpct_inline__ float operator()(const void * __restrict__ vbq, const std::pair<int64_t, int64_t> ibx_offset,
+                                     const std::pair<int64_t, int64_t> d_offset, const int8_t * q8_1_quant_ptr,
                                      const sycl::half2 * q8_1_ds, const int & iqs) {
         const uint8_t * base = static_cast<const uint8_t *>(vbq);
         const uint8_t * qs   = base + ibx_offset.first;
@@ -1699,8 +1699,8 @@ template <> struct reorder_vec_dot_q_sycl<GGML_TYPE_IQ3_XXS> {
 template <> struct reorder_vec_dot_q_sycl<GGML_TYPE_IQ2_XXS> {
     static constexpr ggml_type gtype = GGML_TYPE_IQ2_XXS;
 
-    __dpct_inline__ float operator()(const void * __restrict__ vbq, const std::pair<int, int> ibx_offset,
-                                     const std::pair<int, int> d_offset, const int8_t * q8_1_quant_ptr,
+    __dpct_inline__ float operator()(const void * __restrict__ vbq, const std::pair<int64_t, int64_t> ibx_offset,
+                                     const std::pair<int64_t, int64_t> d_offset, const int8_t * q8_1_quant_ptr,
                                      const sycl::half2 * q8_1_ds, const int & iqs) {
         GGML_UNUSED(d_offset);
         const uint8_t * base  = static_cast<const uint8_t *>(vbq);
@@ -1729,8 +1729,8 @@ template <> struct reorder_vec_dot_q_sycl<GGML_TYPE_IQ2_XXS> {
 template <> struct reorder_vec_dot_q_sycl<GGML_TYPE_IQ2_XS> {
     static constexpr ggml_type gtype = GGML_TYPE_IQ2_XS;
 
-    __dpct_inline__ float operator()(const void * __restrict__ vbq, const std::pair<int, int> ibx_offset,
-                                     const std::pair<int, int> d_offset, const int8_t * q8_1_quant_ptr,
+    __dpct_inline__ float operator()(const void * __restrict__ vbq, const std::pair<int64_t, int64_t> ibx_offset,
+                                     const std::pair<int64_t, int64_t> d_offset, const int8_t * q8_1_quant_ptr,
                                      const sycl::half2 * q8_1_ds, const int & iqs) {
         const uint8_t *  base = static_cast<const uint8_t *>(vbq);
         const uint16_t * q2   = reinterpret_cast<const uint16_t *>(base + ibx_offset.first) + 4 * iqs;
@@ -1757,8 +1757,8 @@ template <> struct reorder_vec_dot_q_sycl<GGML_TYPE_IQ2_XS> {
 template <> struct reorder_vec_dot_q_sycl<GGML_TYPE_IQ2_S> {
     static constexpr ggml_type gtype = GGML_TYPE_IQ2_S;
 
-    __dpct_inline__ float operator()(const void * __restrict__ vbq, const std::pair<int, int> ibx_offset,
-                                     const std::pair<int, int> d_offset, const int8_t * q8_1_quant_ptr,
+    __dpct_inline__ float operator()(const void * __restrict__ vbq, const std::pair<int64_t, int64_t> ibx_offset,
+                                     const std::pair<int64_t, int64_t> d_offset, const int8_t * q8_1_quant_ptr,
                                      const sycl::half2 * q8_1_ds, const int & iqs) {
         const uint8_t * base  = static_cast<const uint8_t *>(vbq);
         const uint8_t * qs    = base + ibx_offset.first;
@@ -1819,8 +1819,8 @@ vec_dot_iq3_s_q8_1(const void *__restrict__ vbq,
 template <> struct reorder_vec_dot_q_sycl<GGML_TYPE_IQ3_S> {
     static constexpr ggml_type gtype = GGML_TYPE_IQ3_S;
 
-    __dpct_inline__ float operator()(const void * __restrict__ vbq, const std::pair<int, int> ibx_offset,
-                                     const std::pair<int, int> d_offset, const int8_t * q8_1_quant_ptr,
+    __dpct_inline__ float operator()(const void * __restrict__ vbq, const std::pair<int64_t, int64_t> ibx_offset,
+                                     const std::pair<int64_t, int64_t> d_offset, const int8_t * q8_1_quant_ptr,
                                      const sycl::half2 * q8_1_ds, const int & iqs) {
         const uint8_t * base     = static_cast<const uint8_t *>(vbq);
         const uint8_t * qs       = base + ibx_offset.first + 8 * iqs;
@@ -1994,8 +1994,8 @@ template <> struct reorder_vec_dot_q_sycl<GGML_TYPE_IQ4_NL> : reorder_vec_dot_iq
     static constexpr ggml_type gtype = GGML_TYPE_IQ4_NL;
 
     // a lane holds a whole block, so iqs is always 0
-    __dpct_inline__ static weights load(const void * __restrict__ vbq, const std::pair<int, int> ibx_offset,
-                                        const std::pair<int, int> d_offset, const int & /* iqs */) {
+    __dpct_inline__ static weights load(const void * __restrict__ vbq, const std::pair<int64_t, int64_t> ibx_offset,
+                                        const std::pair<int64_t, int64_t> d_offset, const int & /* iqs */) {
         const uint8_t * base = static_cast<const uint8_t *>(vbq);
         return decode(base + ibx_offset.first, *reinterpret_cast<const ggml_half *>(base + d_offset.first));
     }
@@ -2005,8 +2005,8 @@ template <> struct reorder_vec_dot_q_sycl<GGML_TYPE_IQ4_NL> : reorder_vec_dot_iq
         return dot32(w, q8_1_quant_ptr, *q8_1_ds);
     }
 
-    __dpct_inline__ float operator()(const void * __restrict__ vbq, const std::pair<int, int> ibx_offset,
-                                     const std::pair<int, int> d_offset, const int8_t * q8_1_quant_ptr,
+    __dpct_inline__ float operator()(const void * __restrict__ vbq, const std::pair<int64_t, int64_t> ibx_offset,
+                                     const std::pair<int64_t, int64_t> d_offset, const int8_t * q8_1_quant_ptr,
                                      const sycl::half2 * q8_1_ds, const int & iqs) {
         return dot(load(vbq, ibx_offset, d_offset, iqs), q8_1_quant_ptr, q8_1_ds, iqs);
     }
@@ -2016,8 +2016,8 @@ template <> struct reorder_vec_dot_q_sycl<GGML_TYPE_IQ4_XS> : reorder_vec_dot_iq
     static constexpr ggml_type gtype = GGML_TYPE_IQ4_XS;
 
     // iqs is the first qs int of the lane's sub-block
-    __dpct_inline__ static weights load(const void * __restrict__ vbq, const std::pair<int, int> ibx_offset,
-                                        const std::pair<int, int> d_offset, const int & iqs) {
+    __dpct_inline__ static weights load(const void * __restrict__ vbq, const std::pair<int64_t, int64_t> ibx_offset,
+                                        const std::pair<int64_t, int64_t> d_offset, const int & iqs) {
         const uint8_t * base     = static_cast<const uint8_t *>(vbq);
         const uint8_t * meta     = base + d_offset.first;
         const int       ib32     = iqs / 4;
@@ -2033,8 +2033,8 @@ template <> struct reorder_vec_dot_q_sycl<GGML_TYPE_IQ4_XS> : reorder_vec_dot_iq
         return dot32(w, q8_1_quant_ptr + (iqs / 4) * QK8_1, q8_1_ds[iqs / 4]);
     }
 
-    __dpct_inline__ float operator()(const void * __restrict__ vbq, const std::pair<int, int> ibx_offset,
-                                     const std::pair<int, int> d_offset, const int8_t * q8_1_quant_ptr,
+    __dpct_inline__ float operator()(const void * __restrict__ vbq, const std::pair<int64_t, int64_t> ibx_offset,
+                                     const std::pair<int64_t, int64_t> d_offset, const int8_t * q8_1_quant_ptr,
                                      const sycl::half2 * q8_1_ds, const int & iqs) {
         return dot(load(vbq, ibx_offset, d_offset, iqs), q8_1_quant_ptr, q8_1_ds, iqs);
     }

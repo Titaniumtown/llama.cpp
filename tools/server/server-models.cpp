@@ -303,6 +303,13 @@ static const char * ROUTER_RESERVED_ARGS[] = {
     "LLAMA_ARG_MCP_SERVERS_JSON",
     "LLAMA_ARG_SERVICE_SOCK",
     "LLAMA_ARG_POOL_AFFINITY_WAIT",
+    "LLAMA_ARG_POOL_PREFILL_TPS",
+    "LLAMA_ARG_POOL_KV_BYTES",
+    "LLAMA_ARG_POOL_COPY_BPS",
+    "LLAMA_ARG_POOL_DECODE_TPS",
+    "LLAMA_ARG_POOL_CONTEND",
+    "LLAMA_ARG_POOL_EXPECT_GEN",
+    "LLAMA_ARG_POOL_BALANCE_HYSTERESIS",
 };
 
 template<auto... fields>
@@ -643,8 +650,10 @@ static void parse_instance_options(server_model_meta & meta) {
     meta.pool.clear();
     meta.child_env.clear();
     meta.child_launcher.clear();
-    meta.drain_timeout = 0;
-    meta.pool_priority = 0;
+    meta.drain_timeout    = 0;
+    meta.pool_priority    = 0;
+    meta.pool_decode_tps  = 0.0;
+    meta.pool_prefill_tps = 0.0;
 
     std::string val;
     if (meta.preset.get_option(COMMON_ARG_PRESET_POOL_PRIORITY, val)) {
@@ -652,6 +661,30 @@ static void parse_instance_options(server_model_meta & meta) {
             meta.pool_priority = std::stoi(val);
         } catch (...) {
             SRV_WRN("invalid pool-priority value '%s' for model '%s', using 0\n", val.c_str(), meta.name.c_str());
+        }
+    }
+    if (meta.preset.get_option(COMMON_ARG_PRESET_REPLICA_DECODE_TPS, val)) {
+        try {
+            const double v = std::stod(val);
+            if (std::isfinite(v) && v >= 0.0) {
+                meta.pool_decode_tps = v;
+            } else {
+                SRV_WRN("invalid replica-decode-tps value '%s' for model '%s', using 0\n", val.c_str(), meta.name.c_str());
+            }
+        } catch (...) {
+            SRV_WRN("invalid replica-decode-tps value '%s' for model '%s', using 0\n", val.c_str(), meta.name.c_str());
+        }
+    }
+    if (meta.preset.get_option(COMMON_ARG_PRESET_REPLICA_PREFILL_TPS, val)) {
+        try {
+            const double v = std::stod(val);
+            if (std::isfinite(v) && v >= 0.0) {
+                meta.pool_prefill_tps = v;
+            } else {
+                SRV_WRN("invalid replica-prefill-tps value '%s' for model '%s', using 0\n", val.c_str(), meta.name.c_str());
+            }
+        } catch (...) {
+            SRV_WRN("invalid replica-prefill-tps value '%s' for model '%s', using 0\n", val.c_str(), meta.name.c_str());
         }
     }
     if (meta.preset.get_option(COMMON_ARG_PRESET_POOL, val)) {
@@ -1554,6 +1587,7 @@ void server_models::load(const std::string & name, const load_options & opts) {
     inst.meta.slots       = 0;
     inst.meta.slots_known = false;
     inst.meta.pool_in_flight = 0;
+    inst.meta.pool_prefill_until = {};
     inst.gen              = next_gen++;
     inst.started_ms       = ggml_time_ms();
 
@@ -2659,6 +2693,7 @@ void server_models::handle_child_state(const std::string & name, server_role_typ
 //
 
 std::vector<server_pool_replica> server_models::pool_snapshot(const std::string & pool) {
+    const auto now = std::chrono::steady_clock::now();
     std::vector<server_pool_replica> out;
     for (const auto & [name, inst] : mapping) {
         const auto & m = inst.meta;
@@ -2666,12 +2701,17 @@ std::vector<server_pool_replica> server_models::pool_snapshot(const std::string 
             continue;
         }
         server_pool_replica r;
-        r.name      = name;
-        r.draining  = m.draining || stopping_models.count(name) > 0;
-        r.ready     = m.is_ready_or_sleep() && m.slots_known;
-        r.slots     = std::max(1, m.slots);
-        r.in_flight = m.pool_in_flight;
-        r.priority  = m.pool_priority;
+        r.name        = name;
+        r.draining    = m.draining || stopping_models.count(name) > 0;
+        r.ready       = m.is_ready_or_sleep() && m.slots_known;
+        r.slots       = std::max(1, m.slots);
+        r.in_flight   = m.pool_in_flight;
+        r.priority    = m.pool_priority;
+        r.decode_tps  = m.pool_decode_tps;
+        r.prefill_tps = m.pool_prefill_tps;
+        if (m.pool_in_flight > 0 && m.pool_prefill_until > now) {
+            r.prefill_backlog_ms = std::chrono::duration_cast<std::chrono::milliseconds>(m.pool_prefill_until - now).count();
+        }
         out.push_back(std::move(r));
     }
     return out;
@@ -2740,14 +2780,29 @@ std::string server_models::pool_affine(const std::string & pool, const std::stri
 
 server_models::pool_lease server_models::pool_acquire(const std::string & pool, const std::string & key, size_t prompt_bytes, const std::function<bool()> & should_stop) {
     using clock = std::chrono::steady_clock;
-    const int64_t affinity_wait_ms = server_pool_affinity_wait_ms(
-            prompt_bytes, base_params.pool_affinity_wait_ms, base_params.pool_prefill_tps);
+    const server_pool_cost cost = pool_cost();
+    const int64_t current_tokens = (int64_t) ((double) prompt_bytes / SERVER_POOL_BYTES_PER_TOKEN);
 
     std::unique_lock<std::mutex> lk(mutex);
     pool_t & p = pools[pool];
     const uint64_t id = p.next_waiter++;
     const auto since = clock::now();
-    p.queue.push_back({ id, p.affinity.get(key), since, affinity_wait_ms });
+    const server_pool_session sess = p.affinity.get_session(key);
+    const int64_t cached_tokens = sess.replica.empty() ? 0 : std::min<int64_t>(sess.prompt_tokens, current_tokens);
+    const int64_t delta_tokens  = sess.replica.empty() ? current_tokens : std::max<int64_t>(0, current_tokens - sess.prompt_tokens);
+    const bool    on_disk       = server_pool_finite_pos(cost.copy_bps) > 0.0 && server_pool_finite_pos(cost.kv_bytes_per_token) > 0.0;
+    const int64_t expect_gen    = base_params.pool_expect_gen;
+
+    int64_t affinity_wait_ms = server_pool_affinity_wait_ms(
+            prompt_bytes, base_params.pool_affinity_wait_ms, base_params.pool_prefill_tps);
+    if (!sess.replica.empty() && cached_tokens > 0) {
+        server_pool_waiter probe;
+        probe.affine        = sess.replica;
+        probe.cached_tokens = cached_tokens;
+        probe.on_disk       = on_disk;
+        affinity_wait_ms    = server_pool_wait_ms_for(probe, cost);
+    }
+    p.queue.push_back({ id, sess.replica, since, affinity_wait_ms, cached_tokens, delta_tokens, expect_gen, on_disk });
 
     auto leave = [&]() {
         for (auto it = p.queue.begin(); it != p.queue.end(); ++it) {
@@ -2770,10 +2825,18 @@ server_models::pool_lease server_models::pool_acquire(const std::string & pool, 
             std::vector<server_pool_waiter> waiters;
             waiters.reserve(p.queue.size());
             for (const auto & w : p.queue) {
-                waiters.push_back({ w.affine, std::chrono::duration_cast<std::chrono::milliseconds>(now - w.since).count(), w.affinity_wait_ms });
+                waiters.push_back({
+                    w.affine,
+                    std::chrono::duration_cast<std::chrono::milliseconds>(now - w.since).count(),
+                    w.affinity_wait_ms,
+                    w.cached_tokens,
+                    w.delta_tokens,
+                    w.expect_gen,
+                    w.on_disk,
+                });
             }
 
-            const auto pick = server_pool_next(replicas, waiters);
+            const auto pick = server_pool_assign(replicas, waiters, cost);
             if (pick && p.queue[pick->waiter].id == id) {
                 const std::string & replica = replicas[pick->replica].name;
                 auto & inst = mapping.at(replica);
@@ -2783,9 +2846,33 @@ server_models::pool_lease server_models::pool_acquire(const std::string & pool, 
                 p.replicas[replica].dispatched[pick->reason]++;
                 p.dispatched++;
                 p.queue_wait_s += std::chrono::duration<double>(now - since).count();
-                p.affinity.put(key, replica);
+                if (pick->reason == SERVER_POOL_REASON_BALANCE) {
+                    p.copy_balance_s += (double) pick->copy_ms / 1000.0;
+                } else if (pick->reason == SERVER_POOL_REASON_SPILL) {
+                    p.copy_spill_s += (double) pick->copy_ms / 1000.0;
+                }
+                p.saved_s += (double) pick->saved_ms / 1000.0;
+                if (pick->balance_held) {
+                    p.balance_held++;
+                }
+                // Record committed prefill backlog on this replica (capped to 600s from now)
+                int64_t prefill_added_ms = 0;
+                const double r_ptps = server_pool_eff_prefill_tps(replicas[pick->replica], cost);
+                if (r_ptps > 0.0) {
+                    const int64_t re_pf = (pick->copy_ms > 0 && !on_disk) ? cached_tokens : 0;
+                    const int64_t pf_ms = server_pool_sat_ms((double) (delta_tokens + re_pf) / r_ptps * 1000.0);
+                    if (pf_ms > 0) {
+                        const auto base = inst.meta.pool_prefill_until > now ? inst.meta.pool_prefill_until : now;
+                        const auto cap  = now + std::chrono::milliseconds(600000);
+                        const auto next_until = std::min(cap, base + std::chrono::milliseconds(std::min<int64_t>(pf_ms, 600000)));
+                        if (next_until > base) {
+                            prefill_added_ms = std::chrono::duration_cast<std::chrono::milliseconds>(next_until - base).count();
+                            inst.meta.pool_prefill_until = next_until;
+                        }
+                    }
+                }
                 leave();
-                return { replica, inst.gen, waited };
+                return { replica, inst.gen, waited, pool, key, current_tokens + std::max<int64_t>(0, expect_gen), now, prefill_added_ms };
             }
 
             if (should_stop && should_stop()) {
@@ -2796,7 +2883,7 @@ server_models::pool_lease server_models::pool_acquire(const std::string & pool, 
                 SRV_INF("request waits for a slot of pool %s, %zu waiting\n", pool.c_str(), p.queue.size());
             }
             int64_t wake_ms = 200;
-            const int64_t deadline = server_pool_next_deadline_ms(replicas, waiters);
+            const int64_t deadline = server_pool_next_deadline_ms(replicas, waiters, cost);
             if (deadline >= 0) {
                 wake_ms = std::min<int64_t>(wake_ms, deadline + 1);
             }
@@ -2808,12 +2895,48 @@ server_models::pool_lease server_models::pool_acquire(const std::string & pool, 
     }
 }
 
+void server_models::pool_commit_affinity(const pool_lease & lease) {
+    if (lease.pool.empty() || lease.key.empty() || lease.replica.empty()) {
+        return;
+    }
+    std::lock_guard<std::mutex> lk(mutex);
+    pool_t & p = pools[lease.pool];
+    const server_pool_session prev = p.affinity.get_session(lease.key);
+    // Suppress overwrite only when another live replica is actively running an overlapping request
+    // for this session, so genuine compaction or failover off an idle/unloaded replica still moves affinity.
+    if (!prev.replica.empty() && prev.replica != lease.replica && prev.prompt_tokens > 0 &&
+        lease.prompt_tokens < prev.prompt_tokens / 2) {
+        auto pit = mapping.find(prev.replica);
+        const bool prev_live_busy = pit != mapping.end() &&
+            pit->second.meta.is_ready_or_sleep() &&
+            !pit->second.meta.draining &&
+            stopping_models.count(prev.replica) == 0 &&
+            pit->second.meta.pool_in_flight > 0;
+        if (prev_live_busy) {
+            return;
+        }
+    }
+    p.affinity.put(lease.key, lease.replica, lease.prompt_tokens);
+}
+
 void server_models::pool_release(const pool_lease & lease) {
     std::unique_lock<std::mutex> lk(mutex);
     auto it = mapping.find(lease.replica);
     if (it != mapping.end() && it->second.gen == lease.gen) {
         if (it->second.meta.pool_in_flight > 0) {
             it->second.meta.pool_in_flight--;
+        }
+        if (it->second.meta.pool_in_flight == 0) {
+            it->second.meta.pool_prefill_until = {};
+        } else if (lease.prefill_added_ms > 0) {
+            const auto now = std::chrono::steady_clock::now();
+            const int64_t elapsed_ms = std::max<int64_t>(0,
+                std::chrono::duration_cast<std::chrono::milliseconds>(now - lease.acquired_at).count());
+            const int64_t unelapsed_ms = std::max<int64_t>(0, lease.prefill_added_ms - elapsed_ms);
+            if (unelapsed_ms > 0 && it->second.meta.pool_prefill_until > now) {
+                const auto reduced = it->second.meta.pool_prefill_until - std::chrono::milliseconds(unelapsed_ms);
+                it->second.meta.pool_prefill_until = reduced > now ? reduced : now;
+            }
         }
         if (it->second.req_count > 0) {
             it->second.req_count--;
@@ -2950,7 +3073,7 @@ std::string server_models::pool_metrics_text() {
     for (const auto & [pool, insts] : by_pool) {
         for (const instance_t * inst : insts) {
             const auto & c = pools[pool].replicas[inst->meta.name];
-            for (int r = 0; r < 3; r++) {
+            for (int r = 0; r < SERVER_POOL_REASON_COUNT; r++) {
                 out += string_format("llamacpp:pool_dispatch_total{pool=\"%s\",replica=\"%s\",reason=\"%s\"} %llu\n",
                     pool.c_str(), inst->meta.name.c_str(), server_pool_reason_to_string((server_pool_reason) r), (unsigned long long) c.dispatched[r]);
             }
@@ -2960,6 +3083,18 @@ std::string server_models::pool_metrics_text() {
         [&](const std::string &, pool_t & p) { return num(p.queue_wait_s); });
     per_pool("pool_dispatched_total", "counter", "Requests dispatched by the pool.",
         [&](const std::string &, pool_t & p) { return std::to_string(p.dispatched); });
+    family("pool_copy_seconds_total", "counter", "Estimated KV copy or re-prefill seconds paid by cross-replica placements, by reason.");
+    for (const auto & [pool, _] : by_pool) {
+        const auto & p = pools[pool];
+        out += string_format("llamacpp:pool_copy_seconds_total{pool=\"%s\",reason=\"balance\"} %s\n",
+            pool.c_str(), num(p.copy_balance_s).c_str());
+        out += string_format("llamacpp:pool_copy_seconds_total{pool=\"%s\",reason=\"spill\"} %s\n",
+            pool.c_str(), num(p.copy_spill_s).c_str());
+    }
+    per_pool("pool_saved_seconds_total", "counter", "Estimated net latency seconds saved by balance-breaking placements (after copy or re-prefill cost).",
+        [&](const std::string &, pool_t & p) { return num(p.saved_s); });
+    per_pool("pool_balance_held_total", "counter", "Follow-ups kept on their affine replica while another replica had fewer requests in flight.",
+        [&](const std::string &, pool_t & p) { return std::to_string(p.balance_held); });
 
     family("pool_replica_scrape_errors_total", "counter", "Scrapes of the replica's own /metrics that failed.");
     for (const auto & [pool, insts] : by_pool) {
@@ -3427,6 +3562,7 @@ void server_models_routes::init_routes() {
                         "request cancelled by a stop while waiting for a replica", ERROR_TYPE_INVALID_REQUEST));
                 return error_res;
             }
+            models.pool_commit_affinity(lease);
             // a session request that waited detaches from the client socket, as after a model load
             return models.proxy_request(req, method, models.lease_request(lease), lease.waited && ticket != 0);
         }

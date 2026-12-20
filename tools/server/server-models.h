@@ -110,12 +110,15 @@ struct server_model_meta {
     std::string              child_launcher = {}; // run `<launcher> <llama-server> <args...>`
     int                      drain_timeout = 0;   // seconds an unload waits for in-flight requests
     int                      fixed_port    = 0;   // port the preset asks for, 0 = any free port
-    int                      pool_priority = 0;   // dispatch tie-break among equally free replicas, lower first
+    int                      pool_priority    = 0;   // dispatch tie-break among equally free replicas, lower first
+    double                   pool_decode_tps  = 0.0; // per-replica solo decode tok/s (<= 0 falls back to --pool-decode-tps)
+    double                   pool_prefill_tps = 0.0; // per-replica prefill tok/s (<= 0 falls back to --pool-prefill-tps)
 
     // replica state
     int  slots         = 0;     // concurrent requests the child takes, valid once slots_known
     bool slots_known   = false;
     int  pool_in_flight = 0;    // requests the router dispatched to this replica and that are not done
+    std::chrono::steady_clock::time_point pool_prefill_until = {}; // estimated completion of committed prefill backlog
     bool draining      = false; // unload requested, takes no new request
     bool held          = false; // unloaded on purpose, a crash restart leaves it down
 
@@ -323,9 +326,13 @@ private:
         std::string affine;
         std::chrono::steady_clock::time_point since;
         int64_t     affinity_wait_ms;
+        int64_t     cached_tokens;
+        int64_t     delta_tokens;
+        int64_t     expect_gen;
+        bool        on_disk;
     };
     struct pool_counters_t {
-        uint64_t dispatched[3] = {0, 0, 0}; // by server_pool_reason
+        uint64_t dispatched[SERVER_POOL_REASON_COUNT] = {0, 0, 0, 0}; // by server_pool_reason
         uint64_t scrape_errors = 0;
     };
     struct pool_t {
@@ -335,7 +342,23 @@ private:
         uint64_t next_waiter   = 1;
         uint64_t dispatched    = 0;
         double   queue_wait_s  = 0;
+        double   copy_balance_s = 0;
+        double   copy_spill_s   = 0;
+        double   saved_s        = 0;
+        uint64_t balance_held   = 0;
     };
+    server_pool_cost pool_cost() const {
+        server_pool_cost c;
+        c.prefill_tps        = base_params.pool_prefill_tps;
+        c.decode_tps         = base_params.pool_decode_tps;
+        c.contend_scale      = base_params.pool_contend;
+        c.kv_bytes_per_token = base_params.pool_kv_bytes;
+        c.copy_bps           = base_params.pool_copy_bps;
+        c.hysteresis_ms      = base_params.pool_balance_hysteresis_ms;
+        c.wait_cap_ms        = base_params.pool_affinity_wait_ms;
+        c.expect_gen         = base_params.pool_expect_gen;
+        return c;
+    }
     std::map<std::string, pool_t> pools;
 
     // background threads (slot count fetch, drain, crash restart): detached, counted, joined by the destructor
@@ -555,13 +578,19 @@ public:
     // a request that holds a slot of a replica
     struct pool_lease {
         std::string replica;
-        uint64_t    gen    = 0;
-        bool        waited = false; // the request was not placed at once
+        uint64_t    gen              = 0;
+        bool        waited           = false; // the request was not placed at once
+        std::string pool;
+        std::string key;
+        int64_t     prompt_tokens    = 0;
+        std::chrono::steady_clock::time_point acquired_at = {};
+        int64_t     prefill_added_ms = 0;
     };
 
     // wait for a replica of the pool to take a request, FIFO per pool; the lease counts the request in flight
     // throws if should_stop fires or the router shuts down
     pool_lease pool_acquire(const std::string & pool, const std::string & key, size_t prompt_bytes, const std::function<bool()> & should_stop);
+    void pool_commit_affinity(const pool_lease & lease);
     void pool_release(const pool_lease & lease);
 
     // the entries of GET /models for the pools: pool name -> {"pool": {...}, "loaded": bool, "loading": bool}

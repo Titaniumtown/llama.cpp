@@ -17,42 +17,49 @@ static void pad_f32(const float * src, size_t s00, size_t s01, size_t s02, size_
                     float * dst,
                     const int lp0, const int rp0, const int lp1, const int rp1,
                     const int lp2, const int rp2, const int lp3, const int rp3,
-                    const int ne0, const int ne1, const int ne2, const int ne3,
+                    const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t ne3,
                     sycl::nd_item<3> item_ct1) {
-    int i0 = item_ct1.get_local_id(2) +
-             item_ct1.get_group(2) * item_ct1.get_local_range(2);
-    int i1 = item_ct1.get_group(1);
-    int i2 = item_ct1.get_group(0) % ne2;
-    int i3 = item_ct1.get_group(0) / ne2;
-    if (i0 >= ne0 || i1 >= ne1 || i2 >= ne2 || i3 >= ne3) {
-        return;
-    }
+    for (int64_t i0 = (int64_t) item_ct1.get_global_id(2); i0 < ne0; i0 += (int64_t) item_ct1.get_global_range(2)) {
+        for (int64_t i1 = (int64_t) item_ct1.get_group(1); i1 < ne1; i1 += (int64_t) item_ct1.get_group_range(1)) {
+            for (int64_t i23 = (int64_t) item_ct1.get_group(0); i23 < ne2 * ne3; i23 += (int64_t) item_ct1.get_group_range(0)) {
+                const int64_t i2 = i23 % ne2;
+                const int64_t i3 = i23 / ne2;
 
-    const int64_t dst_idx = i3*(ne0*ne1*ne2) + i2*(ne0*ne1) + i1*ne0 + i0;
-    if ((i0 >= lp0 && i0 < ne0 - rp0) &&
-        (i1 >= lp1 && i1 < ne1 - rp1) &&
-        (i2 >= lp2 && i2 < ne2 - rp2) &&
-        (i3 >= lp3 && i3 < ne3 - rp3)) {
-        const int64_t i00 = i0 - lp0;
-        const int64_t i01 = i1 - lp1;
-        const int64_t i02 = i2 - lp2;
-        const int64_t i03 = i3 - lp3;
+                const int64_t dst_idx = i3*(ne0*ne1*ne2) + i2*(ne0*ne1) + i1*ne0 + i0;
+                if ((i0 >= lp0 && i0 < ne0 - rp0) &&
+                    (i1 >= lp1 && i1 < ne1 - rp1) &&
+                    (i2 >= lp2 && i2 < ne2 - rp2) &&
+                    (i3 >= lp3 && i3 < ne3 - rp3)) {
+                    const int64_t i00 = i0 - lp0;
+                    const int64_t i01 = i1 - lp1;
+                    const int64_t i02 = i2 - lp2;
+                    const int64_t i03 = i3 - lp3;
 
-        const int64_t src_idx = i03 * s03 + i02 * s02 + i01 * s01 + i00 * s00;
+                    const int64_t src_idx = i03 * s03 + i02 * s02 + i01 * s01 + i00 * s00;
 
-        dst[dst_idx] = src[src_idx];
-    } else {
-        dst[dst_idx] = 0.0f;
+                    dst[dst_idx] = src[src_idx];
+                } else {
+                    dst[dst_idx] = 0.0f;
+                }
+            }
+        }
     }
 }
 
 static void pad_f32_sycl(const float * src, size_t s00, size_t s01, size_t s02, size_t s03,
                          float * dst, const int lp0, const int rp0, const int lp1, const int rp1,
                          const int lp2, const int rp2, const int lp3, const int rp3,
-                         const int ne0, const int ne1, const int ne2, const int ne3,
+                         const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t ne3,
                          dpct::queue_ptr stream) {
-    int num_blocks = (ne0 + SYCL_PAD_BLOCK_SIZE - 1) / SYCL_PAD_BLOCK_SIZE;
-    sycl::range<3> grid(ne2 * ne3, ne1, num_blocks);
+    if (ne0 <= 0 || ne1 <= 0 || ne2 <= 0 || ne3 <= 0) {
+        return;
+    }
+    const int64_t num_blocks = (ne0 + SYCL_PAD_BLOCK_SIZE - 1) / SYCL_PAD_BLOCK_SIZE;
+    constexpr int64_t max_groups = INT32_MAX / SYCL_PAD_BLOCK_SIZE;
+    const int64_t gx_i = std::min<int64_t>(num_blocks, max_groups);
+    const int64_t gy_i = std::min<int64_t>({ne1, int64_t{65535}, max_groups / gx_i});
+    const int64_t gz_i = std::min<int64_t>({ne2 * ne3, int64_t{65535}, max_groups / (gx_i * gy_i)});
+    const sycl::range<3> grid((size_t) gz_i, (size_t) gy_i, (size_t) gx_i);
     stream->parallel_for(
         sycl::nd_range<3>(grid * sycl::range<3>(1, 1, SYCL_PAD_BLOCK_SIZE),
                           sycl::range<3>(1, 1, SYCL_PAD_BLOCK_SIZE)),
@@ -70,6 +77,7 @@ void ggml_sycl_op_pad(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
 
     GGML_ASSERT(src0->type == GGML_TYPE_F32);
     GGML_ASSERT(dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(dst));
 
     const size_t ts = ggml_type_size(src0->type);
     const size_t s00 = src0->nb[0] / ts;

@@ -2215,19 +2215,35 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
 struct test_sqr : public test_case {
     const ggml_type type;
     const std::array<int64_t, 4> ne;
+    const int v;
 
     std::string vars() override {
-        return VARS_TO_STR2(type, ne);
+        return v ? VARS_TO_STR3(type, ne, v) : VARS_TO_STR2(type, ne);
     }
 
     test_sqr(ggml_type type = GGML_TYPE_F32,
-            std::array<int64_t, 4> ne = {10, 5, 4, 3})
-        : type(type), ne(ne) {}
+            std::array<int64_t, 4> ne = {10, 5, 4, 3},
+            int v = 0)
+        : type(type), ne(ne), v(v) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * a = ggml_new_tensor(ctx, type, 4, ne.data());
-        ggml_set_param(a);
-        ggml_set_name(a, "a");
+        ggml_tensor * a;
+        if (v & 1) {
+            auto ne_a = ne;
+            ne_a[0] *= 3;
+            ne_a[1] *= 2;
+            ne_a[2] *= 5;
+            ne_a[3] *= 4;
+            a = ggml_new_tensor(ctx, type, 4, ne_a.data());
+            ggml_set_name(a, "a");
+
+            a = ggml_view_4d(ctx, a, ne[0], ne[1], ne[2], ne[3], a->nb[1], a->nb[2], a->nb[3], 0);
+            ggml_set_name(a, "view_of_a");
+        } else {
+            a = ggml_new_tensor(ctx, type, 4, ne.data());
+            ggml_set_param(a);
+            ggml_set_name(a, "a");
+        }
 
         ggml_tensor * out = ggml_sqr(ctx, a);
         ggml_set_name(out, "out");
@@ -2244,19 +2260,35 @@ struct test_sqr : public test_case {
 struct test_sqrt : public test_case {
     const ggml_type type;
     const std::array<int64_t, 4> ne;
+    const int v;
 
     std::string vars() override {
-        return VARS_TO_STR2(type, ne);
+        return v ? VARS_TO_STR3(type, ne, v) : VARS_TO_STR2(type, ne);
     }
 
     test_sqrt(ggml_type type = GGML_TYPE_F32,
-            std::array<int64_t, 4> ne = {10, 3, 3, 2})
-        : type(type), ne(ne) {}
+            std::array<int64_t, 4> ne = {10, 3, 3, 2},
+            int v = 0)
+        : type(type), ne(ne), v(v) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * a = ggml_new_tensor(ctx, type, 4, ne.data());
-        ggml_set_param(a);
-        ggml_set_name(a, "a");
+        ggml_tensor * a;
+        if (v & 1) {
+            auto ne_a = ne;
+            ne_a[0] *= 3;
+            ne_a[1] *= 2;
+            ne_a[2] *= 5;
+            ne_a[3] *= 4;
+            a = ggml_new_tensor(ctx, type, 4, ne_a.data());
+            ggml_set_name(a, "a");
+
+            a = ggml_view_4d(ctx, a, ne[0], ne[1], ne[2], ne[3], a->nb[1], a->nb[2], a->nb[3], 0);
+            ggml_set_name(a, "view_of_a");
+        } else {
+            a = ggml_new_tensor(ctx, type, 4, ne.data());
+            ggml_set_param(a);
+            ggml_set_name(a, "a");
+        }
 
         ggml_tensor * out = ggml_sqrt(ctx, a);
         ggml_set_name(out, "out");
@@ -2267,6 +2299,9 @@ struct test_sqrt : public test_case {
     void initialize_tensors(ggml_context * ctx) override {
         // fill with positive values
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->view_src != NULL || t->op != GGML_OP_NONE) {
+                continue;
+            }
             init_tensor_uniform(t, 50.0f, 100.0f);
         }
     }
@@ -2284,19 +2319,35 @@ struct test_sqrt : public test_case {
 struct test_log : public test_case {
     const ggml_type type;
     const std::array<int64_t, 4> ne;
+    const int v;
 
     std::string vars() override {
-        return VARS_TO_STR2(type, ne);
+        return v ? VARS_TO_STR3(type, ne, v) : VARS_TO_STR2(type, ne);
     }
 
     test_log(ggml_type type = GGML_TYPE_F32,
-            std::array<int64_t, 4> ne = {10, 5, 4, 3})
-        : type(type), ne(ne) {}
+            std::array<int64_t, 4> ne = {10, 5, 4, 3},
+            int v = 0)
+        : type(type), ne(ne), v(v) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * a = ggml_new_tensor(ctx, type, 4, ne.data());
-        ggml_set_param(a);
-        ggml_set_name(a, "a");
+        ggml_tensor * a;
+        if (v & 1) {
+            auto ne_a = ne;
+            ne_a[0] *= 3;
+            ne_a[1] *= 2;
+            ne_a[2] *= 5;
+            ne_a[3] *= 4;
+            a = ggml_new_tensor(ctx, type, 4, ne_a.data());
+            ggml_set_name(a, "a");
+
+            a = ggml_view_4d(ctx, a, ne[0], ne[1], ne[2], ne[3], a->nb[1], a->nb[2], a->nb[3], 0);
+            ggml_set_name(a, "view_of_a");
+        } else {
+            a = ggml_new_tensor(ctx, type, 4, ne.data());
+            ggml_set_param(a);
+            ggml_set_name(a, "a");
+        }
 
         ggml_tensor * out = ggml_log(ctx, a);
         ggml_set_name(out, "out");
@@ -2306,6 +2357,9 @@ struct test_log : public test_case {
 
     void initialize_tensors(ggml_context * ctx) override {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->view_src != NULL || t->op != GGML_OP_NONE) {
+                continue;
+            }
             // log(1) == 0, cluster values there to keep the sum low for better precision in the backward pass:
             init_tensor_uniform(t, 0.9f, 1.1f);
         }
@@ -2320,19 +2374,35 @@ struct test_log : public test_case {
 struct test_sin : public test_case {
     const ggml_type type;
     const std::array<int64_t, 4> ne;
+    const int v;
 
     std::string vars() override {
-        return VARS_TO_STR2(type, ne);
+        return v ? VARS_TO_STR3(type, ne, v) : VARS_TO_STR2(type, ne);
     }
 
     test_sin(ggml_type type = GGML_TYPE_F32,
-            std::array<int64_t, 4> ne = {10, 2, 2, 2})
-        : type(type), ne(ne) {}
+            std::array<int64_t, 4> ne = {10, 2, 2, 2},
+            int v = 0)
+        : type(type), ne(ne), v(v) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * a = ggml_new_tensor(ctx, type, 4, ne.data());
-        ggml_set_param(a);
-        ggml_set_name(a, "a");
+        ggml_tensor * a;
+        if (v & 1) {
+            auto ne_a = ne;
+            ne_a[0] *= 3;
+            ne_a[1] *= 2;
+            ne_a[2] *= 5;
+            ne_a[3] *= 4;
+            a = ggml_new_tensor(ctx, type, 4, ne_a.data());
+            ggml_set_name(a, "a");
+
+            a = ggml_view_4d(ctx, a, ne[0], ne[1], ne[2], ne[3], a->nb[1], a->nb[2], a->nb[3], 0);
+            ggml_set_name(a, "view_of_a");
+        } else {
+            a = ggml_new_tensor(ctx, type, 4, ne.data());
+            ggml_set_param(a);
+            ggml_set_name(a, "a");
+        }
 
         ggml_tensor * out = ggml_sin(ctx, a);
         ggml_set_name(out, "out");
@@ -2342,6 +2412,9 @@ struct test_sin : public test_case {
 
     void initialize_tensors(ggml_context * ctx) override {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->view_src != NULL || t->op != GGML_OP_NONE) {
+                continue;
+            }
             init_tensor_uniform(t, -6.5f, 6.5f); // Covers interval [-2*pi, 2*pi].
         }
     }
@@ -2363,19 +2436,35 @@ struct test_sin : public test_case {
 struct test_cos : public test_case {
     const ggml_type type;
     const std::array<int64_t, 4> ne;
+    const int v;
 
     std::string vars() override {
-        return VARS_TO_STR2(type, ne);
+        return v ? VARS_TO_STR3(type, ne, v) : VARS_TO_STR2(type, ne);
     }
 
     test_cos(ggml_type type = GGML_TYPE_F32,
-            std::array<int64_t, 4> ne = {10, 2, 2, 2})
-        : type(type), ne(ne) {}
+            std::array<int64_t, 4> ne = {10, 2, 2, 2},
+            int v = 0)
+        : type(type), ne(ne), v(v) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * a = ggml_new_tensor(ctx, type, 4, ne.data());
-        ggml_set_param(a);
-        ggml_set_name(a, "a");
+        ggml_tensor * a;
+        if (v & 1) {
+            auto ne_a = ne;
+            ne_a[0] *= 3;
+            ne_a[1] *= 2;
+            ne_a[2] *= 5;
+            ne_a[3] *= 4;
+            a = ggml_new_tensor(ctx, type, 4, ne_a.data());
+            ggml_set_name(a, "a");
+
+            a = ggml_view_4d(ctx, a, ne[0], ne[1], ne[2], ne[3], a->nb[1], a->nb[2], a->nb[3], 0);
+            ggml_set_name(a, "view_of_a");
+        } else {
+            a = ggml_new_tensor(ctx, type, 4, ne.data());
+            ggml_set_param(a);
+            ggml_set_name(a, "a");
+        }
 
         ggml_tensor * out = ggml_cos(ctx, a);
         ggml_set_name(out, "out");
@@ -2385,6 +2474,9 @@ struct test_cos : public test_case {
 
     void initialize_tensors(ggml_context * ctx) override {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->view_src != NULL || t->op != GGML_OP_NONE) {
+                continue;
+            }
             init_tensor_uniform(t, -6.5f, 6.5f); // Covers interval [-2*pi, 2*pi].
         }
     }
@@ -4990,6 +5082,11 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
         test_cases.emplace_back(new test_sin       (type, {1024, 1024, 1, 1}));
         test_cases.emplace_back(new test_cos       (type, {7, 1, 5, 3}));
         test_cases.emplace_back(new test_cos       (type, {1024, 1024, 1, 1}));
+        test_cases.emplace_back(new test_sqr       (type, {10, 5, 4, 3}, 1));
+        test_cases.emplace_back(new test_sqrt      (type, {10, 3, 3, 2}, 1));
+        test_cases.emplace_back(new test_log       (type, {10, 5, 4, 3}, 1));
+        test_cases.emplace_back(new test_sin       (type, {10, 2, 2, 2}, 1));
+        test_cases.emplace_back(new test_cos       (type, {10, 2, 2, 2}, 1));
         test_cases.emplace_back(new test_clamp     (type, {7, 1, 5, 3}));
         test_cases.emplace_back(new test_clamp     (type, {1024, 1024, 1, 1}));
         test_cases.emplace_back(new test_leaky_relu(type, {7, 1, 5, 3}));
@@ -5370,6 +5467,7 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     test_cases.emplace_back(new test_xielu(GGML_TYPE_BF16, { 512, 16, 1, 1 }));
     test_cases.emplace_back(new test_xielu(GGML_TYPE_F32, { 10, 5, 4, 3 }, true));
     test_cases.emplace_back(new test_xielu(GGML_TYPE_F16, { 10, 5, 4, 3 }, true));
+    test_cases.emplace_back(new test_xielu(GGML_TYPE_BF16, { 10, 5, 4, 3 }, true));
 
     for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16}) {
         test_cases.emplace_back(new test_tri(GGML_TRI_TYPE_LOWER, type));

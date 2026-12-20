@@ -1,6 +1,7 @@
 #include "cpy.hpp"
 
 #include <float.h>
+#include <type_traits>
 #include <vector>
 
 #include "convert.hpp"
@@ -151,30 +152,67 @@ static void cpy_1_bf16_f8_e4m3(const char * cxi, char * cdsti) {
 }
 #endif
 
-template <cpy_kernel_t cpy_1>
-static void cpy_f32_f16(const char * cx, char * cdst, const int ne, const int ne00, const int ne01, const int ne02,
-                        const int nb00, const int nb01, const int nb02, const int nb03, const int ne10, const int ne11,
-                        const int ne12, const int nb10, const int nb11, const int nb12, const int nb13,
-                        const sycl::nd_item<3> & item_ct1) {
-    const int i = item_ct1.get_local_range(2) * item_ct1.get_group(2) + item_ct1.get_local_id(2);
+struct cpy_coords {
+    int64_t i0;
+    int64_t i1;
+    int64_t i2;
+    int64_t i3;
+};
+
+template <bool SmallIdx>
+static __dpct_inline__ cpy_coords unpack_cpy_coords(
+        const int64_t i, const int64_t ne0, const int64_t ne1, const int64_t ne2) {
+    if constexpr (SmallIdx) {
+        const uint32_t n0   = (uint32_t) ne0;
+        const uint32_t n01  = n0 * (uint32_t) ne1;
+        const uint32_t n012 = n01 * (uint32_t) ne2;
+        const uint32_t iu   = (uint32_t) i;
+        const uint32_t i3   = iu / n012;
+        const uint32_t r3   = iu - i3 * n012;
+        const uint32_t i2   = r3 / n01;
+        const uint32_t r2   = r3 - i2 * n01;
+        const uint32_t i1   = r2 / n0;
+        const uint32_t i0   = r2 - i1 * n0;
+        return { (int64_t) i0, (int64_t) i1, (int64_t) i2, (int64_t) i3 };
+    } else {
+        const int64_t n01  = ne0 * ne1;
+        const int64_t n012 = n01 * ne2;
+        const int64_t i3   = i / n012;
+        const int64_t r3   = i - i3 * n012;
+        const int64_t i2   = r3 / n01;
+        const int64_t r2   = r3 - i2 * n01;
+        const int64_t i1   = r2 / ne0;
+        const int64_t i0   = r2 - i1 * ne0;
+        return { i0, i1, i2, i3 };
+    }
+}
+
+template <bool SmallIdx, int qk = 1>
+static __dpct_inline__ size_t cpy_offset(const int64_t i, const int64_t ne0, const int64_t ne1, const int64_t ne2,
+                                         const size_t nb0, const size_t nb1, const size_t nb2, const size_t nb3) {
+    const cpy_coords c = unpack_cpy_coords<SmallIdx>(i, ne0, ne1, ne2);
+    size_t i0b;
+    if constexpr (qk > 1) {
+        i0b = SmallIdx ? (size_t) ((uint32_t) c.i0 / (uint32_t) qk) : (size_t) (c.i0 / qk);
+    } else {
+        i0b = (size_t) c.i0;
+    }
+    return i0b * nb0 + (size_t) c.i1 * nb1 + (size_t) c.i2 * nb2 + (size_t) c.i3 * nb3;
+}
+
+template <cpy_kernel_t cpy_1, bool SmallIdx>
+static void cpy_f32_f16(const char * cx, char * cdst, const int64_t ne, const int64_t ne00, const int64_t ne01,
+                        const int64_t ne02, const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
+                        const int64_t ne10, const int64_t ne11, const int64_t ne12, const size_t nb10,
+                        const size_t nb11, const size_t nb12, const size_t nb13, const sycl::nd_item<3> & item_ct1) {
+    const int64_t i = (int64_t) item_ct1.get_local_range(2) * item_ct1.get_group(2) + item_ct1.get_local_id(2);
 
     if (i >= ne) {
         return;
     }
 
-    // determine indices i02/i12, i01/i11, i00/i10 as a function of index i of flattened tensor
-    // then combine those indices with the corresponding byte offsets to get the total offsets
-    const int i03      = i / (ne00 * ne01 * ne02);
-    const int i02      = (i - i03 * ne00 * ne01 * ne02) / (ne00 * ne01);
-    const int i01      = (i - i03 * ne00 * ne01 * ne02 - i02 * ne01 * ne00) / ne00;
-    const int i00      = i - i03 * ne00 * ne01 * ne02 - i02 * ne01 * ne00 - i01 * ne00;
-    const int x_offset = i00 * nb00 + i01 * nb01 + i02 * nb02 + i03 * nb03;
-
-    const int i13        = i / (ne10 * ne11 * ne12);
-    const int i12        = (i - i13 * ne10 * ne11 * ne12) / (ne10 * ne11);
-    const int i11        = (i - i13 * ne10 * ne11 * ne12 - i12 * ne10 * ne11) / ne10;
-    const int i10        = i - i13 * ne10 * ne11 * ne12 - i12 * ne10 * ne11 - i11 * ne10;
-    const int dst_offset = i10 * nb10 + i11 * nb11 + i12 * nb12 + i13 * nb13;
+    const size_t x_offset   = cpy_offset<SmallIdx>(i, ne00, ne01, ne02, nb00, nb01, nb02, nb03);
+    const size_t dst_offset = cpy_offset<SmallIdx>(i, ne10, ne11, ne12, nb10, nb11, nb12, nb13);
 
     cpy_1(cx + x_offset, cdst + dst_offset);
 }
@@ -228,93 +266,126 @@ template <dequantize_kernel_t dequant, int qk> static void cpy_blck_q_f32(const 
 }
 
 
-template <typename T, int qk>
-static void cpy_q_q(const char * cx, char * cdst, const int ne, const int ne00, const int ne01, const int ne02,
-                      const int nb00, const int nb01, const int nb02, const int nb03, const int ne10, const int ne11,
-                      const int ne12, const int nb10, const int nb11, const int nb12, const int nb13,
-                      const sycl::nd_item<3> & item_ct1) {
-    const int i = (item_ct1.get_local_range(2) * item_ct1.get_group(2) + item_ct1.get_local_id(2)) * qk;
+template <typename T, int qk, bool SmallIdx>
+static void cpy_q_q(const char * cx, char * cdst, const int64_t ne, const int64_t ne00, const int64_t ne01,
+                    const int64_t ne02, const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
+                    const int64_t ne10, const int64_t ne11, const int64_t ne12, const size_t nb10, const size_t nb11,
+                    const size_t nb12, const size_t nb13, const sycl::nd_item<3> & item_ct1) {
+    const int64_t i = ((int64_t) item_ct1.get_local_range(2) * item_ct1.get_group(2) + item_ct1.get_local_id(2)) * qk;
 
     if (i >= ne) {
         return;
     }
 
-    const int i03      = i / (ne00 * ne01 * ne02);
-    const int i02      = (i - i03 * ne00 * ne01 * ne02) / (ne00 * ne01);
-    const int i01      = (i - i03 * ne00 * ne01 * ne02 - i02 * ne01 * ne00) / ne00;
-    const int i00      = i - i03 * ne00 * ne01 * ne02 - i02 * ne01 * ne00 - i01 * ne00;
-    const int x_offset = (i00 / qk) * nb00 + i01 * nb01 + i02 * nb02 + i03 * nb03;
-
-
-    const int i13        = i / (ne10 * ne11 * ne12);
-    const int i12        = (i - i13 * ne10 * ne11 * ne12) / (ne10 * ne11);
-    const int i11        = (i - i13 * ne10 * ne11 * ne12 - i12 * ne10 * ne11) / ne10;
-    const int i10        = i - i13 * ne10 * ne11 * ne12 - i12 * ne10 * ne11 - i11 * ne10;
-    const int dst_offset = (i10 / qk) * nb10 + i11 * nb11 + i12 * nb12 + i13 * nb13;
+    const size_t x_offset   = cpy_offset<SmallIdx, qk>(i, ne00, ne01, ne02, nb00, nb01, nb02, nb03);
+    const size_t dst_offset = cpy_offset<SmallIdx, qk>(i, ne10, ne11, ne12, nb10, nb11, nb12, nb13);
 
     cpy_blck_q_q<T>(cx + x_offset, cdst + dst_offset);
 }
 
-template <cpy_kernel_t cpy_blck, int qk>
-static void cpy_q_f32(const char * cx, char * cdst, const int ne, const int ne00, const int ne01, const int ne02,
-                      const int nb00, const int nb01, const int nb02, const int nb03, const int ne10, const int ne11,
-                      const int ne12, const int nb10, const int nb11, const int nb12, const int nb13,
-                      const sycl::nd_item<3> & item_ct1) {
-    const int i = (item_ct1.get_local_range(2) * item_ct1.get_group(2) + item_ct1.get_local_id(2)) * qk;
+template <cpy_kernel_t cpy_blck, int qk, bool SmallIdx>
+static void cpy_q_f32(const char * cx, char * cdst, const int64_t ne, const int64_t ne00, const int64_t ne01,
+                      const int64_t ne02, const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
+                      const int64_t ne10, const int64_t ne11, const int64_t ne12, const size_t nb10, const size_t nb11,
+                      const size_t nb12, const size_t nb13, const sycl::nd_item<3> & item_ct1) {
+    const int64_t i = ((int64_t) item_ct1.get_local_range(2) * item_ct1.get_group(2) + item_ct1.get_local_id(2)) * qk;
 
     if (i >= ne) {
         return;
     }
 
-    const int i03      = i / (ne00 * ne01 * ne02);
-    const int i02      = (i - i03 * ne00 * ne01 * ne02) / (ne00 * ne01);
-    const int i01      = (i - i03 * ne00 * ne01 * ne02 - i02 * ne01 * ne00) / ne00;
-    const int i00      = i - i03 * ne00 * ne01 * ne02 - i02 * ne01 * ne00 - i01 * ne00;
-    const int x_offset = (i00 / qk) * nb00 + i01 * nb01 + i02 * nb02 + i03 * nb03;
-
-    const int i13        = i / (ne10 * ne11 * ne12);
-    const int i12        = (i - i13 * ne10 * ne11 * ne12) / (ne10 * ne11);
-    const int i11        = (i - i13 * ne10 * ne11 * ne12 - i12 * ne10 * ne11) / ne10;
-    const int i10        = i - i13 * ne10 * ne11 * ne12 - i12 * ne10 * ne11 - i11 * ne10;
-    const int dst_offset = i10 * nb10 + i11 * nb11 + i12 * nb12 + i13 * nb13;
+    const size_t x_offset   = cpy_offset<SmallIdx, qk>(i, ne00, ne01, ne02, nb00, nb01, nb02, nb03);
+    const size_t dst_offset = cpy_offset<SmallIdx>(i, ne10, ne11, ne12, nb10, nb11, nb12, nb13);
 
     cpy_blck(cx + x_offset, cdst + dst_offset);
 }
 
-static void ggml_cpy_f16_f32_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                  const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                  const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
-                                  const int nb12, const int nb13, queue_ptr stream) {
-    const int num_blocks = (ne + SYCL_CPY_BLOCK_SIZE - 1) / SYCL_CPY_BLOCK_SIZE;
-    {
+template <cpy_kernel_t cpy_1, bool check_fp16 = false>
+static void launch_cpy_flt(const char * cx, char * cdst, const int64_t ne, const int64_t ne00, const int64_t ne01,
+                           const int64_t ne02, const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
+                           const int64_t ne10, const int64_t ne11, const int64_t ne12, const size_t nb10, const size_t nb11,
+                           const size_t nb12, const size_t nb13, queue_ptr stream) {
+    const size_t num_blocks = ceil_div((size_t) ne, (size_t) SYCL_CPY_BLOCK_SIZE);
+    if constexpr (check_fp16) {
         dpct::has_capability_or_fail(stream->get_device(), { sycl::aspect::fp16 });
-
+    }
+    const auto submit = [&](auto small_tag) {
+        constexpr bool SmallIdx = decltype(small_tag)::value;
         stream->parallel_for(
             sycl::nd_range<3>(sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE),
                               sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE)),
-            [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]]{
-                cpy_f32_f16<cpy_1_f16_f32>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12,
-                                           nb10, nb11, nb12, nb13, item_ct1);
+            [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                cpy_f32_f16<cpy_1, SmallIdx>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12,
+                                             nb10, nb11, nb12, nb13, item_ct1);
             });
+    };
+    if (ne > 0 && ne <= INT32_MAX) {
+        submit(std::true_type{});
+    } else {
+        submit(std::false_type{});
     }
 }
 
-static void ggml_cpy_f32_f32_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                  const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                  const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
-                                  const int nb12, const int nb13, queue_ptr stream) {
-    const int num_blocks = (ne + SYCL_CPY_BLOCK_SIZE - 1) / SYCL_CPY_BLOCK_SIZE;
-    {
-        dpct::has_capability_or_fail(stream->get_device(), { sycl::aspect::fp16 });
-
+template <cpy_kernel_t cpy_blck, int qk>
+static void launch_cpy_q_f32(const char * cx, char * cdst, const int64_t ne, const int64_t ne00, const int64_t ne01,
+                             const int64_t ne02, const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
+                             const int64_t ne10, const int64_t ne11, const int64_t ne12, const size_t nb10, const size_t nb11,
+                             const size_t nb12, const size_t nb13, queue_ptr stream) {
+    GGML_ASSERT(ne % qk == 0);
+    const size_t num_blocks = ceil_div((size_t) ne / qk, SYCL_CPY_BLOCK_SIZE);
+    const auto submit = [&](auto small_tag) {
+        constexpr bool SmallIdx = decltype(small_tag)::value;
         stream->parallel_for(
             sycl::nd_range<3>(sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE),
                               sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE)),
-            [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]]{
-                cpy_f32_f16<cpy_1_f32_f32>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12,
-                                           nb10, nb11, nb12, nb13, item_ct1);
+            [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                cpy_q_f32<cpy_blck, qk, SmallIdx>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11,
+                                                  ne12, nb10, nb11, nb12, nb13, item_ct1);
             });
+    };
+    if (ne > 0 && ne <= INT32_MAX) {
+        submit(std::true_type{});
+    } else {
+        submit(std::false_type{});
     }
+}
+
+template <typename T, int qk>
+static void launch_cpy_q_q(const char * cx, char * cdst, const int64_t ne, const int64_t ne00, const int64_t ne01,
+                           const int64_t ne02, const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
+                           const int64_t ne10, const int64_t ne11, const int64_t ne12, const size_t nb10, const size_t nb11,
+                           const size_t nb12, const size_t nb13, queue_ptr stream) {
+    GGML_ASSERT(ne % qk == 0);
+    const size_t num_blocks = ceil_div((size_t) ne / qk, SYCL_CPY_BLOCK_SIZE);
+    const auto submit = [&](auto small_tag) {
+        constexpr bool SmallIdx = decltype(small_tag)::value;
+        stream->parallel_for(
+            sycl::nd_range<3>(sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE),
+                              sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE)),
+            [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                cpy_q_q<T, qk, SmallIdx>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10,
+                                         nb11, nb12, nb13, item_ct1);
+            });
+    };
+    if (ne > 0 && ne <= INT32_MAX) {
+        submit(std::true_type{});
+    } else {
+        submit(std::false_type{});
+    }
+}
+
+static void ggml_cpy_f16_f32_sycl(const char * cx, char * cdst, const int64_t ne, const int64_t ne00, const int64_t ne01,
+                                  const int64_t ne02, const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
+                                  const int64_t ne10, const int64_t ne11, const int64_t ne12, const size_t nb10, const size_t nb11,
+                                  const size_t nb12, const size_t nb13, queue_ptr stream) {
+    launch_cpy_flt<cpy_1_f16_f32, true>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, stream);
+}
+
+static void ggml_cpy_f32_f32_sycl(const char * cx, char * cdst, const int64_t ne, const int64_t ne00, const int64_t ne01,
+                                  const int64_t ne02, const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
+                                  const int64_t ne10, const int64_t ne11, const int64_t ne12, const size_t nb10, const size_t nb11,
+                                  const size_t nb12, const size_t nb13, queue_ptr stream) {
+    launch_cpy_flt<cpy_1_f32_f32, true>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, stream);
 }
 
 // Copy of transposed matrices to a contiguous dst, as CUDA cpy_scalar_transpose: each 32x32 tile goes through SLM, so reads and writes coalesce.
@@ -367,290 +438,152 @@ struct cpy_batch_ptrs {
     char *       dst[GGML_SYCL_CPY_BATCH_MAX];
 };
 
-template <cpy_kernel_t cpy_1>
-static void cpy_flt_batch(cpy_batch_ptrs p, const int ne, const int ne00, const int ne01, const int ne02,
-                          const int nb00, const int nb01, const int nb02, const int nb03, const int ne10,
-                          const int ne11, const int ne12, const int nb10, const int nb11, const int nb12,
-                          const int nb13, const sycl::nd_item<3> & item_ct1) {
-    const int i = item_ct1.get_local_range(2) * item_ct1.get_group(2) + item_ct1.get_local_id(2);
+template <cpy_kernel_t cpy_1, bool SmallIdx>
+static void cpy_flt_batch(cpy_batch_ptrs p, const int64_t ne, const int64_t ne00, const int64_t ne01,
+                          const int64_t ne02, const size_t nb00, const size_t nb01, const size_t nb02,
+                          const size_t nb03, const int64_t ne10, const int64_t ne11, const int64_t ne12,
+                          const size_t nb10, const size_t nb11, const size_t nb12, const size_t nb13,
+                          const sycl::nd_item<3> & item_ct1) {
+    const int64_t i = (int64_t) item_ct1.get_local_range(2) * item_ct1.get_group(2) + item_ct1.get_local_id(2);
 
     if (i >= ne) {
         return;
     }
     const int t = item_ct1.get_group(1);
 
-    const int i03      = i / (ne00 * ne01 * ne02);
-    const int i02      = (i - i03 * ne00 * ne01 * ne02) / (ne00 * ne01);
-    const int i01      = (i - i03 * ne00 * ne01 * ne02 - i02 * ne01 * ne00) / ne00;
-    const int i00      = i - i03 * ne00 * ne01 * ne02 - i02 * ne01 * ne00 - i01 * ne00;
-    const int x_offset = i00 * nb00 + i01 * nb01 + i02 * nb02 + i03 * nb03;
-
-    const int i13        = i / (ne10 * ne11 * ne12);
-    const int i12        = (i - i13 * ne10 * ne11 * ne12) / (ne10 * ne11);
-    const int i11        = (i - i13 * ne10 * ne11 * ne12 - i12 * ne10 * ne11) / ne10;
-    const int i10        = i - i13 * ne10 * ne11 * ne12 - i12 * ne10 * ne11 - i11 * ne10;
-    const int dst_offset = i10 * nb10 + i11 * nb11 + i12 * nb12 + i13 * nb13;
+    const size_t x_offset   = cpy_offset<SmallIdx>(i, ne00, ne01, ne02, nb00, nb01, nb02, nb03);
+    const size_t dst_offset = cpy_offset<SmallIdx>(i, ne10, ne11, ne12, nb10, nb11, nb12, nb13);
 
     cpy_1(p.src[t] + x_offset, p.dst[t] + dst_offset);
 }
 
-static void ggml_cpy_f32_f32_batch_sycl(cpy_batch_ptrs p, const int count, const int ne, const int ne00,
-                                        const int ne01, const int ne02, const int nb00, const int nb01,
-                                        const int nb02, const int nb03, const int ne10, const int ne11,
-                                        const int ne12, const int nb10, const int nb11, const int nb12,
-                                        const int nb13, queue_ptr stream) {
-    const int num_blocks = (ne + SYCL_CPY_BLOCK_SIZE - 1) / SYCL_CPY_BLOCK_SIZE;
+static void ggml_cpy_f32_f32_batch_sycl(cpy_batch_ptrs p, const int count, const int64_t ne, const int64_t ne00,
+                                        const int64_t ne01, const int64_t ne02, const size_t nb00, const size_t nb01,
+                                        const size_t nb02, const size_t nb03, const int64_t ne10, const int64_t ne11,
+                                        const int64_t ne12, const size_t nb10, const size_t nb11, const size_t nb12,
+                                        const size_t nb13, queue_ptr stream) {
+    const size_t num_blocks = ceil_div((size_t) ne, (size_t) SYCL_CPY_BLOCK_SIZE);
     dpct::has_capability_or_fail(stream->get_device(), { sycl::aspect::fp16 });
-    stream->parallel_for(
-        sycl::nd_range<3>(sycl::range<3>(1, count, num_blocks) * sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE),
-                          sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE)),
-        [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-            cpy_flt_batch<cpy_1_f32_f32>(p, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10,
-                                         nb11, nb12, nb13, item_ct1);
-        });
-}
-
-static void ggml_cpy_f32_f16_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                  const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                  const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
-                                  const int nb12, const int nb13, queue_ptr stream) {
-    const int num_blocks = (ne + SYCL_CPY_BLOCK_SIZE - 1) / SYCL_CPY_BLOCK_SIZE;
-    {
-        dpct::has_capability_or_fail(stream->get_device(), { sycl::aspect::fp16 });
-
+    const auto submit = [&](auto small_tag) {
+        constexpr bool SmallIdx = decltype(small_tag)::value;
         stream->parallel_for(
-            sycl::nd_range<3>(sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE),
+            sycl::nd_range<3>(sycl::range<3>(1, count, num_blocks) * sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE),
                               sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE)),
-            [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]]{
-                cpy_f32_f16<cpy_1_f32_f16>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12,
-                                           nb10, nb11, nb12, nb13, item_ct1);
+            [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                cpy_flt_batch<cpy_1_f32_f32, SmallIdx>(p, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12,
+                                                       nb10, nb11, nb12, nb13, item_ct1);
             });
+    };
+    if (ne > 0 && ne <= INT32_MAX) {
+        submit(std::true_type{});
+    } else {
+        submit(std::false_type{});
     }
 }
 
-static void ggml_cpy_f32_i32_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                  const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                  const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
-                                  const int nb12, const int nb13, queue_ptr stream) {
-    const int num_blocks = (ne + SYCL_CPY_BLOCK_SIZE - 1) / SYCL_CPY_BLOCK_SIZE;
-    {
-        stream->parallel_for(
-            sycl::nd_range<3>(sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE),
-                              sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE)),
-            [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]]{
-                cpy_f32_f16<cpy_1_f32_i32>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12,
-                                           nb10, nb11, nb12, nb13, item_ct1);
-            });
-    }
+static void ggml_cpy_f32_f16_sycl(const char * cx, char * cdst, const int64_t ne, const int64_t ne00, const int64_t ne01,
+                                  const int64_t ne02, const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
+                                  const int64_t ne10, const int64_t ne11, const int64_t ne12, const size_t nb10, const size_t nb11,
+                                  const size_t nb12, const size_t nb13, queue_ptr stream) {
+    launch_cpy_flt<cpy_1_f32_f16, true>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, stream);
 }
 
-static void ggml_cpy_i32_f32_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                  const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                  const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
-                                  const int nb12, const int nb13, queue_ptr stream) {
-    const int num_blocks = (ne + SYCL_CPY_BLOCK_SIZE - 1) / SYCL_CPY_BLOCK_SIZE;
-    {
-        stream->parallel_for(
-            sycl::nd_range<3>(sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE),
-                              sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE)),
-            [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]]{
-                cpy_f32_f16<cpy_1_i32_f32>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12,
-                                           nb10, nb11, nb12, nb13, item_ct1);
-            });
-    }
+static void ggml_cpy_f32_i32_sycl(const char * cx, char * cdst, const int64_t ne, const int64_t ne00, const int64_t ne01,
+                                  const int64_t ne02, const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
+                                  const int64_t ne10, const int64_t ne11, const int64_t ne12, const size_t nb10, const size_t nb11,
+                                  const size_t nb12, const size_t nb13, queue_ptr stream) {
+    launch_cpy_flt<cpy_1_f32_i32>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, stream);
 }
 
-static void ggml_cpy_f8_e4m3_f8_e4m3_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                          const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                          const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
-                                          const int nb12, const int nb13, queue_ptr stream) {
-    const int num_blocks = (ne + SYCL_CPY_BLOCK_SIZE - 1) / SYCL_CPY_BLOCK_SIZE;
-    {
-        stream->parallel_for(
-            sycl::nd_range<3>(sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE),
-                              sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE)),
-            [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]]{
-                cpy_f32_f16<cpy_1_f8_e4m3_f8_e4m3>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12,
-                                                   nb10, nb11, nb12, nb13, item_ct1);
-            });
-    }
+static void ggml_cpy_i32_f32_sycl(const char * cx, char * cdst, const int64_t ne, const int64_t ne00, const int64_t ne01,
+                                  const int64_t ne02, const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
+                                  const int64_t ne10, const int64_t ne11, const int64_t ne12, const size_t nb10, const size_t nb11,
+                                  const size_t nb12, const size_t nb13, queue_ptr stream) {
+    launch_cpy_flt<cpy_1_i32_f32>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, stream);
 }
 
-static void ggml_cpy_f8_e4m3_f32_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                      const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                      const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
-                                      const int nb12, const int nb13, queue_ptr stream) {
-    const int num_blocks = (ne + SYCL_CPY_BLOCK_SIZE - 1) / SYCL_CPY_BLOCK_SIZE;
-    {
-        stream->parallel_for(
-            sycl::nd_range<3>(sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE),
-                              sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE)),
-            [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]]{
-                cpy_f32_f16<cpy_1_f8_e4m3_f32>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12,
-                                               nb10, nb11, nb12, nb13, item_ct1);
-            });
-    }
+static void ggml_cpy_f8_e4m3_f8_e4m3_sycl(const char * cx, char * cdst, const int64_t ne, const int64_t ne00, const int64_t ne01,
+                                          const int64_t ne02, const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
+                                          const int64_t ne10, const int64_t ne11, const int64_t ne12, const size_t nb10, const size_t nb11,
+                                          const size_t nb12, const size_t nb13, queue_ptr stream) {
+    launch_cpy_flt<cpy_1_f8_e4m3_f8_e4m3>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, stream);
 }
 
-static void ggml_cpy_f32_f8_e4m3_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                      const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                      const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
-                                      const int nb12, const int nb13, queue_ptr stream) {
-    const int num_blocks = (ne + SYCL_CPY_BLOCK_SIZE - 1) / SYCL_CPY_BLOCK_SIZE;
-    {
-        stream->parallel_for(
-            sycl::nd_range<3>(sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE),
-                              sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE)),
-            [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]]{
-                cpy_f32_f16<cpy_1_f32_f8_e4m3>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12,
-                                               nb10, nb11, nb12, nb13, item_ct1);
-            });
-    }
+static void ggml_cpy_f8_e4m3_f32_sycl(const char * cx, char * cdst, const int64_t ne, const int64_t ne00, const int64_t ne01,
+                                      const int64_t ne02, const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
+                                      const int64_t ne10, const int64_t ne11, const int64_t ne12, const size_t nb10, const size_t nb11,
+                                      const size_t nb12, const size_t nb13, queue_ptr stream) {
+    launch_cpy_flt<cpy_1_f8_e4m3_f32>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, stream);
 }
 
-static void ggml_cpy_f8_e4m3_f16_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                      const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                      const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
-                                      const int nb12, const int nb13, queue_ptr stream) {
-    const int num_blocks = (ne + SYCL_CPY_BLOCK_SIZE - 1) / SYCL_CPY_BLOCK_SIZE;
-    {
-        dpct::has_capability_or_fail(stream->get_device(), { sycl::aspect::fp16 });
-
-        stream->parallel_for(
-            sycl::nd_range<3>(sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE),
-                              sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE)),
-            [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]]{
-                cpy_f32_f16<cpy_1_f8_e4m3_f16>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12,
-                                               nb10, nb11, nb12, nb13, item_ct1);
-            });
-    }
+static void ggml_cpy_f32_f8_e4m3_sycl(const char * cx, char * cdst, const int64_t ne, const int64_t ne00, const int64_t ne01,
+                                      const int64_t ne02, const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
+                                      const int64_t ne10, const int64_t ne11, const int64_t ne12, const size_t nb10, const size_t nb11,
+                                      const size_t nb12, const size_t nb13, queue_ptr stream) {
+    launch_cpy_flt<cpy_1_f32_f8_e4m3>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, stream);
 }
 
-static void ggml_cpy_f16_f8_e4m3_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                      const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                      const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
-                                      const int nb12, const int nb13, queue_ptr stream) {
-    const int num_blocks = (ne + SYCL_CPY_BLOCK_SIZE - 1) / SYCL_CPY_BLOCK_SIZE;
-    {
-        dpct::has_capability_or_fail(stream->get_device(), { sycl::aspect::fp16 });
-
-        stream->parallel_for(
-            sycl::nd_range<3>(sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE),
-                              sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE)),
-            [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]]{
-                cpy_f32_f16<cpy_1_f16_f8_e4m3>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12,
-                                               nb10, nb11, nb12, nb13, item_ct1);
-            });
-    }
+static void ggml_cpy_f8_e4m3_f16_sycl(const char * cx, char * cdst, const int64_t ne, const int64_t ne00, const int64_t ne01,
+                                      const int64_t ne02, const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
+                                      const int64_t ne10, const int64_t ne11, const int64_t ne12, const size_t nb10, const size_t nb11,
+                                      const size_t nb12, const size_t nb13, queue_ptr stream) {
+    launch_cpy_flt<cpy_1_f8_e4m3_f16, true>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, stream);
 }
 
-static void ggml_cpy_q8_0_f32_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                   const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                   const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
-                                   const int nb12, const int nb13, queue_ptr stream) {
-    GGML_ASSERT(ne % QK8_0 == 0);
-    const int num_blocks = ceil_div(ne / QK8_0, SYCL_CPY_BLOCK_SIZE);
-    stream->parallel_for(sycl::nd_range<3>(sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE),
-                                           sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE)),
-                         [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]]{
-                             cpy_q_f32<cpy_blck_q8_0_f32, QK8_0>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03,
-                                                                 ne10, ne11, ne12, nb10, nb11, nb12, nb13, item_ct1);
-                         });
+static void ggml_cpy_f16_f8_e4m3_sycl(const char * cx, char * cdst, const int64_t ne, const int64_t ne00, const int64_t ne01,
+                                      const int64_t ne02, const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
+                                      const int64_t ne10, const int64_t ne11, const int64_t ne12, const size_t nb10, const size_t nb11,
+                                      const size_t nb12, const size_t nb13, queue_ptr stream) {
+    launch_cpy_flt<cpy_1_f16_f8_e4m3, true>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, stream);
 }
 
-static void ggml_cpy_q2_0_f32_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                   const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                   const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
-                                   const int nb12, const int nb13, queue_ptr stream) {
-    GGML_ASSERT(ne % QK2_0 == 0);
-    const int num_blocks = ceil_div(ne / QK2_0, SYCL_CPY_BLOCK_SIZE);
-    stream->parallel_for(
-        sycl::nd_range<3>(sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE),
-                          sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE)),
-        [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-            cpy_q_f32<cpy_blck_q2_0_f32, QK2_0>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11,
-                                                ne12, nb10, nb11, nb12, nb13, item_ct1);
-        });
+static void ggml_cpy_q8_0_f32_sycl(const char * cx, char * cdst, const int64_t ne, const int64_t ne00, const int64_t ne01,
+                                   const int64_t ne02, const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
+                                   const int64_t ne10, const int64_t ne11, const int64_t ne12, const size_t nb10, const size_t nb11,
+                                   const size_t nb12, const size_t nb13, queue_ptr stream) {
+    launch_cpy_q_f32<cpy_blck_q8_0_f32, QK8_0>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, stream);
 }
 
-static void ggml_cpy_q4_0_f32_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                   const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                   const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
-                                   const int nb12, const int nb13, queue_ptr stream) {
-    GGML_ASSERT(ne % QK4_0 == 0);
-    const int num_blocks = ceil_div(ne / QK4_0, SYCL_CPY_BLOCK_SIZE);
-    stream->parallel_for(
-        sycl::nd_range<3>(sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE),
-                          sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE)),
-        [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]]{
-            cpy_q_f32<cpy_blck_q_f32<dequantize_q4_0, QK4_0>, QK4_0>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02,
-                                                                     nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13,
-                                                                     item_ct1);
-        });
+static void ggml_cpy_q2_0_f32_sycl(const char * cx, char * cdst, const int64_t ne, const int64_t ne00, const int64_t ne01,
+                                   const int64_t ne02, const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
+                                   const int64_t ne10, const int64_t ne11, const int64_t ne12, const size_t nb10, const size_t nb11,
+                                   const size_t nb12, const size_t nb13, queue_ptr stream) {
+    launch_cpy_q_f32<cpy_blck_q2_0_f32, QK2_0>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, stream);
 }
 
-static void ggml_cpy_q4_1_f32_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                   const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                   const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
-                                   const int nb12, const int nb13, queue_ptr stream) {
-    GGML_ASSERT(ne % QK4_1 == 0);
-    const int num_blocks = ceil_div(ne / QK4_1, SYCL_CPY_BLOCK_SIZE);
-    stream->parallel_for(
-        sycl::nd_range<3>(sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE),
-                          sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE)),
-        [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]]{
-            cpy_q_f32<cpy_blck_q_f32<dequantize_q4_1, QK4_1>, QK4_1>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02,
-                                                                     nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13,
-                                                                     item_ct1);
-        });
+static void ggml_cpy_q4_0_f32_sycl(const char * cx, char * cdst, const int64_t ne, const int64_t ne00, const int64_t ne01,
+                                   const int64_t ne02, const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
+                                   const int64_t ne10, const int64_t ne11, const int64_t ne12, const size_t nb10, const size_t nb11,
+                                   const size_t nb12, const size_t nb13, queue_ptr stream) {
+    launch_cpy_q_f32<cpy_blck_q_f32<dequantize_q4_0, QK4_0>, QK4_0>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, stream);
 }
 
-static void ggml_cpy_q5_0_f32_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                   const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                   const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
-                                   const int nb12, const int nb13, queue_ptr stream) {
-    GGML_ASSERT(ne % QK5_0 == 0);
-    const int num_blocks = ceil_div(ne / QK5_0, SYCL_CPY_BLOCK_SIZE);
-    stream->parallel_for(
-        sycl::nd_range<3>(sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE),
-                          sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE)),
-        [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]]{
-            cpy_q_f32<cpy_blck_q_f32<dequantize_q5_0, QK5_0>, QK5_0>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02,
-                                                                     nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13,
-                                                                     item_ct1);
-        });
+static void ggml_cpy_q4_1_f32_sycl(const char * cx, char * cdst, const int64_t ne, const int64_t ne00, const int64_t ne01,
+                                   const int64_t ne02, const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
+                                   const int64_t ne10, const int64_t ne11, const int64_t ne12, const size_t nb10, const size_t nb11,
+                                   const size_t nb12, const size_t nb13, queue_ptr stream) {
+    launch_cpy_q_f32<cpy_blck_q_f32<dequantize_q4_1, QK4_1>, QK4_1>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, stream);
 }
 
-static void ggml_cpy_q5_1_f32_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                   const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                   const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
-                                   const int nb12, const int nb13, queue_ptr stream) {
-    GGML_ASSERT(ne % QK5_1 == 0);
-    const int num_blocks = ceil_div(ne / QK5_1, SYCL_CPY_BLOCK_SIZE);
-    stream->parallel_for(
-        sycl::nd_range<3>(sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE),
-                          sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE)),
-        [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]]{
-            cpy_q_f32<cpy_blck_q_f32<dequantize_q5_1, QK5_1>, QK5_1>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02,
-                                                                     nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13,
-                                                                     item_ct1);
-        });
+static void ggml_cpy_q5_0_f32_sycl(const char * cx, char * cdst, const int64_t ne, const int64_t ne00, const int64_t ne01,
+                                   const int64_t ne02, const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
+                                   const int64_t ne10, const int64_t ne11, const int64_t ne12, const size_t nb10, const size_t nb11,
+                                   const size_t nb12, const size_t nb13, queue_ptr stream) {
+    launch_cpy_q_f32<cpy_blck_q_f32<dequantize_q5_0, QK5_0>, QK5_0>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, stream);
 }
 
-static void ggml_cpy_mxfp4_f32_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                    const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                    const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
-                                    const int nb12, const int nb13, queue_ptr stream) {
-    GGML_ASSERT(ne % QK_MXFP4 == 0);
-    const int num_blocks = ceil_div(ne / QK_MXFP4, SYCL_CPY_BLOCK_SIZE);
-    stream->parallel_for(
-        sycl::nd_range<3>(sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE),
-                          sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE)),
-        [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-            cpy_q_f32<cpy_blck_q_f32<dequantize_mxfp4, QK_MXFP4>, QK_MXFP4>(cx, cdst, ne, ne00, ne01, ne02, nb00,
-                                                                             nb01, nb02, nb03, ne10, ne11, ne12,
-                                                                             nb10, nb11, nb12, nb13, item_ct1);
-        });
+static void ggml_cpy_q5_1_f32_sycl(const char * cx, char * cdst, const int64_t ne, const int64_t ne00, const int64_t ne01,
+                                   const int64_t ne02, const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
+                                   const int64_t ne10, const int64_t ne11, const int64_t ne12, const size_t nb10, const size_t nb11,
+                                   const size_t nb12, const size_t nb13, queue_ptr stream) {
+    launch_cpy_q_f32<cpy_blck_q_f32<dequantize_q5_1, QK5_1>, QK5_1>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, stream);
+}
+
+static void ggml_cpy_mxfp4_f32_sycl(const char * cx, char * cdst, const int64_t ne, const int64_t ne00, const int64_t ne01,
+                                    const int64_t ne02, const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
+                                    const int64_t ne10, const int64_t ne11, const int64_t ne12, const size_t nb10, const size_t nb11,
+                                    const size_t nb12, const size_t nb13, queue_ptr stream) {
+    launch_cpy_q_f32<cpy_blck_q_f32<dequantize_mxfp4, QK_MXFP4>, QK_MXFP4>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, stream);
 }
 
 static bool ggml_sycl_is_quantized_type(enum ggml_type type) {
@@ -739,26 +672,26 @@ static void ggml_sycl_quantize_rows_q(const char * cx, char * cdst, const int64_
     constexpr int block_size = 256;
     const int64_t grid_size = ceil_div(total_blocks, (int64_t) block_size);
 
-    stream->parallel_for(sycl::nd_range<1>(grid_size * block_size, block_size),
-                        [=](sycl::nd_item<1> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-        const int64_t block_idx = item_ct1.get_global_linear_id();
-        if (block_idx >= total_blocks) {
-            return;
-        }
+    const auto submit = [&](auto small_tag) {
+        constexpr bool SmallIdx = decltype(small_tag)::value;
+        stream->parallel_for(sycl::nd_range<1>(grid_size * block_size, block_size),
+                            [=](sycl::nd_item<1> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+            const int64_t block_idx = item_ct1.get_global_linear_id();
+            if (block_idx >= total_blocks) {
+                return;
+            }
 
-        const int64_t i = block_idx * qk;
+            const int64_t i = block_idx * qk;
 
-        const int64_t i03 = i / (ne00 * ne01 * ne02);
-        const int64_t i02 = (i - i03 * ne00 * ne01 * ne02) / (ne00 * ne01);
-        const int64_t i01 = (i - i03 * ne00 * ne01 * ne02 - i02 * ne01 * ne00) / ne00;
-        const int64_t i00 = i - i03 * ne00 * ne01 * ne02 - i02 * ne01 * ne00 - i01 * ne00;
-        const size_t x_offset = i00 * nb00 + i01 * nb01 + i02 * nb02 + i03 * nb03;
-
-        const int64_t i13 = i / (ne10 * ne11 * ne12);
-        const int64_t i12 = (i - i13 * ne10 * ne11 * ne12) / (ne10 * ne11);
-        const int64_t i11 = (i - i13 * ne10 * ne11 * ne12 - i12 * ne10 * ne11) / ne10;
-        const int64_t i10 = i - i13 * ne10 * ne11 * ne12 - i12 * ne10 * ne11 - i11 * ne10;
-        const size_t dst_offset = (i10 / qk) * nb10 + i11 * nb11 + i12 * nb12 + i13 * nb13;
+            const size_t x_offset = cpy_offset<SmallIdx>(i, ne00, ne01, ne02, nb00, nb01, nb02, nb03);
+            const cpy_coords c1 = unpack_cpy_coords<SmallIdx>(i, ne10, ne11, ne12);
+            const int64_t i10 = c1.i0;
+            const int64_t i11 = c1.i1;
+            const int64_t i12 = c1.i2;
+            const int64_t i13 = c1.i3;
+            const size_t dst_offset =
+                (SmallIdx ? (size_t) ((uint32_t) i10 / (uint32_t) qk) : (size_t) (i10 / qk)) * nb10 +
+                (size_t) i11 * nb11 + (size_t) i12 * nb12 + (size_t) i13 * nb13;
 
         float xf[qk];
         if (nb00 == sizeof(SrcScalar)) {
@@ -860,7 +793,13 @@ static void ggml_sycl_quantize_rows_q(const char * cx, char * cdst, const int64_
             }
         }
         quantize_block((const char *) xf, cdst + dst_offset);
-    });
+        });
+    };
+    if (ne > 0 && ne <= INT32_MAX) {
+        submit(std::true_type{});
+    } else {
+        submit(std::false_type{});
+    }
 }
 
 template <typename SrcScalar>
@@ -950,467 +889,236 @@ static void ggml_sycl_quantize_rows_sycl(const char * cx, char * cdst, const ggm
     }
 }
 
-static void ggml_cpy_f16_f16_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                  const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                  const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
-                                  const int nb12, const int nb13, queue_ptr stream) {
-    const int num_blocks = (ne + SYCL_CPY_BLOCK_SIZE - 1) / SYCL_CPY_BLOCK_SIZE;
-    {
-        dpct::has_capability_or_fail(stream->get_device(), { sycl::aspect::fp16 });
-
-        stream->parallel_for(
-            sycl::nd_range<3>(sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE),
-                              sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE)),
-            [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]]{
-                cpy_f32_f16<cpy_1_f16_f16>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12,
-                                           nb10, nb11, nb12, nb13, item_ct1);
-            });
-    }
+static void ggml_cpy_f16_f16_sycl(const char * cx, char * cdst, const int64_t ne, const int64_t ne00, const int64_t ne01,
+                                  const int64_t ne02, const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
+                                  const int64_t ne10, const int64_t ne11, const int64_t ne12, const size_t nb10, const size_t nb11,
+                                  const size_t nb12, const size_t nb13, queue_ptr stream) {
+    launch_cpy_flt<cpy_1_f16_f16, true>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, stream);
 }
 
-static void ggml_cpy_i16_i16_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                  const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                  const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
-                                  const int nb12, const int nb13, queue_ptr stream) {
-    const int num_blocks = (ne + SYCL_CPY_BLOCK_SIZE - 1) / SYCL_CPY_BLOCK_SIZE;
-    {
-        // dpct::has_capability_or_fail(stream->get_device(),
-        //                              {sycl::aspect::fp16});
-
-        stream->parallel_for(
-            sycl::nd_range<3>(sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE),
-                              sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE)),
-            [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]]{
-                cpy_f32_f16<cpy_1_i16_i16>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12,
-                                           nb10, nb11, nb12, nb13, item_ct1);
-            });
-    }
+static void ggml_cpy_i16_i16_sycl(const char * cx, char * cdst, const int64_t ne, const int64_t ne00, const int64_t ne01,
+                                  const int64_t ne02, const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
+                                  const int64_t ne10, const int64_t ne11, const int64_t ne12, const size_t nb10, const size_t nb11,
+                                  const size_t nb12, const size_t nb13, queue_ptr stream) {
+    launch_cpy_flt<cpy_1_i16_i16>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, stream);
 }
 
-static void ggml_cpy_i32_i32_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                  const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                  const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
-                                  const int nb12, const int nb13, queue_ptr stream) {
-    const int num_blocks = (ne + SYCL_CPY_BLOCK_SIZE - 1) / SYCL_CPY_BLOCK_SIZE;
-    {
-        // dpct::has_capability_or_fail(stream->get_device(),
-        //                              {sycl::aspect::fp16});
-
-        stream->parallel_for(
-            sycl::nd_range<3>(sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE),
-                              sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE)),
-            [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]]{
-                cpy_f32_f16<cpy_1_i32_i32>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12,
-                                           nb10, nb11, nb12, nb13, item_ct1);
-            });
-    }
+static void ggml_cpy_i32_i32_sycl(const char * cx, char * cdst, const int64_t ne, const int64_t ne00, const int64_t ne01,
+                                  const int64_t ne02, const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
+                                  const int64_t ne10, const int64_t ne11, const int64_t ne12, const size_t nb10, const size_t nb11,
+                                  const size_t nb12, const size_t nb13, queue_ptr stream) {
+    launch_cpy_flt<cpy_1_i32_i32>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, stream);
 }
 
-static void ggml_cpy_q8_0_q8_0(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                   const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                   const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
-                                   const int nb12, const int nb13, queue_ptr stream) {
-    GGML_ASSERT(ne % QK8_0 == 0);
-    const int num_blocks = ceil_div(ne / QK8_0, SYCL_CPY_BLOCK_SIZE);
-    stream->parallel_for(
-        sycl::nd_range<3>(sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE),
-                              sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE)),
-                              [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]]{
-            cpy_q_q<block_q8_0, QK8_0>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, item_ct1);
-        });
+static void ggml_cpy_q8_0_q8_0(const char * cx, char * cdst, const int64_t ne, const int64_t ne00, const int64_t ne01,
+                                   const int64_t ne02, const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
+                                   const int64_t ne10, const int64_t ne11, const int64_t ne12, const size_t nb10, const size_t nb11,
+                                   const size_t nb12, const size_t nb13, queue_ptr stream) {
+    launch_cpy_q_q<block_q8_0, QK8_0>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, stream);
 }
 
-
-static void ggml_cpy_q5_0_q5_0(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                   const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                   const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
-                                   const int nb12, const int nb13, queue_ptr stream) {
-    GGML_ASSERT(ne % QK5_0 == 0);
-    const int num_blocks = ceil_div(ne / QK5_0, SYCL_CPY_BLOCK_SIZE);
-    stream->parallel_for(
-        sycl::nd_range<3>(sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE),
-                              sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE)),
-                              [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]]{
-            cpy_q_q<block_q5_0, QK5_0>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, item_ct1);
-        });
+static void ggml_cpy_q5_0_q5_0(const char * cx, char * cdst, const int64_t ne, const int64_t ne00, const int64_t ne01,
+                                   const int64_t ne02, const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
+                                   const int64_t ne10, const int64_t ne11, const int64_t ne12, const size_t nb10, const size_t nb11,
+                                   const size_t nb12, const size_t nb13, queue_ptr stream) {
+    launch_cpy_q_q<block_q5_0, QK5_0>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, stream);
 }
 
-
-static void ggml_cpy_q5_1_q5_1(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                   const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                   const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
-                                   const int nb12, const int nb13, queue_ptr stream) {
-    GGML_ASSERT(ne % QK5_1 == 0);
-    const int num_blocks = ceil_div(ne / QK5_1, SYCL_CPY_BLOCK_SIZE);
-
-    stream->parallel_for(
-        sycl::nd_range<3>(sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE),
-                              sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE)),
-                              [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]]{
-            cpy_q_q<block_q5_1, QK5_1>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, item_ct1);
-        });
+static void ggml_cpy_q5_1_q5_1(const char * cx, char * cdst, const int64_t ne, const int64_t ne00, const int64_t ne01,
+                                   const int64_t ne02, const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
+                                   const int64_t ne10, const int64_t ne11, const int64_t ne12, const size_t nb10, const size_t nb11,
+                                   const size_t nb12, const size_t nb13, queue_ptr stream) {
+    launch_cpy_q_q<block_q5_1, QK5_1>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, stream);
 }
 
-
-static void ggml_cpy_q4_0_q4_0(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                   const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                   const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
-                                   const int nb12, const int nb13, queue_ptr stream) {
-    GGML_ASSERT(ne % QK4_0 == 0);
-    const int num_blocks = ceil_div(ne / QK4_0, SYCL_CPY_BLOCK_SIZE);
-    stream->parallel_for(
-        sycl::nd_range<3>(sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE), sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE)),
-        [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]]{
-            cpy_q_q<block_q4_0, QK4_0>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, item_ct1);
-        });
+static void ggml_cpy_q4_0_q4_0(const char * cx, char * cdst, const int64_t ne, const int64_t ne00, const int64_t ne01,
+                                   const int64_t ne02, const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
+                                   const int64_t ne10, const int64_t ne11, const int64_t ne12, const size_t nb10, const size_t nb11,
+                                   const size_t nb12, const size_t nb13, queue_ptr stream) {
+    launch_cpy_q_q<block_q4_0, QK4_0>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, stream);
 }
 
-
-static void ggml_cpy_q4_1_q4_1(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                   const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                   const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
-                                   const int nb12, const int nb13, queue_ptr stream) {
-
-    GGML_ASSERT(ne % QK4_1 == 0);
-    const int num_blocks = ceil_div(ne / QK4_1, SYCL_CPY_BLOCK_SIZE);
-    stream->parallel_for(
-        sycl::nd_range<3>(sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE), sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE)),
-        [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]]{
-            cpy_q_q<block_q4_1, QK4_1>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, item_ct1);
-        });
+static void ggml_cpy_q4_1_q4_1(const char * cx, char * cdst, const int64_t ne, const int64_t ne00, const int64_t ne01,
+                                   const int64_t ne02, const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
+                                   const int64_t ne10, const int64_t ne11, const int64_t ne12, const size_t nb10, const size_t nb11,
+                                   const size_t nb12, const size_t nb13, queue_ptr stream) {
+    launch_cpy_q_q<block_q4_1, QK4_1>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, stream);
 }
 
-static void ggml_cpy_q1_0_q1_0(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                   const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                   const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
-                                   const int nb12, const int nb13, queue_ptr stream) {
-    GGML_ASSERT(ne % QK1_0 == 0);
-    const int num_blocks = ceil_div(ne / QK1_0, SYCL_CPY_BLOCK_SIZE);
-    stream->parallel_for(
-        sycl::nd_range<3>(sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE), sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE)),
-        [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-            cpy_q_q<block_q1_0, QK1_0>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, item_ct1);
-        });
+static void ggml_cpy_q1_0_q1_0(const char * cx, char * cdst, const int64_t ne, const int64_t ne00, const int64_t ne01,
+                                   const int64_t ne02, const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
+                                   const int64_t ne10, const int64_t ne11, const int64_t ne12, const size_t nb10, const size_t nb11,
+                                   const size_t nb12, const size_t nb13, queue_ptr stream) {
+    launch_cpy_q_q<block_q1_0, QK1_0>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, stream);
 }
 
-static void ggml_cpy_q2_0_q2_0(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                   const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                   const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
-                                   const int nb12, const int nb13, queue_ptr stream) {
-    GGML_ASSERT(ne % QK2_0 == 0);
-    const int num_blocks = ceil_div(ne / QK2_0, SYCL_CPY_BLOCK_SIZE);
-    stream->parallel_for(
-        sycl::nd_range<3>(sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE), sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE)),
-        [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]]{
-            cpy_q_q<block_q2_0, QK2_0>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, item_ct1);
-        });
+static void ggml_cpy_q2_0_q2_0(const char * cx, char * cdst, const int64_t ne, const int64_t ne00, const int64_t ne01,
+                                   const int64_t ne02, const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
+                                   const int64_t ne10, const int64_t ne11, const int64_t ne12, const size_t nb10, const size_t nb11,
+                                   const size_t nb12, const size_t nb13, queue_ptr stream) {
+    launch_cpy_q_q<block_q2_0, QK2_0>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, stream);
 }
 
-static void ggml_cpy_mxfp4_mxfp4(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                   const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                   const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
-                                   const int nb12, const int nb13, queue_ptr stream) {
-    GGML_ASSERT(ne % QK_MXFP4 == 0);
-    const int num_blocks = ceil_div(ne / QK_MXFP4, SYCL_CPY_BLOCK_SIZE);
-    stream->parallel_for(
-        sycl::nd_range<3>(sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE), sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE)),
-        [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-            cpy_q_q<block_mxfp4, QK_MXFP4>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, item_ct1);
-        });
+static void ggml_cpy_mxfp4_mxfp4(const char * cx, char * cdst, const int64_t ne, const int64_t ne00, const int64_t ne01,
+                                   const int64_t ne02, const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
+                                   const int64_t ne10, const int64_t ne11, const int64_t ne12, const size_t nb10, const size_t nb11,
+                                   const size_t nb12, const size_t nb13, queue_ptr stream) {
+    launch_cpy_q_q<block_mxfp4, QK_MXFP4>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, stream);
 }
 
-static void ggml_cpy_nvfp4_nvfp4(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                   const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                   const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
-                                   const int nb12, const int nb13, queue_ptr stream) {
-    GGML_ASSERT(ne % QK_NVFP4 == 0);
-    const int num_blocks = ceil_div(ne / QK_NVFP4, SYCL_CPY_BLOCK_SIZE);
-    stream->parallel_for(
-        sycl::nd_range<3>(sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE), sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE)),
-        [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]]{
-            cpy_q_q<block_nvfp4, QK_NVFP4>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, item_ct1);
-        });
+static void ggml_cpy_nvfp4_nvfp4(const char * cx, char * cdst, const int64_t ne, const int64_t ne00, const int64_t ne01,
+                                   const int64_t ne02, const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
+                                   const int64_t ne10, const int64_t ne11, const int64_t ne12, const size_t nb10, const size_t nb11,
+                                   const size_t nb12, const size_t nb13, queue_ptr stream) {
+    launch_cpy_q_q<block_nvfp4, QK_NVFP4>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, stream);
 }
 
-static void ggml_cpy_q2_K_q2_K(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                   const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                   const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
-                                   const int nb12, const int nb13, queue_ptr stream) {
-    GGML_ASSERT(ne % QK_K == 0);
-    const int num_blocks = ceil_div(ne / QK_K, SYCL_CPY_BLOCK_SIZE);
-    stream->parallel_for(
-        sycl::nd_range<3>(sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE), sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE)),
-        [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]]{
-            cpy_q_q<block_q2_K, QK_K>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, item_ct1);
-        });
+static void ggml_cpy_q2_K_q2_K(const char * cx, char * cdst, const int64_t ne, const int64_t ne00, const int64_t ne01,
+                                   const int64_t ne02, const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
+                                   const int64_t ne10, const int64_t ne11, const int64_t ne12, const size_t nb10, const size_t nb11,
+                                   const size_t nb12, const size_t nb13, queue_ptr stream) {
+    launch_cpy_q_q<block_q2_K, QK_K>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, stream);
 }
 
-static void ggml_cpy_q3_K_q3_K(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                   const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                   const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
-                                   const int nb12, const int nb13, queue_ptr stream) {
-    GGML_ASSERT(ne % QK_K == 0);
-    const int num_blocks = ceil_div(ne / QK_K, SYCL_CPY_BLOCK_SIZE);
-    stream->parallel_for(
-        sycl::nd_range<3>(sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE), sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE)),
-        [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]]{
-            cpy_q_q<block_q3_K, QK_K>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, item_ct1);
-        });
+static void ggml_cpy_q3_K_q3_K(const char * cx, char * cdst, const int64_t ne, const int64_t ne00, const int64_t ne01,
+                                   const int64_t ne02, const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
+                                   const int64_t ne10, const int64_t ne11, const int64_t ne12, const size_t nb10, const size_t nb11,
+                                   const size_t nb12, const size_t nb13, queue_ptr stream) {
+    launch_cpy_q_q<block_q3_K, QK_K>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, stream);
 }
 
-static void ggml_cpy_q4_K_q4_K(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                   const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                   const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
-                                   const int nb12, const int nb13, queue_ptr stream) {
-    GGML_ASSERT(ne % QK_K == 0);
-    const int num_blocks = ceil_div(ne / QK_K, SYCL_CPY_BLOCK_SIZE);
-    stream->parallel_for(
-        sycl::nd_range<3>(sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE), sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE)),
-        [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]]{
-            cpy_q_q<block_q4_K, QK_K>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, item_ct1);
-        });
+static void ggml_cpy_q4_K_q4_K(const char * cx, char * cdst, const int64_t ne, const int64_t ne00, const int64_t ne01,
+                                   const int64_t ne02, const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
+                                   const int64_t ne10, const int64_t ne11, const int64_t ne12, const size_t nb10, const size_t nb11,
+                                   const size_t nb12, const size_t nb13, queue_ptr stream) {
+    launch_cpy_q_q<block_q4_K, QK_K>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, stream);
 }
 
-static void ggml_cpy_q5_K_q5_K(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                   const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                   const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
-                                   const int nb12, const int nb13, queue_ptr stream) {
-    GGML_ASSERT(ne % QK_K == 0);
-    const int num_blocks = ceil_div(ne / QK_K, SYCL_CPY_BLOCK_SIZE);
-    stream->parallel_for(
-        sycl::nd_range<3>(sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE), sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE)),
-        [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]]{
-            cpy_q_q<block_q5_K, QK_K>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, item_ct1);
-        });
+static void ggml_cpy_q5_K_q5_K(const char * cx, char * cdst, const int64_t ne, const int64_t ne00, const int64_t ne01,
+                                   const int64_t ne02, const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
+                                   const int64_t ne10, const int64_t ne11, const int64_t ne12, const size_t nb10, const size_t nb11,
+                                   const size_t nb12, const size_t nb13, queue_ptr stream) {
+    launch_cpy_q_q<block_q5_K, QK_K>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, stream);
 }
 
-static void ggml_cpy_q6_K_q6_K(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                   const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                   const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
-                                   const int nb12, const int nb13, queue_ptr stream) {
-    GGML_ASSERT(ne % QK_K == 0);
-    const int num_blocks = ceil_div(ne / QK_K, SYCL_CPY_BLOCK_SIZE);
-    stream->parallel_for(
-        sycl::nd_range<3>(sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE), sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE)),
-        [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]]{
-            cpy_q_q<block_q6_K, QK_K>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, item_ct1);
-        });
+static void ggml_cpy_q6_K_q6_K(const char * cx, char * cdst, const int64_t ne, const int64_t ne00, const int64_t ne01,
+                                   const int64_t ne02, const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
+                                   const int64_t ne10, const int64_t ne11, const int64_t ne12, const size_t nb10, const size_t nb11,
+                                   const size_t nb12, const size_t nb13, queue_ptr stream) {
+    launch_cpy_q_q<block_q6_K, QK_K>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, stream);
 }
 
-static void ggml_cpy_iq2_xxs_iq2_xxs(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                   const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                   const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
-                                   const int nb12, const int nb13, queue_ptr stream) {
-    GGML_ASSERT(ne % QK_K == 0);
-    const int num_blocks = ceil_div(ne / QK_K, SYCL_CPY_BLOCK_SIZE);
-    stream->parallel_for(
-        sycl::nd_range<3>(sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE), sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE)),
-        [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]]{
-            cpy_q_q<block_iq2_xxs, QK_K>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, item_ct1);
-        });
+static void ggml_cpy_iq2_xxs_iq2_xxs(const char * cx, char * cdst, const int64_t ne, const int64_t ne00, const int64_t ne01,
+                                   const int64_t ne02, const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
+                                   const int64_t ne10, const int64_t ne11, const int64_t ne12, const size_t nb10, const size_t nb11,
+                                   const size_t nb12, const size_t nb13, queue_ptr stream) {
+    launch_cpy_q_q<block_iq2_xxs, QK_K>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, stream);
 }
 
-static void ggml_cpy_iq2_xs_iq2_xs(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                   const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                   const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
-                                   const int nb12, const int nb13, queue_ptr stream) {
-    GGML_ASSERT(ne % QK_K == 0);
-    const int num_blocks = ceil_div(ne / QK_K, SYCL_CPY_BLOCK_SIZE);
-    stream->parallel_for(
-        sycl::nd_range<3>(sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE), sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE)),
-        [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]]{
-            cpy_q_q<block_iq2_xs, QK_K>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, item_ct1);
-        });
+static void ggml_cpy_iq2_xs_iq2_xs(const char * cx, char * cdst, const int64_t ne, const int64_t ne00, const int64_t ne01,
+                                   const int64_t ne02, const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
+                                   const int64_t ne10, const int64_t ne11, const int64_t ne12, const size_t nb10, const size_t nb11,
+                                   const size_t nb12, const size_t nb13, queue_ptr stream) {
+    launch_cpy_q_q<block_iq2_xs, QK_K>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, stream);
 }
 
-static void ggml_cpy_iq2_s_iq2_s(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                   const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                   const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
-                                   const int nb12, const int nb13, queue_ptr stream) {
-    GGML_ASSERT(ne % QK_K == 0);
-    const int num_blocks = ceil_div(ne / QK_K, SYCL_CPY_BLOCK_SIZE);
-    stream->parallel_for(
-        sycl::nd_range<3>(sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE), sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE)),
-        [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]]{
-            cpy_q_q<block_iq2_s, QK_K>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, item_ct1);
-        });
+static void ggml_cpy_iq2_s_iq2_s(const char * cx, char * cdst, const int64_t ne, const int64_t ne00, const int64_t ne01,
+                                   const int64_t ne02, const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
+                                   const int64_t ne10, const int64_t ne11, const int64_t ne12, const size_t nb10, const size_t nb11,
+                                   const size_t nb12, const size_t nb13, queue_ptr stream) {
+    launch_cpy_q_q<block_iq2_s, QK_K>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, stream);
 }
 
-static void ggml_cpy_iq3_xxs_iq3_xxs(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                   const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                   const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
-                                   const int nb12, const int nb13, queue_ptr stream) {
-    GGML_ASSERT(ne % QK_K == 0);
-    const int num_blocks = ceil_div(ne / QK_K, SYCL_CPY_BLOCK_SIZE);
-    stream->parallel_for(
-        sycl::nd_range<3>(sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE), sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE)),
-        [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]]{
-            cpy_q_q<block_iq3_xxs, QK_K>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, item_ct1);
-        });
+static void ggml_cpy_iq3_xxs_iq3_xxs(const char * cx, char * cdst, const int64_t ne, const int64_t ne00, const int64_t ne01,
+                                   const int64_t ne02, const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
+                                   const int64_t ne10, const int64_t ne11, const int64_t ne12, const size_t nb10, const size_t nb11,
+                                   const size_t nb12, const size_t nb13, queue_ptr stream) {
+    launch_cpy_q_q<block_iq3_xxs, QK_K>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, stream);
 }
 
-static void ggml_cpy_iq1_s_iq1_s(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                   const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                   const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
-                                   const int nb12, const int nb13, queue_ptr stream) {
-    GGML_ASSERT(ne % QK_K == 0);
-    const int num_blocks = ceil_div(ne / QK_K, SYCL_CPY_BLOCK_SIZE);
-    stream->parallel_for(
-        sycl::nd_range<3>(sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE), sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE)),
-        [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]]{
-            cpy_q_q<block_iq1_s, QK_K>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, item_ct1);
-        });
+static void ggml_cpy_iq1_s_iq1_s(const char * cx, char * cdst, const int64_t ne, const int64_t ne00, const int64_t ne01,
+                                   const int64_t ne02, const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
+                                   const int64_t ne10, const int64_t ne11, const int64_t ne12, const size_t nb10, const size_t nb11,
+                                   const size_t nb12, const size_t nb13, queue_ptr stream) {
+    launch_cpy_q_q<block_iq1_s, QK_K>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, stream);
 }
 
-static void ggml_cpy_iq1_m_iq1_m(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                   const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                   const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
-                                   const int nb12, const int nb13, queue_ptr stream) {
-    GGML_ASSERT(ne % QK_K == 0);
-    const int num_blocks = ceil_div(ne / QK_K, SYCL_CPY_BLOCK_SIZE);
-    stream->parallel_for(
-        sycl::nd_range<3>(sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE), sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE)),
-        [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]]{
-            cpy_q_q<block_iq1_m, QK_K>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, item_ct1);
-        });
+static void ggml_cpy_iq1_m_iq1_m(const char * cx, char * cdst, const int64_t ne, const int64_t ne00, const int64_t ne01,
+                                   const int64_t ne02, const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
+                                   const int64_t ne10, const int64_t ne11, const int64_t ne12, const size_t nb10, const size_t nb11,
+                                   const size_t nb12, const size_t nb13, queue_ptr stream) {
+    launch_cpy_q_q<block_iq1_m, QK_K>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, stream);
 }
 
-static void ggml_cpy_iq4_nl_iq4_nl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                   const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                   const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
-                                   const int nb12, const int nb13, queue_ptr stream) {
-    GGML_ASSERT(ne % QK4_NL == 0);
-    const int num_blocks = ceil_div(ne / QK4_NL, SYCL_CPY_BLOCK_SIZE);
-    stream->parallel_for(
-        sycl::nd_range<3>(sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE), sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE)),
-        [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]]{
-            cpy_q_q<block_iq4_nl, QK4_NL>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, item_ct1);
-        });
+static void ggml_cpy_iq4_nl_iq4_nl(const char * cx, char * cdst, const int64_t ne, const int64_t ne00, const int64_t ne01,
+                                   const int64_t ne02, const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
+                                   const int64_t ne10, const int64_t ne11, const int64_t ne12, const size_t nb10, const size_t nb11,
+                                   const size_t nb12, const size_t nb13, queue_ptr stream) {
+    launch_cpy_q_q<block_iq4_nl, QK4_NL>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, stream);
 }
 
-static void ggml_cpy_iq3_s_iq3_s(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                   const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                   const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
-                                   const int nb12, const int nb13, queue_ptr stream) {
-    GGML_ASSERT(ne % QK_K == 0);
-    const int num_blocks = ceil_div(ne / QK_K, SYCL_CPY_BLOCK_SIZE);
-    stream->parallel_for(
-        sycl::nd_range<3>(sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE), sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE)),
-        [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]]{
-            cpy_q_q<block_iq3_s, QK_K>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, item_ct1);
-        });
+static void ggml_cpy_iq3_s_iq3_s(const char * cx, char * cdst, const int64_t ne, const int64_t ne00, const int64_t ne01,
+                                   const int64_t ne02, const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
+                                   const int64_t ne10, const int64_t ne11, const int64_t ne12, const size_t nb10, const size_t nb11,
+                                   const size_t nb12, const size_t nb13, queue_ptr stream) {
+    launch_cpy_q_q<block_iq3_s, QK_K>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, stream);
 }
 
-static void ggml_cpy_iq4_xs_iq4_xs(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                   const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                   const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
-                                   const int nb12, const int nb13, queue_ptr stream) {
-    GGML_ASSERT(ne % QK_K == 0);
-    const int num_blocks = ceil_div(ne / QK_K, SYCL_CPY_BLOCK_SIZE);
-    stream->parallel_for(
-        sycl::nd_range<3>(sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE), sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE)),
-        [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]]{
-            cpy_q_q<block_iq4_xs, QK_K>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, item_ct1);
-        });
+static void ggml_cpy_iq4_xs_iq4_xs(const char * cx, char * cdst, const int64_t ne, const int64_t ne00, const int64_t ne01,
+                                   const int64_t ne02, const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
+                                   const int64_t ne10, const int64_t ne11, const int64_t ne12, const size_t nb10, const size_t nb11,
+                                   const size_t nb12, const size_t nb13, queue_ptr stream) {
+    launch_cpy_q_q<block_iq4_xs, QK_K>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, stream);
 }
 
 #ifdef GGML_SYCL_HAS_BF16
-static void ggml_cpy_f32_bf16_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                  const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                  const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
-                                  const int nb12, const int nb13, queue_ptr stream) {
-    const int num_blocks = (ne + SYCL_CPY_BLOCK_SIZE - 1) / SYCL_CPY_BLOCK_SIZE;
-    stream->parallel_for(
-        sycl::nd_range<3>(sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE),
-                          sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE)),
-        [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]]{
-            cpy_f32_f16<cpy_1_f32_bf16>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12,
-                                           nb10, nb11, nb12, nb13, item_ct1);
-        });
+static void ggml_cpy_f32_bf16_sycl(const char * cx, char * cdst, const int64_t ne, const int64_t ne00, const int64_t ne01,
+                                  const int64_t ne02, const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
+                                  const int64_t ne10, const int64_t ne11, const int64_t ne12, const size_t nb10, const size_t nb11,
+                                  const size_t nb12, const size_t nb13, queue_ptr stream) {
+    launch_cpy_flt<cpy_1_f32_bf16>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, stream);
 }
 
-static void ggml_cpy_bf16_f32_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                  const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                  const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
-                                  const int nb12, const int nb13, queue_ptr stream) {
-    const int num_blocks = (ne + SYCL_CPY_BLOCK_SIZE - 1) / SYCL_CPY_BLOCK_SIZE;
-    stream->parallel_for(
-        sycl::nd_range<3>(sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE),
-                          sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE)),
-        [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]]{
-            cpy_f32_f16<cpy_1_bf16_f32>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12,
-                                           nb10, nb11, nb12, nb13, item_ct1);
-        });
+static void ggml_cpy_bf16_f32_sycl(const char * cx, char * cdst, const int64_t ne, const int64_t ne00, const int64_t ne01,
+                                  const int64_t ne02, const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
+                                  const int64_t ne10, const int64_t ne11, const int64_t ne12, const size_t nb10, const size_t nb11,
+                                  const size_t nb12, const size_t nb13, queue_ptr stream) {
+    launch_cpy_flt<cpy_1_bf16_f32>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, stream);
 }
 
-static void ggml_cpy_bf16_bf16_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                  const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                  const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
-                                  const int nb12, const int nb13, queue_ptr stream) {
-    const int num_blocks = (ne + SYCL_CPY_BLOCK_SIZE - 1) / SYCL_CPY_BLOCK_SIZE;
-    stream->parallel_for(
-        sycl::nd_range<3>(sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE),
-                          sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE)),
-        [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]]{
-            cpy_f32_f16<cpy_1_bf16_bf16>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12,
-                                            nb10, nb11, nb12, nb13, item_ct1);
-        });
+static void ggml_cpy_bf16_bf16_sycl(const char * cx, char * cdst, const int64_t ne, const int64_t ne00, const int64_t ne01,
+                                  const int64_t ne02, const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
+                                  const int64_t ne10, const int64_t ne11, const int64_t ne12, const size_t nb10, const size_t nb11,
+                                  const size_t nb12, const size_t nb13, queue_ptr stream) {
+    launch_cpy_flt<cpy_1_bf16_bf16>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, stream);
 }
 
-static void ggml_cpy_f16_bf16_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                  const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                  const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
-                                  const int nb12, const int nb13, queue_ptr stream) {
-    const int num_blocks = (ne + SYCL_CPY_BLOCK_SIZE - 1) / SYCL_CPY_BLOCK_SIZE;
-    stream->parallel_for(
-        sycl::nd_range<3>(sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE),
-                          sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE)),
-        [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]]{
-            cpy_f32_f16<cpy_1_f16_bf16>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12,
-                                           nb10, nb11, nb12, nb13, item_ct1);
-        });
+static void ggml_cpy_f16_bf16_sycl(const char * cx, char * cdst, const int64_t ne, const int64_t ne00, const int64_t ne01,
+                                  const int64_t ne02, const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
+                                  const int64_t ne10, const int64_t ne11, const int64_t ne12, const size_t nb10, const size_t nb11,
+                                  const size_t nb12, const size_t nb13, queue_ptr stream) {
+    launch_cpy_flt<cpy_1_f16_bf16>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, stream);
 }
 
-static void ggml_cpy_bf16_f16_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                  const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                  const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
-                                  const int nb12, const int nb13, queue_ptr stream) {
-    const int num_blocks = (ne + SYCL_CPY_BLOCK_SIZE - 1) / SYCL_CPY_BLOCK_SIZE;
-    stream->parallel_for(
-        sycl::nd_range<3>(sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE),
-                          sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE)),
-        [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]]{
-            cpy_f32_f16<cpy_1_bf16_f16>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12,
-                                           nb10, nb11, nb12, nb13, item_ct1);
-        });
+static void ggml_cpy_bf16_f16_sycl(const char * cx, char * cdst, const int64_t ne, const int64_t ne00, const int64_t ne01,
+                                  const int64_t ne02, const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
+                                  const int64_t ne10, const int64_t ne11, const int64_t ne12, const size_t nb10, const size_t nb11,
+                                  const size_t nb12, const size_t nb13, queue_ptr stream) {
+    launch_cpy_flt<cpy_1_bf16_f16>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, stream);
 }
 
-static void ggml_cpy_f8_e4m3_bf16_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                       const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                       const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
-                                       const int nb12, const int nb13, queue_ptr stream) {
-    const int num_blocks = (ne + SYCL_CPY_BLOCK_SIZE - 1) / SYCL_CPY_BLOCK_SIZE;
-    stream->parallel_for(
-        sycl::nd_range<3>(sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE),
-                          sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE)),
-        [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]]{
-            cpy_f32_f16<cpy_1_f8_e4m3_bf16>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12,
-                                             nb10, nb11, nb12, nb13, item_ct1);
-        });
+static void ggml_cpy_f8_e4m3_bf16_sycl(const char * cx, char * cdst, const int64_t ne, const int64_t ne00, const int64_t ne01,
+                                       const int64_t ne02, const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
+                                       const int64_t ne10, const int64_t ne11, const int64_t ne12, const size_t nb10, const size_t nb11,
+                                       const size_t nb12, const size_t nb13, queue_ptr stream) {
+    launch_cpy_flt<cpy_1_f8_e4m3_bf16>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, stream);
 }
 
-static void ggml_cpy_bf16_f8_e4m3_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                       const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                       const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
-                                       const int nb12, const int nb13, queue_ptr stream) {
-    const int num_blocks = (ne + SYCL_CPY_BLOCK_SIZE - 1) / SYCL_CPY_BLOCK_SIZE;
-    stream->parallel_for(
-        sycl::nd_range<3>(sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE),
-                          sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE)),
-        [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]]{
-            cpy_f32_f16<cpy_1_bf16_f8_e4m3>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12,
-                                             nb10, nb11, nb12, nb13, item_ct1);
-        });
+static void ggml_cpy_bf16_f8_e4m3_sycl(const char * cx, char * cdst, const int64_t ne, const int64_t ne00, const int64_t ne01,
+                                       const int64_t ne02, const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
+                                       const int64_t ne10, const int64_t ne11, const int64_t ne12, const size_t nb10, const size_t nb11,
+                                       const size_t nb12, const size_t nb13, queue_ptr stream) {
+    launch_cpy_flt<cpy_1_bf16_f8_e4m3>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, stream);
 }
 #endif
 
@@ -1456,8 +1164,6 @@ void ggml_sycl_cpy(ggml_backend_sycl_context & ctx, const ggml_tensor * src0, co
         ggml_type_name(src0->type), ggml_type_name(src1->type));
     const int64_t ne = ggml_nelements(src0);
     GGML_ASSERT(ne == ggml_nelements(src1));
-    // the cpy kernels index in 32-bit
-    GGML_ASSERT(ne <= INT32_MAX);
 
     GGML_TENSOR_BINARY_OP_LOCALS01;
 

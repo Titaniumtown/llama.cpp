@@ -282,6 +282,96 @@ static bool test_moe_replay(ggml_backend_t sycl, ggml_backend_t cpu, int64_t n, 
     return ok;
 }
 
+static bool test_reused_key_shape_change(ggml_backend_t sycl, ggml_backend_t cpu) {
+    struct case_cfg {
+        ggml_type type_a;
+        int64_t   ne11;
+        const char * label;
+    };
+    const case_cfg cases[] = {
+        { GGML_TYPE_Q4_0,  4, "q4_0_b0" },
+        { GGML_TYPE_Q4_0,  1, "q4_0_b1" },
+        { GGML_TYPE_Q8_0,  1, "q8_0_b1" },
+    };
+    const size_t mem_size = ggml_tensor_overhead() * 16 + ggml_graph_overhead();
+    std::vector<uint8_t> mem(mem_size);
+    const ggml_tensor * first_node = nullptr;
+
+    for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
+        const auto & c = cases[ci];
+        std::fill(mem.begin(), mem.end(), 0);
+        ggml_init_params params = {
+            /* .mem_size = */ mem_size,
+            /* .mem_base = */ mem.data(),
+            /* .no_alloc = */ true,
+        };
+        ggml_context_ptr ctx(ggml_init(params));
+
+        constexpr int n_mats = 8;
+        constexpr int n_used = 4;
+        constexpr int64_t m = 128;
+        constexpr int64_t n = 2;
+        constexpr int64_t k = 768;
+
+        ggml_tensor * as  = ggml_new_tensor_3d(ctx.get(), c.type_a, k, m, n_mats);
+        ggml_tensor * b   = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, k, c.ne11, n);
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, n_used, n);
+        ggml_tensor * out = ggml_mul_mat_id(ctx.get(), as, b, ids);
+
+        ggml_cgraph * gf = ggml_new_graph(ctx.get());
+        ggml_build_forward_expand(gf, out);
+        if (ci == 0) {
+            first_node = ggml_graph_node(gf, 0);
+        } else if (ggml_graph_node(gf, 0) != first_node) {
+            fprintf(stderr, "test-sycl-graph: expected reused nodes[0] pointer in case %s\n", c.label);
+            return false;
+        }
+
+        ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), sycl));
+        if (!buf) {
+            return false;
+        }
+
+        init_quantized(as, 700u + (uint32_t) ci);
+        auto fill_inputs = [&](int iter, ggml_tensor * b_dst, ggml_tensor * ids_dst) {
+            auto bi = make_floats((size_t) k * c.ne11 * n, 800u + (uint32_t) (ci * 16 + iter));
+            std::vector<int32_t> idv((size_t) n_used * n);
+            for (int64_t row = 0; row < n; ++row) {
+                for (int64_t s = 0; s < n_used; ++s) {
+                    idv[row * n_used + s] = (int32_t) ((row * 3 + s + iter) % n_mats);
+                }
+            }
+            ggml_backend_tensor_set(b_dst, bi.data(), 0, bi.size() * sizeof(float));
+            ggml_backend_tensor_set(ids_dst, idv.data(), 0, idv.size() * sizeof(int32_t));
+        };
+
+        fill_inputs(0, b, ids);
+        struct ggml_backend_graph_copy copy = ggml_backend_graph_copy(cpu, gf);
+        if (!copy.buffer) {
+            return false;
+        }
+        ggml_tensor * cpu_out = ggml_graph_node(copy.graph, 0);
+
+        for (int iter = 0; iter < 5; ++iter) {
+            if (iter > 0) {
+                fill_inputs(iter, b, ids);
+                fill_inputs(iter, cpu_out->src[1], cpu_out->src[2]);
+            }
+            if (ggml_backend_graph_compute(sycl, gf) != GGML_STATUS_SUCCESS ||
+                ggml_backend_graph_compute(cpu, copy.graph) != GGML_STATUS_SUCCESS) {
+                ggml_backend_graph_copy_free(copy);
+                return false;
+            }
+            if (!check_outputs(c.label, iter, out, cpu_out, 5e-4)) {
+                ggml_backend_graph_copy_free(copy);
+                return false;
+            }
+        }
+        ggml_backend_graph_copy_free(copy);
+    }
+    return true;
+}
+
 int main() {
     set_env_if_unset("GGML_SYCL_ENABLE_GRAPH", "1");
     set_env_if_unset("GGML_SYCL_GRAPH_RECORD_THRESHOLD", "1");
@@ -321,6 +411,7 @@ int main() {
     ok = test_pointer_update_replay(sycl.get(), cpu.get()) && ok;
     ok = test_moe_replay(sycl.get(), cpu.get(), 4, "moe_mmvq_replay") && ok;
     ok = test_moe_replay(sycl.get(), cpu.get(), 16, "moe_sched_replay") && ok;
+    ok = test_reused_key_shape_change(sycl.get(), cpu.get()) && ok;
 
     if (ok) {
         printf("test-sycl-graph: all replay checks passed\n");

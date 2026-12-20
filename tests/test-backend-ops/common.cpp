@@ -86,10 +86,22 @@ int test_parallel_workers(int default_workers) {
 }
 
 int64_t g_test_seed = -1;
+int g_test_replay_runs = 0;
+static thread_local int64_t g_test_seed_offset = 0;
+static thread_local const std::vector<ggml_tensor *> * g_replay_preserve_q = nullptr;
 
 void init_tensor_uniform(ggml_tensor * tensor, float min, float max) {
     if (ggml_is_empty(tensor)) {
         return;
+    }
+    if (g_replay_preserve_q != nullptr) {
+        const ggml_tensor * root = tensor;
+        while (root->view_src != nullptr) {
+            root = root->view_src;
+        }
+        if (std::find(g_replay_preserve_q->begin(), g_replay_preserve_q->end(), root) != g_replay_preserve_q->end()) {
+            return;
+        }
     }
 
     size_t nels = ggml_nelements(tensor);
@@ -115,7 +127,7 @@ void init_tensor_uniform(ggml_tensor * tensor, float min, float max) {
             std::default_random_engine gen =
                 g_test_seed < 0
                     ? std::default_random_engine(std::random_device{}())
-                    : std::default_random_engine(mix64((uint64_t) g_test_seed * 0x100000001B3ULL
+                    : std::default_random_engine(mix64((uint64_t) (g_test_seed + g_test_seed_offset) * 0x100000001B3ULL
                                                        + (uint64_t) (start / 1024 + 1)) ^ tensor_key);
             std::uniform_real_distribution<float> distribution(min, max);
             for (size_t i = start; i < end; i++) {
@@ -1473,33 +1485,157 @@ test_status_t test_case::eval(ggml_backend_t backend1,
     if (fused_nodes_to_verify.size() == 0 && run_whole_graph()) {
         fused_nodes_to_verify.push_back(out);
     }
-    const bool cmp_ok = ggml_backend_compare_graph_backend(backend1, backend2, gf, callback, &ud,
-                                                           run_whole_graph() ? fused_nodes_to_verify.data() : nullptr,
-                                                           fused_nodes_to_verify.size());
 
-    for (ggml_tensor * t : unlaunched_nodes(backend1)) {
-        const std::vector<float> f = tensor_to_float(t);
-        if (std::any_of(f.begin(), f.end(), [](float v) { return v != unlaunched_value; })) {
-            printf("[%s] %s was launched: the fold did not engage ", ggml_op_desc(t), t->name);
-            ud.ok = false;
-        }
-    }
+    bool cmp_ok = true;
+    if (g_test_replay_runs <= 0) {
+        cmp_ok = ggml_backend_compare_graph_backend(backend1, backend2, gf, callback, &ud,
+                                                    run_whole_graph() ? fused_nodes_to_verify.data() : nullptr,
+                                                    fused_nodes_to_verify.size());
 
-    // compare backend1 with itself: a second copy of the graph must give the same bytes
-    if (deterministic(backend1)) {
-        auto callback_same = [](int index, ggml_tensor * t1, ggml_tensor * t2, void * user_data) -> bool {
-            callback_userdata * ud = (callback_userdata *) user_data;
-            if (!ud->tc->same_output(t1, t2)) {
-                printf("[%s] not deterministic ", ggml_op_desc(t1));
-                ud->ok = false;
+        for (ggml_tensor * t : unlaunched_nodes(backend1)) {
+            const std::vector<float> f = tensor_to_float(t);
+            if (std::any_of(f.begin(), f.end(), [](float v) { return v != unlaunched_value; })) {
+                printf("[%s] %s was launched: the fold did not engage ", ggml_op_desc(t), t->name);
+                ud.ok = false;
             }
-            return true;
+        }
 
-            GGML_UNUSED(index);
-        };
+        // compare backend1 with itself: a second copy of the graph must give the same bytes
+        if (deterministic(backend1)) {
+            auto callback_same = [](int index, ggml_tensor * t1, ggml_tensor * t2, void * user_data) -> bool {
+                callback_userdata * ud = (callback_userdata *) user_data;
+                if (!ud->tc->same_output(t1, t2)) {
+                    printf("[%s] not deterministic ", ggml_op_desc(t1));
+                    ud->ok = false;
+                }
+                return true;
 
-        for (int i = 0; i < 4 && ud.ok; i++) {
-            ggml_backend_compare_graph_backend(backend1, backend1, gf, callback_same, &ud, &out, 1);
+                GGML_UNUSED(index);
+            };
+
+            for (int i = 0; i < 4 && ud.ok; i++) {
+                ggml_backend_compare_graph_backend(backend1, backend1, gf, callback_same, &ud, &out, 1);
+            }
+        }
+    } else {
+        // Copy before execution on backend1 so backend2 gets pre-reorder weights.
+        struct ggml_backend_graph_copy replay_copy = ggml_backend_graph_copy(backend2, gf);
+        if (replay_copy.buffer == NULL) {
+            cmp_ok = false;
+        } else {
+            ggml_cgraph * g2 = replay_copy.graph;
+            auto is_sentinel = [&](const ggml_tensor * t) {
+                return std::find(sentinels.begin(), sentinels.end(), t) != sentinels.end();
+            };
+
+            std::vector<ggml_tensor *> verify_targets = fused_nodes_to_verify;
+            if (verify_targets.empty()) {
+                verify_targets.push_back(out);
+            }
+
+            std::vector<ggml_tensor *> q_leaves;
+            for (ggml_context * q_ctx : { ctx.get(), ctx_weights.get() }) {
+                if (q_ctx == nullptr) {
+                    continue;
+                }
+                for (ggml_tensor * t = ggml_get_first_tensor(q_ctx); t != nullptr; t = ggml_get_next_tensor(q_ctx, t)) {
+                    if (t->op == GGML_OP_NONE && ggml_is_quantized(t->type) && !is_sentinel(t)) {
+                        q_leaves.push_back(t);
+                    }
+                }
+            }
+
+            std::vector<std::pair<ggml_tensor *, ggml_tensor *>> sentinel_pairs;
+            std::vector<std::pair<ggml_tensor *, ggml_tensor *>> verify_pairs;
+            std::vector<std::pair<ggml_tensor *, ggml_tensor *>> sync_pairs;
+            auto add_sync_pair = [&](ggml_tensor * s1, ggml_tensor * s2) {
+                for (const auto & p : sync_pairs) {
+                    if (p.first == s1) {
+                        return;
+                    }
+                }
+                sync_pairs.emplace_back(s1, s2);
+            };
+
+            const int n_nodes = ggml_graph_n_nodes(gf);
+            for (int ni = 0; ni < n_nodes; ++ni) {
+                ggml_tensor * n1 = ggml_graph_node(gf, ni);
+                ggml_tensor * n2 = ggml_graph_node(g2, ni);
+                if (is_sentinel(n1)) {
+                    sentinel_pairs.emplace_back(n1, n2);
+                    add_sync_pair(n1, n2);
+                }
+                if (std::find(verify_targets.begin(), verify_targets.end(), n1) != verify_targets.end()) {
+                    verify_pairs.emplace_back(n1, n2);
+                }
+                for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                    ggml_tensor * s1 = n1->src[j];
+                    ggml_tensor * s2 = n2->src[j];
+                    while (s1 != nullptr && s1->view_src != nullptr) {
+                        s1 = s1->view_src;
+                        s2 = s2->view_src;
+                    }
+                    if (s1 != nullptr && s2 != nullptr && s1->op == GGML_OP_NONE &&
+                        !ggml_is_quantized(s1->type) && (!buf_weights || s1->buffer != buf_weights.get()) &&
+                        !is_sentinel(s1)) {
+                        add_sync_pair(s1, s2);
+                    }
+                }
+            }
+
+            for (int rep = 0; rep <= g_test_replay_runs && ud.ok; ++rep) {
+                if (rep > 0) {
+                    g_test_seed_offset = rep;
+                    g_replay_preserve_q = &q_leaves;
+                    initialize_tensors(ctx.get());
+                    g_replay_preserve_q = nullptr;
+                    g_test_seed_offset = 0;
+                    for (const auto & p : sync_pairs) {
+                        const size_t nb = ggml_nbytes(p.first);
+                        if (nb > 0) {
+                            std::vector<uint8_t> tmp(nb);
+                            ggml_backend_tensor_get(p.first, tmp.data(), 0, nb);
+                            ggml_backend_tensor_set(p.second, tmp.data(), 0, nb);
+                        }
+                    }
+                }
+
+                const ggml_status st1 = ggml_backend_graph_compute(backend1, gf);
+                const ggml_status st2 = ggml_backend_graph_compute(backend2, g2);
+                if (st1 != GGML_STATUS_SUCCESS || st2 != GGML_STATUS_SUCCESS) {
+                    printf("[%s] replay %d compute failed (%s/%s) ", current_op_name.c_str(), rep,
+                           ggml_status_to_string(st1), ggml_status_to_string(st2));
+                    ud.ok = false;
+                    break;
+                }
+                // bytes only: a test's err() is written for its output tensor
+                for (const auto & sp : sentinel_pairs) {
+                    std::vector<uint8_t> s1(ggml_nbytes(sp.first));
+                    std::vector<uint8_t> s2(ggml_nbytes(sp.second));
+                    ggml_backend_tensor_get(sp.first, s1.data(), 0, s1.size());
+                    ggml_backend_tensor_get(sp.second, s2.data(), 0, s2.size());
+                    if (s1 != s2) {
+                        printf("[%s] replay %d sentinel mismatch: %s ", current_op_name.c_str(), rep, sp.first->name);
+                        ud.ok = false;
+                        break;
+                    }
+                }
+                for (const auto & vp : verify_pairs) {
+                    if (!ud.ok) {
+                        break;
+                    }
+                    callback(-1, vp.first, vp.second, &ud);
+                }
+                for (ggml_tensor * t : unlaunched_nodes(backend1)) {
+                    const std::vector<float> f = tensor_to_float(t);
+                    if (std::any_of(f.begin(), f.end(), [](float v) { return v != unlaunched_value; })) {
+                        printf("[%s] replay %d %s was launched: the fold did not engage ",
+                               ggml_op_desc(t), rep, t->name);
+                        ud.ok = false;
+                    }
+                }
+            }
+            ggml_backend_graph_copy_free(replay_copy);
         }
     }
 

@@ -413,6 +413,7 @@ endif()
 
 # plain C++, so it runs without the SYCL backend
 llama_build_and_test(test-sycl-dpas-check.cpp  LABEL behavior  LINK ggml)
+llama_build_and_test(test-sycl-graph.cpp       LABEL "behavior backend"  LINK ggml)
 
 set(LLAMA_TEST_NAME test-backend-ops)
 llama_build(test-backend-ops/main.cpp

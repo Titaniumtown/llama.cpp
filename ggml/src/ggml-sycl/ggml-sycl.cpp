@@ -3303,17 +3303,19 @@ static void top_k_f32_sycl(
     // merge those nsplit*k candidates in a second launch.
     //
     // split_block trades parallelism against SLM residency. Its cost is
-    // (split_block + 1) * k * 8 bytes of SLM per group, so at the k <= 32 ceiling 128
-    // lanes need about 33 KB, which leaves a single resident group per Xe-core. Revisit
-    // if the supported k ever grows.
+    // (split_block + 1) * k * 8 bytes of SLM per group; at the
+    // k <= SYCL_TOP_K_SCAN_MERGE_MAX_K (8) ceiling 128 lanes need ~8.3 KB,
+    // fitting comfortably inside the 32 KB single-group budget per Xe-core.
     constexpr int split_block = 128;
     constexpr int max_splits  = 128;
     constexpr int min_cols    = 8192;
+    static_assert((split_block + 1) * SYCL_TOP_K_SCAN_MERGE_MAX_K * 8 <= 32768,
+                  "top-k scan-merge SLM exceeds 32 KB per-group budget");
 
     int nsplit = 1;
     if (ncols >= min_cols) {
         // A partition is then always >= split_block = 128 columns, hence always more than
-        // the k <= 32 ceiling, so no pass is ever padded with -FLT_MAX sentinels.
+        // the SYCL_TOP_K_SCAN_MERGE_MAX_K ceiling, so no pass is ever padded with -FLT_MAX sentinels.
         const int64_t want = ncols / split_block;
         nsplit = (int) (want > max_splits ? max_splits : want);
     }
@@ -4677,7 +4679,7 @@ static void ggml_sycl_op_mul_mat(ggml_backend_sycl_context & ctx, const ggml_ten
     const bool src0_is_contiguous = ggml_is_contiguous(src0);
     const bool src1_is_contiguous = ggml_is_contiguous(src1);
 
-    int64_t src1_padded_col_size = GGML_PAD(ne10, MATRIX_ROW_PADDING);
+    const int64_t src1_padded_col_size = GGML_PAD(ne10, MATRIX_ROW_PADDING);
 
     const bool split = ggml_backend_buffer_is_sycl_split(src0->buffer);
     GGML_ASSERT(!(split && ne02 > 1));
@@ -4941,9 +4943,6 @@ static void ggml_sycl_op_mul_mat(ggml_backend_sycl_context & ctx, const ggml_ten
 
                 if (src1_col_0 == 0 && !src0_is_contiguous && i02 % i02_divisor == 0) {
                     SYCL_CHECK(ggml_sycl_cpy_tensor_2d(src0_dd_i, src0, i03, i02/i02_divisor, dev[i].row_low, dev[i].row_high, stream));
-                }
-                if (src1->type == GGML_TYPE_F16) {
-                    src1_padded_col_size = (i0 * ne11 + src1_col_0) * ne10;
                 }
                 // the f32 mat-vecs read src1 as is; ggml_sycl_op_mul_mat_sycl checks its own paths
                 if constexpr (!quantize_enabled) {

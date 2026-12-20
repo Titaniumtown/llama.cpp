@@ -13,33 +13,40 @@
 #include "ops.hpp"
 #include "presets.hpp"
 #include <float.h>
+#include <type_traits>
 
-template <typename Ti, typename To>
+template <typename Ti, typename To, bool SmallIdx>
 static void pool2d_nchw_kernel(
-        const int ih, const int iw, const int oh, const int ow,
+        const int64_t ih, const int64_t iw, const int64_t oh, const int64_t ow,
         const int kh, const int kw, const int sh, const int sw,
-        const int ph, const int pw, const int parallel_elements,
+        const int ph, const int pw, const int64_t parallel_elements,
         const Ti* src, To* dst, const enum ggml_op_pool op,
         const sycl::nd_item<3> &item_ct1) {
-        int idx = item_ct1.get_local_id(2) +
-                  item_ct1.get_group(2) * item_ct1.get_local_range(2);
+        int64_t idx = (int64_t) item_ct1.get_local_id(2) +
+                      (int64_t) item_ct1.get_group(2) * item_ct1.get_local_range(2);
         if (idx >= parallel_elements) {
             return;
         }
 
-        const int I_HW = ih * iw;
-        const int O_HW = oh * ow;
-        const int nc = idx / O_HW;
-        const int cur_oh = idx % O_HW / ow;
-        const int cur_ow = idx % O_HW % ow;
+        using idx_t = std::conditional_t<SmallIdx, uint32_t, uint64_t>;
+        const idx_t idx_u = (idx_t) idx;
+        const idx_t ow_u  = (idx_t) ow;
+        const idx_t oh_u  = (idx_t) oh;
+        const idx_t r0    = idx_u / ow_u;
+        const int64_t cur_ow = (int64_t) (idx_u - r0 * ow_u);
+        const idx_t r1    = r0 / oh_u;
+        const int64_t cur_oh = (int64_t) (r0 - r1 * oh_u);
+        const int64_t nc     = (int64_t) r1;
+        const int64_t I_HW   = ih * iw;
+        const int64_t O_HW   = oh * ow;
         const Ti* i_ptr = src + nc * I_HW;
         To* o_ptr = dst + nc * O_HW;
-        const int start_h = cur_oh * sh - ph;
-        const int bh = sycl::max(0, start_h);
-        const int eh = sycl::min(ih, start_h + kh);
-        const int start_w = cur_ow * sw - pw;
-        const int bw = sycl::max(0, start_w);
-        const int ew = sycl::min(iw, start_w + kw);
+        const int64_t start_h = cur_oh * sh - ph;
+        const int64_t bh = sycl::max<int64_t>(0, start_h);
+        const int64_t eh = sycl::min<int64_t>(ih, start_h + kh);
+        const int64_t start_w = cur_ow * sw - pw;
+        const int64_t bw = sycl::max<int64_t>(0, start_w);
+        const int64_t ew = sycl::min<int64_t>(iw, start_w + kw);
 
         To res = 0;
 
@@ -51,8 +58,8 @@ static void pool2d_nchw_kernel(
                 break;
         }
 
-        for (int i = bh; i < eh; i += 1) {
-            for (int j = bw; j < ew; j += 1) {
+        for (int64_t i = bh; i < eh; i += 1) {
+            for (int64_t j = bw; j < ew; j += 1) {
                 Ti cur = i_ptr[i * iw + j];
                 switch (op) {
                     case GGML_OP_POOL_AVG: res += (cur / (kh * kw)); break;
@@ -66,26 +73,30 @@ static void pool2d_nchw_kernel(
         o_ptr[cur_oh * ow + cur_ow] = res;
 }
 
-template <typename Ti, typename To>
+template <typename Ti, typename To, bool SmallIdx>
 static void pool1d_ncw_kernel(
-        const int iw, const int ow,
+        const int64_t iw, const int64_t ow,
         const int k, const int s,
-        const int p, const int parallel_elements,
+        const int p, const int64_t parallel_elements,
         const Ti * src, To * dst, const enum ggml_op_pool op,
         const sycl::nd_item<3> & item_ct1) {
-    int idx = item_ct1.get_local_id(2) +
-              item_ct1.get_group(2) * item_ct1.get_local_range(2);
+    int64_t idx = (int64_t) item_ct1.get_local_id(2) +
+                  (int64_t) item_ct1.get_group(2) * item_ct1.get_local_range(2);
     if (idx >= parallel_elements) {
         return;
     }
 
-    const int nc     = idx / ow;
-    const int cur_ow = idx % ow;
+    using idx_t = std::conditional_t<SmallIdx, uint32_t, uint64_t>;
+    const idx_t   idx_u  = (idx_t) idx;
+    const idx_t   ow_u   = (idx_t) ow;
+    const idx_t   nc_u   = idx_u / ow_u;
+    const int64_t nc     = (int64_t) nc_u;
+    const int64_t cur_ow = (int64_t) (idx_u - nc_u * ow_u);
     const Ti * i_ptr = src + nc * iw;
     To *       o_ptr = dst + nc * ow;
-    const int  start = cur_ow * s - p;
-    const int  b     = sycl::max(0, start);
-    const int  e     = sycl::min(iw, start + k);
+    const int64_t  start = cur_ow * s - p;
+    const int64_t  b     = sycl::max<int64_t>(0, start);
+    const int64_t  e     = sycl::min<int64_t>(iw, start + k);
 
     To res = 0;
     switch (op) {
@@ -96,7 +107,7 @@ static void pool1d_ncw_kernel(
             break;
     }
 
-    for (int j = b; j < e; j += 1) {
+    for (int64_t j = b; j < e; j += 1) {
         Ti cur = i_ptr[j];
         switch (op) {
             case GGML_OP_POOL_AVG: res += cur; break;
@@ -107,7 +118,7 @@ static void pool1d_ncw_kernel(
         }
     }
 
-    const int count = e - b;
+    const int64_t count = e - b;
     if (op == GGML_OP_POOL_AVG) {
         res = (count > 0) ? (res / count) : (To) 0;
     }
@@ -139,18 +150,30 @@ void ggml_sycl_op_pool2d(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     const int64_t OH = dst->ne[1];
     const int64_t OW = dst->ne[0];
 
-    const int parallel_elements = N * OC * OH * OW;
-    const int num_blocks = (parallel_elements + SYCL_POOL2D_BLOCK_SIZE - 1) / SYCL_POOL2D_BLOCK_SIZE;
+    const int64_t parallel_elements = N * OC * OH * OW;
+    if (parallel_elements <= 0) {
+        return;
+    }
+    const size_t  num_blocks        = ((size_t) parallel_elements + SYCL_POOL2D_BLOCK_SIZE - 1) / SYCL_POOL2D_BLOCK_SIZE;
     sycl::range<3> block_nums(1, 1, num_blocks);
-    main_stream->parallel_for(
-        sycl::nd_range<3>(block_nums *
-                              sycl::range<3>(1, 1, SYCL_POOL2D_BLOCK_SIZE),
-                          sycl::range<3>(1, 1, SYCL_POOL2D_BLOCK_SIZE)),
-        [=](sycl::nd_item<3> item_ct1) {
-            pool2d_nchw_kernel(IH, IW, OH, OW, k1, k0, s1, s0, p1, p0,
-                               parallel_elements, src0_dd, dst_dd, op,
-                               item_ct1);
-        });
+    const auto launch = [&](auto small_tag) {
+        constexpr bool SmallIdx = decltype(small_tag)::value;
+        main_stream->parallel_for(
+            sycl::nd_range<3>(block_nums *
+                                  sycl::range<3>(1, 1, SYCL_POOL2D_BLOCK_SIZE),
+                              sycl::range<3>(1, 1, SYCL_POOL2D_BLOCK_SIZE)),
+            [=](sycl::nd_item<3> item_ct1) {
+                pool2d_nchw_kernel<float, float, SmallIdx>(
+                    IH, IW, OH, OW, k1, k0, s1, s0, p1, p0,
+                    parallel_elements, src0_dd, dst_dd, op,
+                    item_ct1);
+            });
+    };
+    if (parallel_elements <= UINT32_MAX) {
+        launch(std::true_type{});
+    } else {
+        launch(std::false_type{});
+    }
 }
 
 void ggml_sycl_op_pool1d(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
@@ -171,16 +194,28 @@ void ggml_sycl_op_pool1d(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     const int64_t OW = dst->ne[0];
     const int64_t NC = dst->ne[3] * dst->ne[2] * dst->ne[1];
 
-    const int parallel_elements = NC * OW;
-    const int num_blocks = (parallel_elements + SYCL_POOL1D_BLOCK_SIZE - 1) / SYCL_POOL1D_BLOCK_SIZE;
+    const int64_t parallel_elements = NC * OW;
+    if (parallel_elements <= 0) {
+        return;
+    }
+    const size_t  num_blocks        = ((size_t) parallel_elements + SYCL_POOL1D_BLOCK_SIZE - 1) / SYCL_POOL1D_BLOCK_SIZE;
     sycl::range<3> block_nums(1, 1, num_blocks);
-    main_stream->parallel_for(
-        sycl::nd_range<3>(block_nums *
-                              sycl::range<3>(1, 1, SYCL_POOL1D_BLOCK_SIZE),
-                          sycl::range<3>(1, 1, SYCL_POOL1D_BLOCK_SIZE)),
-        [=](sycl::nd_item<3> item_ct1) {
-            pool1d_ncw_kernel(IW, OW, k0, s0, p0,
-                              parallel_elements, src0_dd, dst_dd, op,
-                              item_ct1);
-        });
+    const auto launch = [&](auto small_tag) {
+        constexpr bool SmallIdx = decltype(small_tag)::value;
+        main_stream->parallel_for(
+            sycl::nd_range<3>(block_nums *
+                                  sycl::range<3>(1, 1, SYCL_POOL1D_BLOCK_SIZE),
+                              sycl::range<3>(1, 1, SYCL_POOL1D_BLOCK_SIZE)),
+            [=](sycl::nd_item<3> item_ct1) {
+                pool1d_ncw_kernel<float, float, SmallIdx>(
+                    IW, OW, k0, s0, p0,
+                    parallel_elements, src0_dd, dst_dd, op,
+                    item_ct1);
+            });
+    };
+    if (parallel_elements <= UINT32_MAX) {
+        launch(std::true_type{});
+    } else {
+        launch(std::false_type{});
+    }
 }

@@ -55,9 +55,6 @@ namespace syclexp = sycl::ext::oneapi::experimental;
 #pragma clang diagnostic pop
 #include "ggml-impl.h"
 
-void* ggml_sycl_host_malloc(size_t size);
-void ggml_sycl_host_free(void* ptr);
-
 
 extern int g_ggml_sycl_debug;
 extern int g_ggml_sycl_enable_optimize;
@@ -204,21 +201,7 @@ extern int g_ggml_sycl_graph_eviction_timeout;
 // max batch size to use MMQ kernels when tensor cores are available
 #define MMQ_MAX_BATCH_SIZE 32
 
-// dmmv = dequantize_mul_mat_vec
-#ifndef GGML_SYCL_DMMV_X
-#define GGML_SYCL_DMMV_X 32
-#endif
-#ifndef GGML_SYCL_MMV_Y
-#define GGML_SYCL_MMV_Y 1
-#endif
-
 typedef sycl::queue *queue_ptr;
-
-enum ggml_sycl_backend_gpu_mode {
-  SYCL_UNSET_GPU_MODE = -1,
-  SYCL_SINGLE_GPU_MODE = 0,
-  SYCL_MUL_GPU_MODE
-};
 
 enum ggml_sycl_dev2dev_memcpy_mode {
   DEV2DEV_MEMCPY_SYCL = 0,
@@ -313,15 +296,6 @@ static inline int ggml_sycl_xmx_min_cols(ggml_type type) {
     return type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q4_K ? 1 : 2;
 }
 
-static int g_all_sycl_device_count = -1;
-static bool g_ggml_backend_sycl_buffer_type_initialized = false;
-
-static ggml_sycl_backend_gpu_mode g_ggml_sycl_backend_gpu_mode =
-    SYCL_UNSET_GPU_MODE;
-
-static void* g_scratch_buffer = nullptr;
-static size_t g_scratch_size = 0; // disabled by default
-static size_t g_scratch_offset = 0;
 
 [[noreturn]] static inline void bad_arch(const sycl::stream& stream_ct1) {
   stream_ct1 << "ERROR: ggml-sycl was compiled without support for the "
@@ -1007,8 +981,6 @@ constexpr size_t ceil_div(const size_t m, const size_t n) {
     return (m + n - 1) / n;
 }
 
-bool gpu_has_xmx(sycl::device &dev);
-
 #if GGML_SYCL_DNNL
 // oneDNN builds JIT kernels only for some GPU architectures. On the rest it falls back to
 // reference kernels, which are much slower than the SYCL kernels here.
@@ -1423,28 +1395,6 @@ struct ggml_sycl_unroll<1> {
     }
 };
 
-static __dpct_inline__ sycl::half2 ggml_sycl_hmax2(const sycl::half2 a, const sycl::half2 b) {
-    sycl::half2 ret;
-    reinterpret_cast<sycl::half &>(ret.x()) =
-        sycl::vec<float, 1>(sycl::fmax(a[0], b[0])).convert<sycl::half, sycl::rounding_mode::automatic>()[0];
-    reinterpret_cast<sycl::half &>(ret.y()) =
-        sycl::vec<float, 1>(sycl::fmax(a[1], b[1])).convert<sycl::half, sycl::rounding_mode::automatic>()[0];
-    return ret;
-}
-
-static __dpct_inline__ sycl::half ggml_sycl_hmax(const sycl::half a, const sycl::half b) {
-    return sycl::vec<float, 1>(
-               sycl::fmax(sycl::vec<sycl::half, 1>(a).convert<float, sycl::rounding_mode::automatic>()[0],
-                          sycl::vec<sycl::half, 1>(b).convert<float, sycl::rounding_mode::automatic>()[0]))
-        .convert<sycl::half, sycl::rounding_mode::automatic>()[0];
-}
-
-static __dpct_inline__ uint32_t __hgt2_mask(const sycl::half2 a, const sycl::half2 b) {
-    const uint32_t mask_low  = 0x0000FFFF * (float(a[0]) > float(b[0]));
-    const uint32_t mask_high = 0xFFFF0000 * (float(a[1]) > float(b[1]));
-    return mask_low | mask_high;
-}
-
 static __dpct_inline__ uint32_t fastmodulo(uint32_t n, const sycl::uint3 fastdiv_values) {
     // expects  fastdiv_values to contain <mp, L, divisor> in <x, y, z> (see init_fastdiv_values)
     return n - fastdiv(n, fastdiv_values) * fastdiv_values.z();
@@ -1464,8 +1414,6 @@ inline constexpr bool is_any = (std::is_same_v<T, Ts> || ...);
 
 template<typename...>
 inline constexpr bool ggml_sycl_dependent_false_v = false;
-
-#define WARP_32_SIZE 32
 
 template <typename T, int warp_size> struct block_reduce_policy<block_reduce_method::SUM, T, warp_size> {
     static T reduce(T val) {

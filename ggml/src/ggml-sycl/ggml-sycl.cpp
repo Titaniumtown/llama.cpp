@@ -1637,6 +1637,7 @@ static int64_t get_row_rounding(ggml_type type, const std::array<float, GGML_SYC
             return 64;
         case GGML_TYPE_F16:
         case GGML_TYPE_F32:
+        case GGML_TYPE_BF16:
             return 1;
         case GGML_TYPE_Q2_K:
         case GGML_TYPE_Q3_K:
@@ -1654,9 +1655,12 @@ static int64_t get_row_rounding(ggml_type type, const std::array<float, GGML_SYC
         case GGML_TYPE_IQ3_S:
             return max_compute_capability >= VER_GEN9 ? 128 : 64;
         case GGML_TYPE_Q6_K:
+        case GGML_TYPE_MXFP4:
+        case GGML_TYPE_NVFP4:
             return 64;
         default:
-            GGML_ABORT("fatal error");
+            GGML_ASSERT(type < GGML_TYPE_COUNT);
+            return ggml_is_quantized(type) ? 64 : 1;
     }
 }
 

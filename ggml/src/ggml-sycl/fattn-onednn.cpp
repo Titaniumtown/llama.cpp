@@ -126,19 +126,19 @@ bool ggml_sycl_flash_attn_ext_onednn_supported(const ggml_tensor * dst, bool use
     const int min_q = ggml_sycl_fa_onednn_min_q();
 
     // F16 KV: native SDPA at any KV length.
-    // Non-F16: dequant to F16 then SDPA at prefill lengths. Only the
-    // standard quantized KV cache types (Q4_0-Q8_0) and F32 are accepted
-    // because their to_fp16_sycl conversion is verified. BF16 and IQ*
-    // are excluded: BF16 needs a strided conversion kernel that does not
-    // exist yet; IQ types are model-weight-only quants with no dequant
-    // registration and are never used as KV caches.
+    // Non-F16 (or mixed F16 + non-F16): dequant/convert each tensor independently
+    // to dense F16 at prefill lengths. Only the standard quantized KV cache types
+    // (Q4_0-Q8_0), F16, and F32 are accepted because their fp16 staging is verified.
+    // BF16 and IQ* are excluded: BF16 needs a strided conversion kernel that does not
+    // exist yet; IQ types are model-weight-only quants with no dequant registration
+    // and are never used as KV caches.
     if (K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16) {
-        auto kt = K->type, vt = V->type;
-        bool k_ok = kt == GGML_TYPE_F32 || kt == GGML_TYPE_Q4_0 || kt == GGML_TYPE_Q4_1 ||
-                    kt == GGML_TYPE_Q5_0 || kt == GGML_TYPE_Q5_1 || kt == GGML_TYPE_Q8_0;
-        bool v_ok = vt == GGML_TYPE_F32 || vt == GGML_TYPE_Q4_0 || vt == GGML_TYPE_Q4_1 ||
-                    vt == GGML_TYPE_Q5_0 || vt == GGML_TYPE_Q5_1 || vt == GGML_TYPE_Q8_0;
-        if (!k_ok || !v_ok) {
+        auto kv_type_ok = [](ggml_type t) {
+            return t == GGML_TYPE_F16 || t == GGML_TYPE_F32 ||
+                   t == GGML_TYPE_Q4_0 || t == GGML_TYPE_Q4_1 ||
+                   t == GGML_TYPE_Q5_0 || t == GGML_TYPE_Q5_1 || t == GGML_TYPE_Q8_0;
+        };
+        if (!kv_type_ok(K->type) || !kv_type_ok(V->type)) {
             return false;
         }
         // The KV-depth floor of 1024 is a separate, un-knobbed threshold and is
@@ -150,7 +150,14 @@ bool ggml_sycl_flash_attn_ext_onednn_supported(const ggml_tensor * dst, bool use
             return false;
         }
         for (const ggml_tensor * t : {K, V}) {
-            if (t->type == GGML_TYPE_F16 && t->nb[1] % (t->ne[0] * 2) != 0) {
+            if (t->type == GGML_TYPE_F16 &&
+                (t->nb[0] != sizeof(sycl::half) || t->nb[1] % (t->ne[0] * 2) != 0 ||
+                 t->nb[2] % sizeof(sycl::half) != 0 || t->nb[3] % sizeof(sycl::half) != 0)) {
+                return false;
+            }
+            if (t->type == GGML_TYPE_F32 &&
+                (t->nb[0] != sizeof(float) || t->nb[1] % sizeof(float) != 0 ||
+                 t->nb[2] % sizeof(float) != 0 || t->nb[3] % sizeof(float) != 0)) {
                 return false;
             }
             if (ggml_is_quantized(t->type)) {
@@ -631,83 +638,54 @@ static bool ggml_sycl_flash_attn_ext_onednn_run(ggml_backend_sycl_context & ctx,
     // of O(N^2), and no staging buffer. That is llama.cpp's cache layout, shared with every
     // other backend, so it is not reachable from here.
 
+    auto stage_kv_to_f16 = [&](const ggml_tensor * T, auto && stage_fn) -> sycl::half * {
+        if (T->type == GGML_TYPE_F16) {
+            sycl::half * ptr = stage_fn((size_t) Hkv * seq * d);
+            cont_to_f16_sycl<sycl::half>((const char *) T->data, ptr, d, seq, Hkv, mb,
+                                         T->nb[1], T->nb[2], T->nb[3], stream);
+            return ptr;
+        }
+        sycl::half * ptr = stage_fn((size_t) ggml_nelements(T));
+        if (ggml_is_quantized(T->type)) {
+            const char * data      = (const char *) T->data;
+            const bool   non_dense = ((int64_t) T->ne[1] * T->nb[1] != T->nb[2]) && T->ne[2] > 1;
+            // D35: the Q8_0-only test sent Q5_1/Q4_0 to the AoS walk below over a
+            // row-split cache. Reorder awareness is per-consumer, and this is the only
+            // consumer that actually executes in this configuration.
+            const int    seg = (T->type == GGML_TYPE_Q8_0 || T->type == GGML_TYPE_Q4_0 ||
+                                T->type == GGML_TYPE_Q5_1) ? ggml_sycl_kv_reorder_seg(T) : 0;
+            if (seg > 0 && ggml_is_contiguously_allocated(T) && !non_dense) {
+                ggml_sycl_reordered_to_fp16(T->type, data, ptr, ggml_nelements(T), seg, stream);
+            } else if (seg > 0) {
+                ggml_sycl_reordered_to_fp16_nc(T->type, data, ptr, T->ne[0], T->ne[1], T->ne[2],
+                                               T->ne[3], T->nb[1], T->nb[2], T->nb[3], seg, stream);
+            } else if (ggml_is_contiguously_allocated(T) && !non_dense) {
+                to_fp16_sycl_t to_fp16 = ggml_get_to_fp16_sycl(T->type, dst);
+                to_fp16(data, ptr, ggml_nelements(T), stream);
+            } else {
+                const size_t      ts      = ggml_type_size(T->type);
+                to_fp16_nc_sycl_t to_fp16 = ggml_get_to_fp16_nc_sycl(T->type);
+                to_fp16(data, ptr,
+                        T->ne[0], T->ne[1], T->ne[2], T->ne[3],
+                        (int64_t) T->nb[1] / ts, (int64_t) T->nb[2] / ts, (int64_t) T->nb[3] / ts, stream);
+            }
+        } else {
+            cont_to_f16_sycl<float>((const char *) T->data, ptr, T->ne[0], T->ne[1], T->ne[2], T->ne[3],
+                                    T->nb[1], T->nb[2], T->nb[3], stream);
+        }
+        return ptr;
+    };
+
     if (ggml_sycl_fattn_onednn_binds_kv(K, V)) {
         K_ptr = (sycl::half *) K->data;
         V_ptr = (sycl::half *) V->data;
         k_str = elem_strides(K);
         v_str = elem_strides(V);
-    } else if (K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16) {
-        K_ptr = stage_k((size_t) Hkv * seq * d);
-        V_ptr = stage_v((size_t) Hkv * seq * d);
-        cont_to_f16_sycl<sycl::half>((const char *) K->data, K_ptr, d, seq, Hkv, mb, K->nb[1], K->nb[2], K->nb[3], stream);
-        cont_to_f16_sycl<sycl::half>((const char *) V->data, V_ptr, d, seq, Hkv, mb, V->nb[1], V->nb[2], V->nb[3], stream);
-    } else if (ggml_is_quantized(K->type)) {
-        // Quantized K/V: dequant to dense F16 using pool, same lifetime as F16 path.
-        K_ptr = stage_k((size_t) ggml_nelements(K));
-        {
-            const char * K_data = (const char *)K->data;
-            const bool k_non_dense = ((int64_t)K->ne[1] * K->nb[1] != K->nb[2]) && K->ne[2] > 1;
-            // D35: the Q8_0-only test sent Q5_1/Q4_0 to the AoS walk below over a
-            // row-split cache. Reorder awareness is per-consumer, and this is the only
-            // consumer that actually executes in this configuration.
-            const int  kseg = (K->type == GGML_TYPE_Q8_0  || K->type == GGML_TYPE_Q4_0 ||
-                             K->type == GGML_TYPE_Q5_1) ? ggml_sycl_kv_reorder_seg(K) : 0;
-            if (kseg > 0 && ggml_is_contiguously_allocated(K) && !k_non_dense) {
-                ggml_sycl_reordered_to_fp16(K->type, K_data, (sycl::half *) K_ptr, ggml_nelements(K), kseg, stream);
-            } else if (kseg > 0) {
-                ggml_sycl_reordered_to_fp16_nc(K->type, K_data, (sycl::half *) K_ptr, K->ne[0], K->ne[1], K->ne[2],
-                                                K->ne[3], K->nb[1], K->nb[2], K->nb[3], kseg, stream);
-            } else if (ggml_is_contiguously_allocated(K) && !k_non_dense) {
-                to_fp16_sycl_t to_fp16 = ggml_get_to_fp16_sycl(K->type, dst);
-                to_fp16(K_data, K_ptr, ggml_nelements(K), stream);
-            } else {
-                const size_t ts = ggml_type_size(K->type);
-                to_fp16_nc_sycl_t to_fp16 = ggml_get_to_fp16_nc_sycl(K->type);
-
-                to_fp16(K_data, K_ptr,
-                        K->ne[0], K->ne[1], K->ne[2], K->ne[3],
-                        (int64_t)K->nb[1] / ts, (int64_t)K->nb[2] / ts, (int64_t)K->nb[3] / ts, stream);
-            }
-        }
-        // Quantized V: always dequant separately. Even when K and V share
-        // the same underlying allocation (V is a view of K with the same
-        // data pointer), their logical values differ because the quantized
-        // elements at different positions/offsets represent different K/V
-        // data. Master's F16 path also never aliases K and V.
-        V_ptr = stage_v((size_t) ggml_nelements(V));
-        {
-            const char * V_data = (const char *)V->data;
-            const bool v_non_dense = ((int64_t)V->ne[1] * V->nb[1] != V->nb[2]) && V->ne[2] > 1;
-            // D35: the Q8_0-only test sent Q5_1/Q4_0 to the AoS walk below over a
-            // row-split cache. Reorder awareness is per-consumer, and this is the only
-            // consumer that actually executes in this configuration.
-            const int  vseg = (V->type == GGML_TYPE_Q8_0  || V->type == GGML_TYPE_Q4_0 ||
-                             V->type == GGML_TYPE_Q5_1) ? ggml_sycl_kv_reorder_seg(V) : 0;
-            if (vseg > 0 && ggml_is_contiguously_allocated(V) && !v_non_dense) {
-                ggml_sycl_reordered_to_fp16(V->type, V_data, (sycl::half *) V_ptr, ggml_nelements(V), vseg, stream);
-            } else if (vseg > 0) {
-                ggml_sycl_reordered_to_fp16_nc(V->type, V_data, (sycl::half *) V_ptr, V->ne[0], V->ne[1], V->ne[2],
-                                                V->ne[3], V->nb[1], V->nb[2], V->nb[3], vseg, stream);
-            } else if (ggml_is_contiguously_allocated(V) && !v_non_dense) {
-                to_fp16_sycl_t to_fp16 = ggml_get_to_fp16_sycl(V->type, dst);
-                to_fp16(V_data, V_ptr, ggml_nelements(V), stream);
-            } else {
-                const size_t ts = ggml_type_size(V->type);
-                to_fp16_nc_sycl_t to_fp16 = ggml_get_to_fp16_nc_sycl(V->type);
-
-                to_fp16(V_data, V_ptr,
-                        V->ne[0], V->ne[1], V->ne[2], V->ne[3],
-                        (int64_t)V->nb[1] / ts, (int64_t)V->nb[2] / ts, (int64_t)V->nb[3] / ts, stream);
-            }
-        }
     } else {
-        // F32: strided copy to dense F16 via cont_to_f16_sycl<float>.
-        K_ptr = stage_k((size_t) ggml_nelements(K));
-        cont_to_f16_sycl<float>((const char *) K->data, K_ptr, K->ne[0], K->ne[1], K->ne[2], K->ne[3],
-                                K->nb[1], K->nb[2], K->nb[3], stream);
-        V_ptr = stage_v((size_t) ggml_nelements(V));
-        cont_to_f16_sycl<float>((const char *) V->data, V_ptr, V->ne[0], V->ne[1], V->ne[2], V->ne[3],
-                                V->nb[1], V->nb[2], V->nb[3], stream);
+        // Stage K and V independently by their own types (even when V aliases K, their logical
+        // element positions differ, so V is still staged into its own buffer).
+        K_ptr = stage_kv_to_f16(K, stage_k);
+        V_ptr = stage_kv_to_f16(V, stage_v);
     }
 
     // divide-by-(1/scale) reproduces ggml's score *= kq_scale on the proven probe graph.

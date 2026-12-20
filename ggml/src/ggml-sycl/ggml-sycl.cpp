@@ -1218,6 +1218,52 @@ static void memcpy_host_forward(sycl::queue &q_dst, sycl::queue &q_src, void *pt
     free(host_buf);
 }
 
+static bool ensure_peer_access(int device_dst, sycl::device dst_dev,
+                               int device_src, const sycl::device & src_dev) {
+    if (device_dst == device_src) {
+        return true;
+    }
+    GGML_ASSERT(device_dst >= 0 && device_dst < GGML_SYCL_MAX_DEVICES);
+    GGML_ASSERT(device_src >= 0 && device_src < GGML_SYCL_MAX_DEVICES);
+
+    enum peer_state : uint8_t {
+        unknown = 0,
+        enabled = 1,
+        unsupported = 2,
+    };
+    static std::mutex mutex;
+    static std::atomic<uint8_t> states[GGML_SYCL_MAX_DEVICES][GGML_SYCL_MAX_DEVICES] = {};
+
+    const uint8_t cached = states[device_dst][device_src].load(std::memory_order_acquire);
+    if (cached != peer_state::unknown) {
+        return cached == peer_state::enabled;
+    }
+
+    std::lock_guard<std::mutex> lock(mutex);
+    const uint8_t current = states[device_dst][device_src].load(std::memory_order_relaxed);
+    if (current != peer_state::unknown) {
+        return current == peer_state::enabled;
+    }
+    if (!dst_dev.ext_oneapi_can_access_peer(src_dev, sycl::ext::oneapi::peer_access::access_supported)) {
+        states[device_dst][device_src].store(peer_state::unsupported, std::memory_order_release);
+        return false;
+    }
+    try {
+        dst_dev.ext_oneapi_enable_peer_access(src_dev);
+        states[device_dst][device_src].store(peer_state::enabled, std::memory_order_release);
+    } catch (const sycl::exception & exc) {
+        if (exc.code() == sycl::errc::invalid) {
+            states[device_dst][device_src].store(peer_state::enabled, std::memory_order_release);
+        } else {
+            GGML_LOG_WARN("%s: ext_oneapi_enable_peer_access(%d -> %d) failed (%s), falling back\n",
+                          __func__, device_src, device_dst, exc.what());
+            states[device_dst][device_src].store(peer_state::unsupported, std::memory_order_release);
+            return false;
+        }
+    }
+    return true;
+}
+
 static void dev2dev_memcpy(int device_dst, sycl::queue &q_dst, int device_src, sycl::queue &q_src, void *ptr_dst,
                     const void *ptr_src, size_t size) {
 
@@ -1246,10 +1292,8 @@ static void dev2dev_memcpy(int device_dst, sycl::queue &q_dst, int device_src, s
 #endif
 
     if (g_ggml_sycl_dev2dev_memcpy == DEV2DEV_MEMCPY_SYCL) {
-        if (q_dst.get_device().ext_oneapi_can_access_peer(q_src.get_device(),
-                                                          sycl::ext::oneapi::peer_access::access_supported)) {
+        if (ensure_peer_access(device_dst, q_dst.get_device(), device_src, q_src.get_device())) {
             GGML_SYCL_DEBUG("[SYCL] dev2dev memcpy by SYCL\n");
-            q_dst.get_device().ext_oneapi_enable_peer_access(q_src.get_device());
             SYCL_CHECK(CHECK_TRY_ERROR(q_dst.memcpy(ptr_dst, ptr_src, size).wait()));
             return;
         }

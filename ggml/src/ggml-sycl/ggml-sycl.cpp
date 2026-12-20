@@ -5630,6 +5630,11 @@ struct sycl_reorder_temp_buffer {
             return;
         }
         if (host_fallback) {
+            try {
+                stream->wait_and_throw();
+            } catch (const std::exception & exc) {
+                GGML_LOG_ERROR("%s: exception waiting on reorder stream: %s\n", __func__, exc.what());
+            }
             sycl::free(ptr, *stream);
         } else {
             sycl_ext_free(stream, ptr);

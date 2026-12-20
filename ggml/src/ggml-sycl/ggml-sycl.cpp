@@ -5258,6 +5258,8 @@ static void ggml_sycl_mul_mat_batched_sycl(ggml_backend_sycl_context & ctx, cons
     // broadcast factors
     const int64_t r2 = ne12 / ne02;
     const int64_t r3 = ne13 / ne03;
+    // supports_op rejects a->ne[3] != b->ne[3]; oneDNN's dim-2/3 flattening relies on r3 == 1
+    GGML_ASSERT(r3 == 1);
 
 #if GGML_SYCL_DNNL
     if (g_ggml_sycl_enable_dnn && ggml_sycl_dnnl_has_optimized_gemm(ggml_sycl_get_device())) {

@@ -6221,6 +6221,7 @@ static bool should_reorder_tensor(ggml_backend_sycl_context& ctx, const ggml_ten
     if (!(g_ggml_sycl_enable_optimize && //allow optimize, controlled by $GGML_SYCL_ENABLE_OPT
           ctx.opt_feature.reorder &&     //allow this device due to good perf, skip the devices with bad perf.
           dst->op == GGML_OP_MUL_MAT &&  //limit to some supported cases of Q4_0, to do for more cases.
+          !(dst->src[0]->buffer && ggml_backend_buffer_is_sycl_split(dst->src[0]->buffer)) &&
           dst->src[1]->ne[2] == 1 && dst->src[1]->ne[3] == 1)) {
         return false;
     }
@@ -6260,6 +6261,9 @@ static void ggml_sycl_commit_reorder(ggml_backend_sycl_context * ctx, const ggml
 
 static void opt_for_reorder(ggml_backend_sycl_context * ctx, const ggml_tensor * src0, const ggml_tensor * /* src1 */,
                             ggml_tensor * dst, mul_mat_algo mm_algorithm) {
+    if (src0->buffer && ggml_backend_buffer_is_sycl_split(src0->buffer)) {
+        return;
+    }
     if (!should_reorder_tensor(*ctx, dst, mm_algorithm)) {
         return;
     }
@@ -6293,6 +6297,9 @@ static void opt_for_reorder(ggml_backend_sycl_context * ctx, const ggml_tensor *
 // Lazily reorder supported MoE expert weights once their fused path is used.
 static void opt_for_reorder_id(ggml_backend_sycl_context * ctx, const ggml_tensor * src0) {
     if (!g_ggml_sycl_enable_optimize || !ctx->opt_feature.reorder) {
+        return;
+    }
+    if (src0->buffer && ggml_backend_buffer_is_sycl_split(src0->buffer)) {
         return;
     }
     // Only the formats whose grouped GEMM gains from the reorder are reordered for MoE. Q4_0, Q4_1, Q5_0,

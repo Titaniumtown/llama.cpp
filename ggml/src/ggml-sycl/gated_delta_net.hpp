@@ -16,6 +16,8 @@ struct ggml_sycl_gated_delta_net_fused_cache {
     int64_t in_nb3[4] = {}; // seq stride in elements
 };
 
+bool ggml_sycl_gated_delta_net_supported(const ggml_tensor * dst);
+
 void ggml_sycl_op_gated_delta_net(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
 
 // same op, but writes the snapshot(s) into the cache instead of dst (see ggml_sycl_try_gdn_cache_fusion)

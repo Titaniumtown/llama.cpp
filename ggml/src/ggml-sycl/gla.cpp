@@ -76,7 +76,22 @@ static void gated_linear_attn_f32_kernel(const dpct::queue_ptr stream, u_int B, 
     });
 }
 
+bool ggml_sycl_gated_linear_attn_supported(const ggml_tensor * dst) {
+    if (dst == nullptr || dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst)) {
+        return false;
+    }
+    for (int i = 0; i < 5; ++i) {
+        if (dst->src[i] == nullptr || dst->src[i]->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst->src[i])) {
+            return false;
+        }
+    }
+    const int64_t C = dst->ne[0];
+    const int64_t H = dst->src[0]->ne[1];
+    return H > 0 && C > 0 && C % H == 0 && (C / H == 64 || C / H == 128);
+}
+
 void ggml_sycl_op_gated_linear_attn(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+    GGML_ASSERT(ggml_sycl_gated_linear_attn_supported(dst));
     const float * k_d  = static_cast<const float *>(dst->src[0]->data);
     const float * v_d  = static_cast<const float *>(dst->src[1]->data);
     const float * r_d  = static_cast<const float *>(dst->src[2]->data);

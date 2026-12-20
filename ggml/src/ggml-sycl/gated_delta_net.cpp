@@ -1377,7 +1377,74 @@ static void ggml_sycl_op_gated_delta_net_impl(ggml_backend_sycl_context & ctx, g
 #undef GDN_LAUNCH
 }
 
+bool ggml_sycl_gated_delta_net_supported(const ggml_tensor * dst) {
+    if (dst == nullptr || dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst)) {
+        return false;
+    }
+    for (int i = 0; i < 6; ++i) {
+        if (dst->src[i] == nullptr || dst->src[i]->type != GGML_TYPE_F32) {
+            return false;
+        }
+    }
+    const ggml_tensor * src_q     = dst->src[0];
+    const ggml_tensor * src_k     = dst->src[1];
+    const ggml_tensor * src_v     = dst->src[2];
+    const ggml_tensor * src_g     = dst->src[3];
+    const ggml_tensor * src_beta  = dst->src[4];
+    const ggml_tensor * src_state = dst->src[5];
+
+    const int64_t S_v = src_v->ne[0];
+    if (S_v < WARP_SIZE || (S_v != 16 && S_v != 32 && S_v != 64 && S_v != 128)) {
+        return false;
+    }
+    if (src_q->ne[0] != S_v || src_k->ne[0] != S_v ||
+        src_q->ne[1] <= 0 || src_q->ne[1] != src_k->ne[1] ||
+        src_q->ne[3] <= 0 || src_v->ne[3] < src_q->ne[3] || src_v->ne[3] % src_q->ne[3] != 0) {
+        return false;
+    }
+    if (!ggml_is_contiguous_rows(src_q) || !ggml_is_contiguous_rows(src_k) || !ggml_is_contiguous_rows(src_v)) {
+        return false;
+    }
+    for (const ggml_tensor * t : { src_q, src_k, src_v }) {
+        if (t->nb[1] % sizeof(float) != 0 || t->nb[2] % sizeof(float) != 0 || t->nb[3] % sizeof(float) != 0) {
+            return false;
+        }
+    }
+    if ((src_g->ne[0] != 1 && src_g->ne[0] != S_v) ||
+        !ggml_is_contiguous(src_g) || !ggml_is_contiguous(src_beta) || !ggml_is_contiguous(src_state)) {
+        return false;
+    }
+    const int K = ggml_get_op_params_i32(dst, 0);
+    if (K < 1) {
+        return false;
+    }
+    const ggml_tensor * src_pk = dst->src[6];
+    if (src_pk != nullptr) {
+        const ggml_tensor * src_pv  = dst->src[7];
+        const ggml_tensor * src_pgb = dst->src[8];
+        const ggml_tensor * src_nr  = dst->src[9];
+        if (K != 1 || src_pv == nullptr || src_pgb == nullptr || src_nr == nullptr) {
+            return false;
+        }
+        if (src_pk->type != GGML_TYPE_F32 || src_pv->type != GGML_TYPE_F32 || src_pgb->type != GGML_TYPE_F32) {
+            return false;
+        }
+        if (src_nr->type != GGML_TYPE_I32 || !ggml_is_contiguous(src_nr) ||
+            ggml_nelements(src_nr) != src_v->ne[3]) {
+            return false;
+        }
+        for (const ggml_tensor * t : { src_pk, src_pv, src_pgb }) {
+            if (t->nb[0] != sizeof(float) ||
+                t->nb[1] % sizeof(float) != 0 || t->nb[2] % sizeof(float) != 0 || t->nb[3] % sizeof(float) != 0) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 void ggml_sycl_op_gated_delta_net(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+    GGML_ASSERT(ggml_sycl_gated_delta_net_supported(dst));
     ggml_sycl_op_gated_delta_net_impl(ctx, dst, nullptr);
 }
 
@@ -1385,5 +1452,6 @@ void ggml_sycl_op_gated_delta_net(ggml_backend_sycl_context & ctx, ggml_tensor *
 void ggml_sycl_op_gated_delta_net_fused_cache(ggml_backend_sycl_context & ctx, ggml_tensor * dst,
                                               ggml_sycl_gated_delta_net_fused_cache cache) {
     scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/dst->src[6] != nullptr ? 10 : 6);
+    GGML_ASSERT(ggml_sycl_gated_delta_net_supported(dst));
     ggml_sycl_op_gated_delta_net_impl(ctx, dst, &cache);
 }

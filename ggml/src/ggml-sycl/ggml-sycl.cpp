@@ -12513,15 +12513,18 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
                    op->src[0]->nb[3] % sizeof(float) == 0;
         case GGML_OP_LEAKY_RELU:
         case GGML_OP_TIMESTEP_EMBEDDING:
+            return true;
         case GGML_OP_RWKV_WKV6:
+            return ggml_sycl_rwkv_wkv6_supported(op);
         case GGML_OP_RWKV_WKV7:
+            return ggml_sycl_rwkv_wkv7_supported(op);
         case GGML_OP_GATED_LINEAR_ATTN:
+            return ggml_sycl_gated_linear_attn_supported(op);
+        case GGML_OP_GATED_DELTA_NET:
+            return ggml_sycl_gated_delta_net_supported(op);
         case GGML_OP_OPT_STEP_ADAMW:
         case GGML_OP_OPT_STEP_SGD:
             return true;
-        case GGML_OP_GATED_DELTA_NET:
-            // replay of pending tokens (src[6..9]) always has a single state slot
-            return op->src[0]->type == GGML_TYPE_F32 && (op->src[6] == nullptr || ggml_get_op_params_i32(op, 0) == 1);
         case GGML_OP_SSM_CONV:
             return op->type == GGML_TYPE_F32 &&
                    op->src[0]->type == GGML_TYPE_F32 &&

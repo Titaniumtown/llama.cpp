@@ -4508,6 +4508,7 @@ static bool ggml_sycl_argsort_supported(const ggml_tensor * dst) {
            ggml_is_contiguous(dst) &&
            src0->ne[0] > 0 &&
            src0->ne[0] <= (1 << 30) &&
+           ggml_nrows(src0) <= INT32_MAX &&
            (order == GGML_SORT_ORDER_ASC || order == GGML_SORT_ORDER_DESC);
 }
 
@@ -5709,7 +5710,9 @@ static bool ggml_sycl_supports_mul_mat(enum ggml_type type) {
     switch (type) {
         case GGML_TYPE_F32:
         case GGML_TYPE_F16:
+#ifdef GGML_SYCL_HAS_BF16
         case GGML_TYPE_BF16:
+#endif
         case GGML_TYPE_F8_E4M3:
         case GGML_TYPE_Q1_0:
         case GGML_TYPE_Q4_0:
@@ -12172,6 +12175,59 @@ static ggml_backend_buffer_t ggml_backend_sycl_device_buffer_from_host_ptr(ggml_
     return nullptr;
 }
 
+static bool ggml_sycl_strides_aligned(const ggml_tensor * t) {
+    if (t == nullptr) {
+        return false;
+    }
+    const size_t ts = ggml_type_size(t->type);
+    return ts > 0 &&
+           t->nb[0] % ts == 0 && t->nb[1] % ts == 0 &&
+           t->nb[2] % ts == 0 && t->nb[3] % ts == 0;
+}
+
+static bool ggml_sycl_rope_supported(const ggml_tensor * op) {
+    const ggml_tensor * src0 = op->src[0];
+    const ggml_tensor * src1 = op->src[1];
+    const ggml_tensor * src2 = op->src[2];
+    if (src0 == nullptr || src1 == nullptr) {
+        return false;
+    }
+    if (src1->type != GGML_TYPE_I32 || !ggml_is_contiguous(src1)) {
+        return false;
+    }
+    if (!((src0->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32) ||
+          (src0->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F16) ||
+          (src0->type == GGML_TYPE_F16 && op->type == GGML_TYPE_F16))) {
+        return false;
+    }
+    if (src2 != nullptr && (src2->type != GGML_TYPE_F32 || !ggml_is_contiguous(src2))) {
+        return false;
+    }
+    if (src0->ne[0] % 2 != 0 ||
+        src0->nb[0] != ggml_type_size(src0->type) ||
+        op->nb[0] != ggml_type_size(op->type) ||
+        !ggml_sycl_strides_aligned(src0) ||
+        !ggml_sycl_strides_aligned(op)) {
+        return false;
+    }
+    const int32_t * params = (const int32_t *) op->op_params;
+    const int n_dims = params[1];
+    const int mode   = params[2];
+    const int n_offs = params[15];
+    if (n_dims <= 0 || src0->ne[0] > INT32_MAX || ggml_nrows(src0) > INT32_MAX) {
+        return false;
+    }
+    if ((mode & GGML_ROPE_TYPE_MROPE) &&
+        !(params[11] > 0 || params[12] > 0 || params[13] > 0)) {
+        return false;
+    }
+    if (mode == GGML_ROPE_TYPE_VISION) {
+        return src0->type == op->type && n_dims == src0->ne[0] / 2 &&
+               n_offs == 0 && (params[11] + params[12] > 0);
+    }
+    return n_dims % 2 == 0 && n_offs >= 0 && n_offs % 2 == 0 && n_offs + n_dims <= src0->ne[0];
+}
+
 static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
     const ggml_tensor * src0_scale = ggml_get_src_scale(op, 0);
     if (src0_scale != nullptr) {
@@ -12189,40 +12245,76 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
     int device = sycl_ctx->device;
     switch (op->op) {
         case GGML_OP_CONV_TRANSPOSE_1D:
-            {
-                ggml_type src0_type = op->src[0]->type;
-                ggml_type src1_type = op->src[1]->type;
-                if (src0_type == GGML_TYPE_F32 && src1_type == GGML_TYPE_F32) {
-                    return true;
-                }
-                return false;
-            }
-        case GGML_OP_CONV_2D:
-            // WHCN: contiguous [KW,KH,IC,OC] kernel and [W,H,C,N] input
-            // CWHN: channel-fastest input (C fastest) and kernel with OC fastest
-            return (ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1])) ||
-                   (op->src[1]->nb[2] == ggml_type_size(op->src[1]->type) &&
-                    op->src[0]->nb[3] == ggml_type_size(op->src[0]->type));
-        case GGML_OP_CONV_2D_DW: {
-            // WHCN: contiguous [KW,KH,1,C] kernel and [W,H,C,N] input
-            // CWHN: channel-fastest input and kernel (C fastest)
+            return op->src[0] && op->src[1] &&
+                   op->src[0]->type == GGML_TYPE_F32 &&
+                   op->src[1]->type == GGML_TYPE_F32 &&
+                   op->type == GGML_TYPE_F32 &&
+                   ggml_is_contiguous(op->src[0]) &&
+                   ggml_is_contiguous(op->src[1]) &&
+                   ggml_is_contiguous(op) &&
+                   ((const int32_t *) op->op_params)[0] > 0;
+        case GGML_OP_CONV_2D: {
             const ggml_tensor * kernel = op->src[0];
             const ggml_tensor * input  = op->src[1];
-            const bool whcn = ggml_is_contiguous(kernel) && ggml_is_contiguous(input);
-            const bool cwhn = ggml_is_contiguous_channels(input) &&
-                              kernel->nb[3] == ggml_type_size(kernel->type) &&
-                              kernel->nb[0] == kernel->ne[3] * kernel->nb[3] &&
-                              kernel->nb[1] == kernel->ne[0] * kernel->nb[0];
-            return (kernel->type == GGML_TYPE_F32 || kernel->type == GGML_TYPE_F16
+            const int32_t *     p      = (const int32_t *) op->op_params;
+            return kernel && input &&
+                   (kernel->type == GGML_TYPE_F16 || kernel->type == GGML_TYPE_F32) &&
+                   input->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+                   input->ne[2] == kernel->ne[2] &&
+                   p[4] > 0 && p[5] > 0 &&
+                   ggml_sycl_strides_aligned(kernel) &&
+                   ggml_sycl_strides_aligned(input) &&
+                   ggml_sycl_strides_aligned(op);
+        }
+        case GGML_OP_CONV_2D_DW: {
+            // WHCN: contiguous [KW,KH,1,C] kernel and [W,H,C,N] input
+            // CWHN: fully packed channel-fastest input, kernel, and dst
+            const ggml_tensor * kernel = op->src[0];
+            const ggml_tensor * input  = op->src[1];
+            if (!kernel || !input ||
+                input->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32 ||
+                (kernel->type != GGML_TYPE_F32 && kernel->type != GGML_TYPE_F16
 #ifdef GGML_SYCL_HAS_BF16
-                    || kernel->type == GGML_TYPE_BF16
+                 && kernel->type != GGML_TYPE_BF16
 #endif
-                   ) &&
-                   input->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 && (whcn || cwhn);
+                ) ||
+                kernel->ne[2] != 1 || kernel->ne[3] != input->ne[2]) {
+                return false;
+            }
+            const bool whcn = ggml_is_contiguous(kernel) && ggml_is_contiguous(input) &&
+                              ggml_is_contiguous(op);
+            const size_t ts_in  = ggml_type_size(input->type);
+            const size_t ts_k   = ggml_type_size(kernel->type);
+            const size_t ts_out = ggml_type_size(op->type);
+            const bool cwhn = !ggml_is_contiguous(input) &&
+                              ggml_is_contiguous_channels(input) &&
+                              input->nb[2]  == ts_in &&
+                              input->nb[0]  == input->ne[2]  * input->nb[2] &&
+                              input->nb[1]  == input->ne[0]  * input->nb[0] &&
+                              input->nb[3]  == input->ne[1]  * input->nb[1] &&
+                              kernel->nb[3] == ts_k &&
+                              kernel->nb[2] == kernel->ne[3] * kernel->nb[3] &&
+                              kernel->nb[0] == kernel->ne[2] * kernel->nb[2] &&
+                              kernel->nb[1] == kernel->ne[0] * kernel->nb[0] &&
+                              ggml_is_contiguous_channels(op) &&
+                              op->nb[2]     == ts_out &&
+                              op->nb[0]     == op->ne[2]     * op->nb[2] &&
+                              op->nb[1]     == op->ne[0]     * op->nb[0] &&
+                              op->nb[3]     == op->ne[1]     * op->nb[1];
+            return whcn || cwhn;
         }
         case GGML_OP_CONV_TRANSPOSE_2D:
             return ggml_sycl_conv_transpose_2d_supported(op);
-        case GGML_OP_UNARY:
+        case GGML_OP_UNARY: {
+            const ggml_tensor * src0 = op->src[0];
+            if (!src0 || src0->type != op->type || !ggml_are_same_shape(src0, op) ||
+                (src0->type != GGML_TYPE_F32 && src0->type != GGML_TYPE_F16
+#ifdef GGML_SYCL_HAS_BF16
+                 && src0->type != GGML_TYPE_BF16
+#endif
+                )) {
+                return false;
+            }
             switch (ggml_get_unary_op(op)) {
                 case GGML_UNARY_OP_SGN:
                 case GGML_UNARY_OP_ABS:
@@ -12241,17 +12333,38 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
                 case GGML_UNARY_OP_EXPM1:
                 case GGML_UNARY_OP_SOFTPLUS:
                 case GGML_UNARY_OP_ELU:
-                case GGML_UNARY_OP_XIELU:
                 case GGML_UNARY_OP_CEIL:
-                    return true;
                 case GGML_UNARY_OP_FLOOR:
                 case GGML_UNARY_OP_ROUND:
                 case GGML_UNARY_OP_TRUNC:
+                case GGML_UNARY_OP_XIELU:
                     return true;
                 default:
                     return false;
             }
-        case GGML_OP_GLU:
+        }
+        case GGML_OP_GLU: {
+            const ggml_tensor * src0 = op->src[0];
+            const ggml_tensor * src1 = op->src[1];
+            if (!src0 || src0->type != op->type ||
+                (op->type != GGML_TYPE_F32 && op->type != GGML_TYPE_F16) ||
+                !ggml_is_contiguous_1(src0) || src0->nb[0] != ggml_element_size(src0) ||
+                src0->nb[1] % ggml_element_size(src0) != 0 ||
+                (src1 == nullptr && src0->ne[0] % 2 != 0) ||
+                !ggml_is_contiguous(op) || ggml_nrows(op) != ggml_nrows(src0) ||
+                ggml_nelements(op) >= ((int64_t) 1 << 31)) {
+                return false;
+            }
+            const int64_t nc = src1 ? src0->ne[0] : src0->ne[0] / 2;
+            if (op->ne[0] != nc) {
+                return false;
+            }
+            if (src1 != nullptr &&
+                (!ggml_is_contiguous_1(src1) || src1->nb[0] != ggml_element_size(src1) ||
+                 src1->nb[1] % ggml_element_size(src1) != 0 ||
+                 src1->ne[0] != nc || src0->type != src1->type)) {
+                return false;
+            }
             switch (ggml_get_glu_op(op)) {
                 case GGML_GLU_OP_REGLU:
                 case GGML_GLU_OP_GEGLU:
@@ -12260,12 +12373,11 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
                 case GGML_GLU_OP_GEGLU_ERF:
                 case GGML_GLU_OP_GEGLU_QUICK:
                 case GGML_GLU_OP_SWIGLU_CLAMP:
-                    // the fused GLU kernels only have f32/f16 instantiations
-                    return ggml_is_contiguous_1(op->src[0]) &&
-                           (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16);
+                    return true;
                 default:
                     return false;
             }
+        }
         case GGML_OP_MUL_MAT:
         case GGML_OP_MUL_MAT_ID:
             {
@@ -12274,8 +12386,11 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
                 }
                 struct ggml_tensor * a = op->src[0];
                 struct ggml_tensor * b = op->src[1];
-
-                if (a->ne[3] != b->ne[3]) {
+                if (!a || !b || a->ne[3] != b->ne[3]) {
+                    return false;
+                }
+                if ((b->buffer != nullptr && ggml_backend_buffer_is_sycl_split(b->buffer)) ||
+                    (op->buffer != nullptr && ggml_backend_buffer_is_sycl_split(op->buffer))) {
                     return false;
                 }
 
@@ -12283,6 +12398,43 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
 
                 if (!ggml_sycl_supports_mul_mat(src0_type)) {
                     return false;
+                }
+
+                const bool split_a = a->buffer != nullptr && ggml_backend_buffer_is_sycl_split(a->buffer);
+                if (op->op == GGML_OP_MUL_MAT_ID) {
+                    if (split_a || op->src[2] == nullptr || op->src[2]->type != GGML_TYPE_I32 ||
+                        b->type != GGML_TYPE_F32 ||
+                        op->nb[0] != sizeof(float) || !ggml_sycl_strides_aligned(op)) {
+                        return false;
+                    }
+                } else {
+                    if (b->ne[2] < a->ne[2] || b->ne[2] % a->ne[2] != 0 ||
+                        !ggml_is_contiguous(op) ||
+                        (split_a && (a->ne[2] > 1 || a->ne[3] > 1 || a->ne[2] < b->ne[2]))) {
+                        return false;
+                    }
+                    if (b->type != GGML_TYPE_F32 && b->type != GGML_TYPE_F16
+#ifdef GGML_SYCL_HAS_BF16
+                        && b->type != GGML_TYPE_BF16
+#endif
+                       ) {
+                        return false;
+                    }
+                    if (a->type == GGML_TYPE_F16 && ggml_is_permuted(a) && ggml_is_permuted(b) &&
+                        b->ne[1] == 1 && b->type != GGML_TYPE_F32) {
+                        return false;
+                    }
+                    if (!split_a &&
+                        (a->type == GGML_TYPE_F16
+#ifdef GGML_SYCL_HAS_BF16
+                         || a->type == GGML_TYPE_BF16
+#endif
+                        ) &&
+                        !ggml_is_contiguous(a) && !ggml_is_transposed(b) &&
+                        b->ne[1] == 1 && b->ne[3] == 1 &&
+                        (ggml_is_transposed(a) || b->type != GGML_TYPE_F32)) {
+                        return false;
+                    }
                 }
 
                 // TODO: The configuration below needs more work to be supported with oneDNN
@@ -12301,11 +12453,6 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
                     return false;
                 }
 
-                // MUL_MAT_ID copies the src1 rows as F32
-                if (op->op == GGML_OP_MUL_MAT_ID && b->type != GGML_TYPE_F32) {
-                    return false;
-                }
-
                 if (op->op == GGML_OP_MUL_MAT &&
                     (ggml_prec_get_src(op, 1) == GGML_PREC_BF16 || ggml_prec_get_src(op, 1) == GGML_PREC_F32)) {
                     return false;
@@ -12313,163 +12460,399 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
 
                 return true;
             }
-        case GGML_OP_OUT_PROD:
-            return ggml_is_contiguous(op->src[0]) && op->type == GGML_TYPE_F32 &&
-                   (op->src[0]->type == GGML_TYPE_F32 ||
-                    (op->src[0]->type == GGML_TYPE_Q1_0 && op->src[0]->ne[2] == op->src[1]->ne[2] &&
-                     op->src[0]->ne[3] == op->src[1]->ne[3])) &&
-                   op->src[1]->type == GGML_TYPE_F32;
-        case GGML_OP_GET_ROWS:
-            {
-                switch (op->src[0]->type) {
-                    case GGML_TYPE_I32:
-                    case GGML_TYPE_F16:
-                    case GGML_TYPE_BF16:
-                    case GGML_TYPE_F32:
-                    case GGML_TYPE_Q1_0:
-                    case GGML_TYPE_MXFP4:
-                    case GGML_TYPE_NVFP4:
-                    case GGML_TYPE_IQ2_XXS:
-                    case GGML_TYPE_IQ2_XS:
-                    case GGML_TYPE_IQ2_S:
-                    case GGML_TYPE_IQ3_XXS:
-                    case GGML_TYPE_IQ1_S:
-                    case GGML_TYPE_IQ1_M:
-                    case GGML_TYPE_IQ3_S:
-                    case GGML_TYPE_IQ4_NL:
-                    case GGML_TYPE_IQ4_XS:
-                    case GGML_TYPE_Q2_K:
-                    case GGML_TYPE_Q3_K:
-                    case GGML_TYPE_Q4_0:
-                    case GGML_TYPE_Q4_1:
-                    case GGML_TYPE_Q4_K:
-                    case GGML_TYPE_Q5_0:
-                    case GGML_TYPE_Q5_1:
-                    case GGML_TYPE_Q5_K:
-                    case GGML_TYPE_Q6_K:
-                    case GGML_TYPE_Q8_0:
-                        return true;
-                    default:
-                        return false;
-                }
+        case GGML_OP_OUT_PROD: {
+            const ggml_tensor * src0 = op->src[0];
+            const ggml_tensor * src1 = op->src[1];
+            if (!src0 || !src1 ||
+                !ggml_is_contiguous(src0) || !ggml_is_contiguous(op) ||
+                op->type != GGML_TYPE_F32 || src1->type != GGML_TYPE_F32 ||
+                !ggml_sycl_strides_aligned(src1)) {
+                return false;
             }
+            if (src0->type != GGML_TYPE_F32 &&
+                !(src0->type == GGML_TYPE_Q1_0 &&
+                  src0->ne[2] == src1->ne[2] &&
+                  src0->ne[3] == src1->ne[3])) {
+                return false;
+            }
+            const bool src1_T = ggml_is_transposed(src1);
+            return src1_T
+                ? (src1->nb[1] == sizeof(float) && src1->nb[0] >= (size_t) src1->ne[1] * sizeof(float))
+                : (src1->nb[0] == sizeof(float) && src1->nb[1] >= (size_t) src1->ne[0] * sizeof(float));
+        }
+        case GGML_OP_GET_ROWS: {
+            const ggml_tensor * src0 = op->src[0];
+            const ggml_tensor * src1 = op->src[1];
+            if (!src0 || !src1 || src1->type != GGML_TYPE_I32 ||
+                src0->nb[0] != ggml_type_size(src0->type) ||
+                src1->nb[0] != sizeof(int32_t) ||
+                op->nb[0] != ggml_type_size(op->type) ||
+                !ggml_sycl_strides_aligned(src1) ||
+                !ggml_sycl_strides_aligned(op) ||
+                op->type != (src0->type == GGML_TYPE_I32 ? GGML_TYPE_I32 : GGML_TYPE_F32) ||
+                src0->ne[0] % ggml_blck_size(src0->type) != 0) {
+                return false;
+            }
+            const bool quant = ggml_is_quantized(src0->type);
+            if (quant && src0->ne[0] % 2 != 0) {
+                return false;
+            }
+            const int64_t block_num_x = quant
+                ? (src0->ne[0] + 2 * SYCL_GET_ROWS_BLOCK_SIZE - 1) / (2 * SYCL_GET_ROWS_BLOCK_SIZE)
+                : (src0->ne[0] + SYCL_GET_ROWS_BLOCK_SIZE - 1) / SYCL_GET_ROWS_BLOCK_SIZE;
+            if (src1->ne[1] * src1->ne[2] * block_num_x * SYCL_GET_ROWS_BLOCK_SIZE > INT32_MAX) {
+                return false;
+            }
+            const bool src0_reordered = ggml_sycl_tensor_is_reordered(src0);
+            if (src0_reordered && (src0->ne[2] != 1 || src0->ne[3] != 1)) {
+                return false;
+            }
+            switch (src0->type) {
+                case GGML_TYPE_I32:
+                case GGML_TYPE_F16:
+#ifdef GGML_SYCL_HAS_BF16
+                case GGML_TYPE_BF16:
+#endif
+                case GGML_TYPE_F32:
+                case GGML_TYPE_Q1_0:
+                case GGML_TYPE_MXFP4:
+                case GGML_TYPE_NVFP4:
+                case GGML_TYPE_IQ2_XXS:
+                case GGML_TYPE_IQ2_XS:
+                case GGML_TYPE_IQ2_S:
+                case GGML_TYPE_IQ1_S:
+                case GGML_TYPE_IQ1_M:
+                case GGML_TYPE_Q4_1:
+                case GGML_TYPE_Q5_0:
+                case GGML_TYPE_Q5_1:
+                    return !src0_reordered;
+                case GGML_TYPE_IQ3_XXS:
+                case GGML_TYPE_IQ3_S:
+                case GGML_TYPE_IQ4_NL:
+                case GGML_TYPE_IQ4_XS:
+                case GGML_TYPE_Q2_K:
+                case GGML_TYPE_Q3_K:
+                case GGML_TYPE_Q4_0:
+                case GGML_TYPE_Q4_K:
+                case GGML_TYPE_Q5_K:
+                case GGML_TYPE_Q6_K:
+                case GGML_TYPE_Q8_0:
+                    return true;
+                default:
+                    return false;
+            }
+        }
         case GGML_OP_GET_ROWS_BACK:
-            // return true;
-             return op->type == GGML_TYPE_F32 &&
-                 (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16) &&
-                 op->src[1]->type == GGML_TYPE_I32 &&
-                 op->ne[2] == 1 && op->ne[3] == 1;
+            return op->src[0] && op->src[1] &&
+                   op->type == GGML_TYPE_F32 &&
+                   (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16) &&
+                   op->src[1]->type == GGML_TYPE_I32 &&
+                   ggml_is_contiguous(op) &&
+                   op->src[0]->nb[0] == ggml_type_size(op->src[0]->type) &&
+                   op->src[1]->nb[0] == sizeof(int32_t) &&
+                   op->nb[0] == sizeof(float) &&
+                   ggml_sycl_strides_aligned(op->src[0]) &&
+                   ggml_sycl_strides_aligned(op->src[1]) &&
+                   op->src[0]->ne[2] * op->src[0]->ne[3] == 1 &&
+                   op->src[1]->ne[2] * op->src[1]->ne[3] == 1 &&
+                   op->ne[2] == 1 && op->ne[3] == 1;
         case GGML_OP_SET:
             return ggml_sycl_set_supported(op);
 
         case GGML_OP_SET_ROWS:
             return ggml_sycl_set_rows_supported(op);
-        case GGML_OP_DSV4_HC_PRE:
-            return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
-                op->type == GGML_TYPE_F32;
-        case GGML_OP_DSV4_HC_COMB:
-            return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
-                op->src[2]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32;
+        case GGML_OP_DSV4_HC_PRE: {
+            const ggml_tensor * x = op->src[0];
+            const ggml_tensor * w = op->src[1];
+            const bool gated = ggml_get_op_params_i32(op, 1) != 0;
+            return x && w &&
+                   x->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+                   ggml_sycl_strides_aligned(x) && ggml_sycl_strides_aligned(w) &&
+                   ggml_sycl_strides_aligned(op) &&
+                   (gated
+                    ? (w->ne[0] == x->ne[0] && w->ne[1] == x->ne[1] && w->ne[2] == x->ne[2])
+                    : (w->ne[0] == x->ne[1] && w->ne[1] == x->ne[2]));
+        }
+        case GGML_OP_DSV4_HC_COMB: {
+            constexpr int64_t dsv4_hc = 4;
+            constexpr int64_t hc_mix_dim = (2 + dsv4_hc) * dsv4_hc;
+            const ggml_tensor * mixes = op->src[0];
+            const ggml_tensor * scale = op->src[1];
+            const ggml_tensor * base  = op->src[2];
+            return mixes && scale && base &&
+                   mixes->type == GGML_TYPE_F32 && scale->type == GGML_TYPE_F32 &&
+                   base->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+                   ggml_sycl_strides_aligned(mixes) && ggml_sycl_strides_aligned(scale) &&
+                   ggml_sycl_strides_aligned(base) && ggml_sycl_strides_aligned(op) &&
+                   mixes->ne[0] == hc_mix_dim && base->ne[0] == hc_mix_dim &&
+                   scale->ne[0] >= 3 &&
+                   op->ne[0] == dsv4_hc && op->ne[1] == dsv4_hc && op->ne[2] == mixes->ne[1];
+        }
         case GGML_OP_DSV4_HC_POST:
-            return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
-                op->src[2]->type == GGML_TYPE_F32 &&
-                (op->src[3] == nullptr || op->src[3]->type == GGML_TYPE_F32) &&
-                op->type == GGML_TYPE_F32;
-        case GGML_OP_LIGHTNING_INDEXER:
-            return op->src[0]->type == GGML_TYPE_F32 &&
-                (op->src[1]->type == GGML_TYPE_F16 || op->src[1]->type == GGML_TYPE_F32 ||
-                 op->src[1]->type == GGML_TYPE_BF16 || op->src[1]->type == GGML_TYPE_Q8_0 ||
-                 op->src[1]->type == GGML_TYPE_Q5_1 || op->src[1]->type == GGML_TYPE_Q5_0 ||
-                 op->src[1]->type == GGML_TYPE_Q4_1 || op->src[1]->type == GGML_TYPE_Q4_0 ||
-                 op->src[1]->type == GGML_TYPE_IQ4_NL) &&
-                op->src[2]->type == GGML_TYPE_F32 &&
-                op->src[3]->type == GGML_TYPE_F16 &&
-                op->type == GGML_TYPE_F32 &&
-                op->src[0]->ne[0] == WARP_SIZE * 8;
+            return op->src[0] && op->src[1] && op->src[2] &&
+                   op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
+                   op->src[2]->type == GGML_TYPE_F32 &&
+                   ggml_sycl_strides_aligned(op->src[0]) && ggml_sycl_strides_aligned(op->src[1]) &&
+                   ggml_sycl_strides_aligned(op->src[2]) && ggml_sycl_strides_aligned(op) &&
+                   (op->src[3] == nullptr ||
+                    (op->src[3]->type == GGML_TYPE_F32 && ggml_sycl_strides_aligned(op->src[3]))) &&
+                   op->type == GGML_TYPE_F32;
+        case GGML_OP_LIGHTNING_INDEXER: {
+            const ggml_tensor * q = op->src[0];
+            const ggml_tensor * k = op->src[1];
+            const ggml_tensor * w = op->src[2];
+            const ggml_tensor * m = op->src[3];
+            return q && k && w && m &&
+                   q->type == GGML_TYPE_F32 &&
+                   (k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_F32 ||
+                    k->type == GGML_TYPE_BF16 || k->type == GGML_TYPE_Q8_0 ||
+                    k->type == GGML_TYPE_Q5_1 || k->type == GGML_TYPE_Q5_0 ||
+                    k->type == GGML_TYPE_Q4_1 || k->type == GGML_TYPE_Q4_0 ||
+                    k->type == GGML_TYPE_IQ4_NL) &&
+                   w->type == GGML_TYPE_F32 &&
+                   m->type == GGML_TYPE_F16 &&
+                   op->type == GGML_TYPE_F32 &&
+                   q->nb[0] == sizeof(float) &&
+                   k->nb[0] == ggml_type_size(k->type) &&
+                   w->nb[0] == sizeof(float) &&
+                   m->nb[0] == sizeof(ggml_fp16_t) &&
+                   op->nb[0] == sizeof(float) &&
+                   ggml_sycl_strides_aligned(q) &&
+                   ggml_sycl_strides_aligned(w) &&
+                   ggml_sycl_strides_aligned(m) &&
+                   ggml_sycl_strides_aligned(op) &&
+                   q->ne[0] == WARP_SIZE * 8;
+        }
         case GGML_OP_CPY:
             return ggml_sycl_cpy_supported(op->src[0], op->src[1]);
         case GGML_OP_DUP:
             return ggml_sycl_cpy_supported(op->src[0], op);
-        case GGML_OP_REPEAT_BACK:
-            {
-                ggml_type src0_type = op->src[0]->type;
-                return src0_type == GGML_TYPE_F32;
-            }
+        case GGML_OP_REPEAT_BACK: {
+            const ggml_tensor * src0 = op->src[0];
+            return src0 &&
+                   src0->type == GGML_TYPE_F32 &&
+                   op->type == GGML_TYPE_F32 &&
+                   ggml_is_contiguous(op) &&
+                   op->ne[0] < INT_MAX && op->ne[1] < INT_MAX && op->ne[2] < INT_MAX && op->ne[3] < INT_MAX &&
+                   src0->ne[0] < INT_MAX && src0->ne[1] < INT_MAX && src0->ne[2] < INT_MAX && src0->ne[3] < INT_MAX;
+        }
         case GGML_OP_CONCAT:
             return ggml_sycl_concat_supported(op);
-        case GGML_OP_ARGMAX:
+        case GGML_OP_ARGMAX: {
+            const ggml_tensor * src0 = op->src[0];
+            return src0 &&
+                   src0->type == GGML_TYPE_F32 &&
+                   op->type == GGML_TYPE_I32 &&
+                   ggml_is_matrix(src0) &&
+                   src0->nb[0] % sizeof(float) == 0 &&
+                   src0->nb[1] % sizeof(float) == 0 &&
+                   ggml_is_contiguous(op) &&
+                   src0->ne[0] > 0 && src0->ne[0] <= INT32_MAX &&
+                   ggml_nrows(src0) > 0;
+        }
         case GGML_OP_NONE:
         case GGML_OP_RESHAPE:
         case GGML_OP_VIEW:
         case GGML_OP_PERMUTE:
         case GGML_OP_TRANSPOSE:
-        case GGML_OP_ADD_ID:
             return true;
+        case GGML_OP_ADD_ID:
+            return op->src[0] && op->src[1] && op->src[2] &&
+                   op->type == GGML_TYPE_F32 &&
+                   op->src[0]->type == GGML_TYPE_F32 &&
+                   op->src[1]->type == GGML_TYPE_F32 &&
+                   op->src[2]->type == GGML_TYPE_I32 &&
+                   op->src[0]->nb[0] == sizeof(float) &&
+                   op->src[1]->nb[0] == sizeof(float) &&
+                   op->src[2]->nb[0] == sizeof(int32_t) &&
+                   ggml_is_contiguous(op) &&
+                   op->ne[3] == 1;
         case GGML_OP_COUNT_EQUAL:
             return ggml_sycl_count_equal_supported(op);
         case GGML_OP_ADD:
         case GGML_OP_SUB:
         case GGML_OP_MUL:
         case GGML_OP_DIV:
-            return ggml_sycl_bin_bcast_supports(op->src[0]->type, op->src[1]->type, op->type);
+            return op->src[0] && op->src[1] &&
+                   ggml_sycl_bin_bcast_supports(op->src[0]->type, op->src[1]->type, op->type) &&
+                   op->nb[0] == ggml_type_size(op->type) &&
+                   ggml_sycl_strides_aligned(op->src[0]) &&
+                   ggml_sycl_strides_aligned(op->src[1]) &&
+                   ggml_sycl_strides_aligned(op) &&
+                   (!(ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]) &&
+                      !ggml_is_permuted(op->src[0]) && !ggml_is_permuted(op->src[1])) ||
+                    ggml_is_contiguous(op));
         case GGML_OP_REPEAT:
             // the dispatch runs repeat as bin_bcast(dst, src0, dst)
-            return ggml_sycl_bin_bcast_supports(op->type, op->src[0]->type, op->type);
+            return op->src[0] &&
+                   ggml_sycl_bin_bcast_supports(op->type, op->src[0]->type, op->type) &&
+                   op->nb[0] == ggml_type_size(op->type) &&
+                   ggml_sycl_strides_aligned(op->src[0]) &&
+                   ggml_sycl_strides_aligned(op);
         case GGML_OP_PAD_REFLECT_1D:
-            return ggml_is_contiguous(op->src[0]) && op-> type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32;
+            return op->src[0] &&
+                   ggml_is_contiguous(op->src[0]) &&
+                   ggml_is_contiguous(op) &&
+                   op->type == GGML_TYPE_F32 &&
+                   op->src[0]->type == GGML_TYPE_F32;
+        case GGML_OP_CLAMP:
         case GGML_OP_SQR:
         case GGML_OP_SQRT:
         case GGML_OP_SIN:
         case GGML_OP_COS:
-        case GGML_OP_CLAMP:
         case GGML_OP_LOG:
+        case GGML_OP_LEAKY_RELU:
+            return op->src[0] &&
+                   op->src[0]->type == op->type &&
+                   ggml_are_same_shape(op->src[0], op) &&
+                   (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16
+#ifdef GGML_SYCL_HAS_BF16
+                    || op->type == GGML_TYPE_BF16
+#endif
+                   );
         case GGML_OP_NORM:
-        case GGML_OP_L2_NORM:
-            return true;
+        case GGML_OP_L2_NORM: {
+            float eps = 0.0f;
+            memcpy(&eps, op->op_params, sizeof(float));
+            return op->src[0] &&
+                   op->src[0]->type == GGML_TYPE_F32 &&
+                   op->type == GGML_TYPE_F32 &&
+                   eps >= 0.0f &&
+                   op->src[0]->ne[0] <= INT32_MAX && op->src[0]->ne[1] <= INT32_MAX &&
+                   op->src[0]->ne[2] <= INT32_MAX && op->src[0]->ne[3] <= INT32_MAX &&
+                   ggml_sycl_strides_aligned(op->src[0]) &&
+                   ggml_sycl_strides_aligned(op);
+        }
         case GGML_OP_GROUP_NORM:
-            return op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
-                   ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op);
+            return op->src[0] &&
+                   op->src[0]->type == GGML_TYPE_F32 &&
+                   op->type == GGML_TYPE_F32 &&
+                   op->op_params[0] > 0 &&
+                   op->src[0]->ne[0] <= INT32_MAX && op->src[0]->ne[1] <= INT32_MAX &&
+                   op->src[0]->ne[2] <= INT32_MAX && op->src[0]->ne[3] <= INT32_MAX &&
+                   ggml_is_contiguous(op->src[0]) &&
+                   ggml_is_contiguous(op);
         case GGML_OP_RMS_NORM:
-            return op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32;
+            return op->src[0] &&
+                   op->src[0]->type == GGML_TYPE_F32 &&
+                   op->type == GGML_TYPE_F32 &&
+                   op->src[0]->ne[0] <= INT32_MAX && op->src[0]->ne[1] <= INT32_MAX &&
+                   op->src[0]->ne[2] <= INT32_MAX && op->src[0]->ne[3] <= INT32_MAX &&
+                   ggml_sycl_strides_aligned(op->src[0]) &&
+                   ggml_sycl_strides_aligned(op);
         case GGML_OP_RMS_NORM_BACK:
-            return ggml_is_contiguous(op->src[0]);
+            return op->src[0] && op->src[1] &&
+                   op->src[0]->type == GGML_TYPE_F32 &&
+                   op->src[1]->type == GGML_TYPE_F32 &&
+                   op->type == GGML_TYPE_F32 &&
+                   op->src[0]->nb[0] == sizeof(float) &&
+                   op->src[1]->nb[0] == sizeof(float) &&
+                   op->nb[0] == sizeof(float) &&
+                   ggml_sycl_strides_aligned(op->src[0]) &&
+                   ggml_sycl_strides_aligned(op->src[1]) &&
+                   ggml_sycl_strides_aligned(op);
         case GGML_OP_SCALE:
-            // the scale kernel is f32 only, and reads src0 flat
-            // return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[0]);
-            return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 &&
-                   (ggml_is_contiguous(op->src[0]) || ggml_is_contiguous(op));
+            return op->src[0] &&
+                   op->type == GGML_TYPE_F32 &&
+                   op->src[0]->type == GGML_TYPE_F32 &&
+                   ggml_is_contiguous(op) &&
+                   ggml_nelements(op->src[0]) <= INT32_MAX;
         case GGML_OP_CONT:
             return ggml_sycl_cpy_supported(op->src[0], op);
-        case GGML_OP_TRI:
-            {
-                const ggml_tensor * src0 = op->src[0];
-                return src0 &&
-                       op->type == GGML_TYPE_F32 &&
-                       ggml_is_contiguous(src0);
-            }
-        case GGML_OP_SOFT_MAX:
-            return true;
+        case GGML_OP_TRI: {
+            const ggml_tensor * src0 = op->src[0];
+            return src0 &&
+                   src0->type == GGML_TYPE_F32 &&
+                   op->type == GGML_TYPE_F32 &&
+                   ggml_is_contiguous(src0) &&
+                   ggml_is_contiguous(op) &&
+                   ggml_are_same_shape(src0, op);
+        }
+        case GGML_OP_SOFT_MAX: {
+            const ggml_tensor * src0 = op->src[0];
+            const ggml_tensor * src1 = op->src[1];
+            const ggml_tensor * src2 = op->src[2];
+            return src0 &&
+                   src0->type == GGML_TYPE_F32 &&
+                   op->type == GGML_TYPE_F32 &&
+                   ggml_is_contiguous(src0) &&
+                   ggml_is_contiguous(op) &&
+                   src0->ne[0] <= INT32_MAX &&
+                   ggml_nrows(src0) <= INT32_MAX &&
+                   (!src1 || ((src1->type == GGML_TYPE_F16 || src1->type == GGML_TYPE_F32) &&
+                              src1->nb[0] == ggml_type_size(src1->type) &&
+                              ggml_sycl_strides_aligned(src1))) &&
+                   (!src2 || (src2->type == GGML_TYPE_F32 && src2->nb[0] == sizeof(float)));
+        }
         case GGML_OP_SOFT_MAX_BACK: {
+            const ggml_tensor * src0 = op->src[0];
+            const ggml_tensor * src1 = op->src[1];
             float max_bias = 0.0f;
             memcpy(&max_bias, (const float *) op->op_params + 1, sizeof(float));
-            return max_bias == 0.0f;
+            return src0 && src1 &&
+                   src0->type == GGML_TYPE_F32 &&
+                   src1->type == GGML_TYPE_F32 &&
+                   op->type == GGML_TYPE_F32 &&
+                   ggml_is_contiguous(src0) &&
+                   ggml_is_contiguous(src1) &&
+                   ggml_is_contiguous(op) &&
+                   src0->ne[0] <= INT32_MAX &&
+                   ggml_nrows(src0) <= INT32_MAX &&
+                   max_bias == 0.0f;
         }
         case GGML_OP_ROPE:
         case GGML_OP_ROPE_BACK:
-            return op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16;
-        case GGML_OP_IM2COL:
-        case GGML_OP_IM2COL_3D:
-        case GGML_OP_UPSCALE:
-            return true;
-        case GGML_OP_COL2IM_1D:
-            return ggml_is_contiguous(op->src[0]) &&
+            return ggml_sycl_rope_supported(op);
+        case GGML_OP_IM2COL: {
+            const ggml_tensor * src0 = op->src[0];
+            const ggml_tensor * src1 = op->src[1];
+            const bool is_2D = ((const int32_t *) op->op_params)[6] == 1;
+            return src0 && src1 &&
+                   src1->type == GGML_TYPE_F32 &&
+                   (op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32) &&
+                   ggml_is_contiguous(op) &&
+                   src1->nb[0] == sizeof(float) &&
+                   (!is_2D || src1->nb[1] == src1->ne[0] * sizeof(float)) &&
+                   ggml_sycl_strides_aligned(src1);
+        }
+        case GGML_OP_IM2COL_3D: {
+            const ggml_tensor * src0 = op->src[0];
+            const ggml_tensor * src1 = op->src[1];
+            return src0 && src1 &&
+                   src1->type == GGML_TYPE_F32 &&
+                   (op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32) &&
+                   ggml_is_contiguous(op) &&
+                   ggml_sycl_strides_aligned(src1);
+        }
+        case GGML_OP_UPSCALE: {
+            const ggml_scale_mode mode = (ggml_scale_mode) (op->op_params[0] & 0xFF);
+            return op->src[0] &&
+                   op->src[0]->type == GGML_TYPE_F32 &&
+                   op->type == GGML_TYPE_F32 &&
+                   ggml_is_contiguous(op) &&
+                   (mode == GGML_SCALE_MODE_NEAREST ||
+                    mode == GGML_SCALE_MODE_BILINEAR ||
+                    mode == GGML_SCALE_MODE_BICUBIC);
+        }
+        case GGML_OP_COL2IM_1D: {
+            const int32_t s0 = ((const int32_t *) op->op_params)[0];
+            const int32_t oc = ((const int32_t *) op->op_params)[1];
+            return op->src[0] &&
+                   ggml_is_contiguous(op->src[0]) &&
+                   ggml_is_contiguous(op) &&
                    (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16
 #ifdef GGML_SYCL_HAS_BF16
                     || op->type == GGML_TYPE_BF16
 #endif
                    ) &&
-                   op->src[0]->type == op->type;
+                   op->src[0]->type == op->type &&
+                   s0 > 0 && oc > 0 && op->src[0]->ne[0] % oc == 0 &&
+                   ggml_nelements(op) <= INT32_MAX;
+        }
         case GGML_OP_CONV_3D: {
+            if (!op->src[0] || !op->src[1]) {
+                return false;
+            }
             const int32_t * opts = (const int32_t *) op->op_params;
             // zero kernel volume, channels or output makes the im2col GEMM degenerate (k == 0 or m == 0)
             // and MKL BLAS rejects it; let those fall back to the CPU backend
@@ -12480,12 +12863,25 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
                    op->src[1]->type == GGML_TYPE_F32 &&
                    ggml_is_contiguous(op->src[0]) &&
                    ggml_is_contiguous(op->src[1]) &&
-                   knl_n_total > 0 && patch_total > 0;
+                   opts[11] > 0 &&
+                   knl_n_total > 0 && knl_n_total <= INT32_MAX &&
+                   patch_total > 0 && patch_total <= INT32_MAX;
         }
         case GGML_OP_SUM:
+            return op->src[0] &&
+                   op->src[0]->type == GGML_TYPE_F32 &&
+                   op->type == GGML_TYPE_F32 &&
+                   ggml_is_contiguous(op->src[0]) &&
+                   ggml_is_contiguous(op) &&
+                   ggml_nelements(op->src[0]) <= INT32_MAX;
         case GGML_OP_SUM_ROWS:
         case GGML_OP_MEAN:
-            return ggml_is_contiguous(op->src[0]);
+            return op->src[0] &&
+                   op->src[0]->type == GGML_TYPE_F32 &&
+                   op->type == GGML_TYPE_F32 &&
+                   ggml_is_contiguous(op->src[0]) &&
+                   ggml_is_contiguous(op) &&
+                   ggml_nelements(op->src[0]) <= INT32_MAX;
         case GGML_OP_ARGSORT:
             return ggml_sycl_argsort_supported(op);
         case GGML_OP_TOP_K: {
@@ -12495,10 +12891,27 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
                 op->type == GGML_TYPE_I32 &&
                 src0->type == GGML_TYPE_F32 &&
                 ggml_is_contiguous(src0) &&
+                ggml_is_contiguous(op) &&
+                src0->ne[0] <= INT32_MAX &&
+                ggml_nrows(src0) <= INT32_MAX &&
                 k > 0 && k <= src0->ne[0];
         }
         case GGML_OP_TOP_K_MASK:
-            return op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32;
+            return op->src[0] && op->src[1] &&
+                   (op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32) &&
+                   op->src[0]->type == op->type &&
+                   op->src[1]->type == GGML_TYPE_I32 &&
+                   (!op->src[2] || op->src[2]->type == GGML_TYPE_F32) &&
+                   (!op->src[3] || op->src[3]->type == GGML_TYPE_I32) &&
+                   (!op->src[4] || op->src[4]->type == GGML_TYPE_I32) &&
+                   op->nb[0] == ggml_type_size(op->type) &&
+                   op->src[0]->nb[0] == ggml_type_size(op->type) &&
+                   ggml_sycl_strides_aligned(op) &&
+                   ggml_sycl_strides_aligned(op->src[0]) &&
+                   ggml_sycl_strides_aligned(op->src[1]) &&
+                   (!op->src[2] || ggml_sycl_strides_aligned(op->src[2])) &&
+                   (!op->src[3] || ggml_sycl_strides_aligned(op->src[3])) &&
+                   (!op->src[4] || ggml_sycl_strides_aligned(op->src[4]));
         case GGML_OP_CUSTOM:
             {
                 const char * id = ggml_internal_op_id(op);
@@ -12510,21 +12923,34 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
             // pool2d_nchw_kernel and pool1d_ncw_kernel index src0 and dst with dense
             // ne-derived strides, never read nb[], and instantiate float only.
             return ggml_sycl_pool_supported(op);
-        case GGML_OP_ACC:
-            return true;
+        case GGML_OP_ACC: {
+            const int32_t * params = (const int32_t *) op->op_params;
+            return op->src[0] && op->src[1] &&
+                   op->src[0]->type == GGML_TYPE_F32 &&
+                   op->src[1]->type == GGML_TYPE_F32 &&
+                   op->type == GGML_TYPE_F32 &&
+                   ggml_is_contiguous(op) &&
+                   ggml_are_same_shape(op->src[0], op) &&
+                   ggml_nelements(op) <= INT32_MAX &&
+                   ggml_nelements(op->src[1]) <= INT32_MAX &&
+                   params[0] >= (int32_t) sizeof(float) && params[0] % (int32_t) sizeof(float) == 0 &&
+                   params[1] >= (int32_t) sizeof(float) && params[1] % (int32_t) sizeof(float) == 0 &&
+                   params[2] >= (int32_t) sizeof(float) && params[2] % (int32_t) sizeof(float) == 0 &&
+                   params[3] >= 0 && params[3] % (int32_t) sizeof(float) == 0;
+        }
         case GGML_OP_PAD:
             return op->src[0] != nullptr &&
                    op->src[0]->type == GGML_TYPE_F32 &&
                    op->type == GGML_TYPE_F32 &&
                    ggml_is_contiguous(op) &&
                    ggml_get_op_params_i32(op, 8) == 0 &&
-                   op->src[0]->nb[0] % sizeof(float) == 0 &&
-                   op->src[0]->nb[1] % sizeof(float) == 0 &&
-                   op->src[0]->nb[2] % sizeof(float) == 0 &&
-                   op->src[0]->nb[3] % sizeof(float) == 0;
-        case GGML_OP_LEAKY_RELU:
+                   ggml_sycl_strides_aligned(op->src[0]);
         case GGML_OP_TIMESTEP_EMBEDDING:
-            return true;
+            return op->src[0] &&
+                   op->src[0]->type == GGML_TYPE_F32 &&
+                   op->type == GGML_TYPE_F32 &&
+                   op->src[0]->nb[0] == sizeof(float) &&
+                   op->nb[0] == sizeof(float);
         case GGML_OP_RWKV_WKV6:
             return ggml_sycl_rwkv_wkv6_supported(op);
         case GGML_OP_RWKV_WKV7:
@@ -12534,36 +12960,159 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
         case GGML_OP_GATED_DELTA_NET:
             return ggml_sycl_gated_delta_net_supported(op);
         case GGML_OP_OPT_STEP_ADAMW:
-        case GGML_OP_OPT_STEP_SGD:
-            return true;
-        case GGML_OP_SSM_CONV:
-            return op->type == GGML_TYPE_F32 &&
+            return op->src[0] && op->src[1] && op->src[2] && op->src[3] && op->src[4] &&
                    op->src[0]->type == GGML_TYPE_F32 &&
-                   op->src[1]->type == GGML_TYPE_F32;
-        case GGML_OP_ROLL:
-            return op->type == GGML_TYPE_F32;
-        case GGML_OP_ARANGE:
-            return op->type == GGML_TYPE_F32;
-        case GGML_OP_SSM_SCAN:
-            if (op->src[3]->ne[0] == 1) {
-                // Mamba2
-                // (kernel only supports (d_state == 128 || d_state == 256) && d_head % WARP_SIZE == 0)
-                return (op->src[0]->ne[0] == 128 || op->src[0]->ne[0] == 256) && op->src[0]->ne[1] % WARP_SIZE == 0;
-            } else {
-                // TODO Mamba-1 not yet ported to SYCL
+                   op->src[1]->type == GGML_TYPE_F32 &&
+                   op->src[2]->type == GGML_TYPE_F32 &&
+                   op->src[3]->type == GGML_TYPE_F32 &&
+                   op->src[4]->type == GGML_TYPE_F32 &&
+                   ggml_is_contiguous(op->src[0]) &&
+                   ggml_is_contiguous(op->src[1]) &&
+                   ggml_is_contiguous(op->src[2]) &&
+                   ggml_is_contiguous(op->src[3]) &&
+                   ggml_is_contiguous(op->src[4]) &&
+                   ggml_are_same_shape(op->src[0], op->src[1]) &&
+                   ggml_are_same_shape(op->src[0], op->src[2]) &&
+                   ggml_are_same_shape(op->src[0], op->src[3]) &&
+                   ggml_nelements(op->src[4]) == 7;
+        case GGML_OP_OPT_STEP_SGD:
+            return op->src[0] && op->src[1] && op->src[2] &&
+                   op->src[0]->type == GGML_TYPE_F32 &&
+                   op->src[1]->type == GGML_TYPE_F32 &&
+                   op->src[2]->type == GGML_TYPE_F32 &&
+                   ggml_is_contiguous(op->src[0]) &&
+                   ggml_is_contiguous(op->src[1]) &&
+                   ggml_is_contiguous(op->src[2]) &&
+                   ggml_are_same_shape(op->src[0], op->src[1]) &&
+                   ggml_nelements(op->src[2]) == 2;
+        case GGML_OP_SSM_CONV: {
+            const ggml_tensor * src0 = op->src[0];
+            const ggml_tensor * src1 = op->src[1];
+            return src0 && src1 &&
+                   op->type == GGML_TYPE_F32 &&
+                   src0->type == GGML_TYPE_F32 &&
+                   src1->type == GGML_TYPE_F32 &&
+                   src0->ne[0] == src1->ne[0] - 1 + op->ne[1] &&
+                   src0->ne[1] == src1->ne[1] &&
+                   op->ne[0] == src0->ne[1] &&
+                   op->ne[2] == src0->ne[2] &&
+                   src0->nb[0] == sizeof(float) &&
+                   src0->nb[1] % sizeof(float) == 0 &&
+                   src0->nb[2] % sizeof(float) == 0 &&
+                   src1->nb[0] == sizeof(float) &&
+                   src1->nb[1] % sizeof(float) == 0 &&
+                   op->nb[0] == sizeof(float) &&
+                   op->nb[1] % sizeof(float) == 0 &&
+                   op->nb[2] % sizeof(float) == 0;
+        }
+        case GGML_OP_ROLL: {
+            const ggml_tensor * src0 = op->src[0];
+            if (!src0 || src0->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32 ||
+                src0->nb[0] != sizeof(float) || !ggml_is_contiguous(op) ||
+                !ggml_sycl_strides_aligned(src0) || ggml_nelements(op) > INT32_MAX) {
                 return false;
             }
+            const int64_t max_src_off =
+                (op->ne[0] - 1) +
+                (op->ne[1] - 1) * (int64_t) (src0->nb[1] / sizeof(float)) +
+                (op->ne[2] - 1) * (int64_t) (src0->nb[2] / sizeof(float)) +
+                (op->ne[3] - 1) * (int64_t) (src0->nb[3] / sizeof(float));
+            return max_src_off <= INT32_MAX;
+        }
+        case GGML_OP_ARANGE:
+            return op->type == GGML_TYPE_F32 &&
+                   ggml_is_contiguous(op) &&
+                   ggml_nelements(op) <= INT32_MAX;
+        case GGML_OP_SSM_SCAN: {
+            const ggml_tensor * src0 = op->src[0];
+            const ggml_tensor * src1 = op->src[1];
+            const ggml_tensor * src2 = op->src[2];
+            const ggml_tensor * src3 = op->src[3];
+            const ggml_tensor * src4 = op->src[4];
+            const ggml_tensor * src5 = op->src[5];
+            const ggml_tensor * src6 = op->src[6];
+            const int64_t k_ssm = ggml_get_op_params_i32(op, 0);
+            if (!src0 || !src1 || !src2 || !src3 || !src4 || !src5 || !src6 ||
+                src0->type != GGML_TYPE_F32 || src1->type != GGML_TYPE_F32 ||
+                src2->type != GGML_TYPE_F32 || src3->type != GGML_TYPE_F32 ||
+                src4->type != GGML_TYPE_F32 || src5->type != GGML_TYPE_F32 ||
+                src6->type != GGML_TYPE_I32 || op->type != GGML_TYPE_F32) {
+                return false;
+            }
+            const int64_t d_state  = src0->ne[0];
+            const int64_t head_dim = src0->ne[1];
+            const int64_t n_head   = src1->ne[1];
+            const int64_t n_group  = src4->ne[1];
+            const int64_t n_s      = src1->ne[3];
+            return (d_state == 128 || d_state == 256) &&
+                   head_dim % WARP_SIZE == 0 &&
+                   (n_head * head_dim) % (d_state / WARP_SIZE) == 0 &&
+                   n_group > 0 && n_head % n_group == 0 &&
+                   src3->ne[0] == 1 && k_ssm >= 1 &&
+                   ggml_is_contiguous(src0) && ggml_is_contiguous(op) &&
+                   src1->nb[0] == sizeof(float) && src1->nb[1] == src1->ne[0] * sizeof(float) &&
+                   src1->nb[2] % sizeof(float) == 0 && src1->nb[3] % sizeof(float) == 0 &&
+                   src2->nb[0] == sizeof(float) &&
+                   src2->nb[1] % sizeof(float) == 0 && src2->nb[2] % sizeof(float) == 0 &&
+                   src3->nb[1] == sizeof(float) &&
+                   src4->nb[0] == sizeof(float) && src4->nb[1] == src4->ne[0] * sizeof(float) &&
+                   src4->nb[2] % sizeof(float) == 0 && src4->nb[3] % sizeof(float) == 0 &&
+                   src5->nb[0] == sizeof(float) && src5->nb[1] == src5->ne[0] * sizeof(float) &&
+                   src5->nb[2] % sizeof(float) == 0 && src5->nb[3] % sizeof(float) == 0 &&
+                   src6->nb[0] == sizeof(int32_t) &&
+                   src0->nb[2] <= INT32_MAX && src0->nb[3] <= INT32_MAX &&
+                   src1->nb[2] <= INT32_MAX && src1->nb[3] <= INT32_MAX &&
+                   src2->nb[1] <= INT32_MAX && src2->nb[2] <= INT32_MAX &&
+                   src4->nb[2] <= INT32_MAX && src4->nb[3] <= INT32_MAX &&
+                   src5->nb[2] <= INT32_MAX && src5->nb[3] <= INT32_MAX &&
+                   ggml_nelements(src1) + k_ssm * d_state * head_dim * n_head * n_s == ggml_nelements(op);
+        }
         case GGML_OP_FILL:
-            return op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16;
+            return (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16) &&
+                   ggml_is_contiguous(op);
         case GGML_OP_CUMSUM:
-            return op->src[0]->type == GGML_TYPE_F32;
+            return op->src[0] &&
+                   op->src[0]->type == GGML_TYPE_F32 &&
+                   op->type == GGML_TYPE_F32 &&
+                   op->src[0]->nb[0] == sizeof(float) &&
+                   op->nb[0] == sizeof(float) &&
+                   ggml_sycl_strides_aligned(op->src[0]) &&
+                   ggml_sycl_strides_aligned(op);
         case GGML_OP_DIAG:
             return ggml_sycl_diag_supported(op);
         case GGML_OP_CROSS_ENTROPY_LOSS:
+            return op->src[0] && op->src[1] &&
+                   op->src[0]->type == GGML_TYPE_F32 &&
+                   op->src[1]->type == GGML_TYPE_F32 &&
+                   op->type == GGML_TYPE_F32 &&
+                   ggml_is_contiguous(op->src[0]) &&
+                   ggml_is_contiguous(op->src[1]) &&
+                   ggml_is_contiguous(op) &&
+                   ggml_are_same_shape(op->src[0], op->src[1]) &&
+                   ggml_is_scalar(op);
         case GGML_OP_CROSS_ENTROPY_LOSS_BACK:
-            return true;
+            return op->src[0] && op->src[1] && op->src[2] &&
+                   op->src[0]->type == GGML_TYPE_F32 &&
+                   op->src[1]->type == GGML_TYPE_F32 &&
+                   op->src[2]->type == GGML_TYPE_F32 &&
+                   op->type == GGML_TYPE_F32 &&
+                   ggml_is_scalar(op->src[0]) &&
+                   ggml_is_contiguous(op->src[0]) &&
+                   ggml_is_contiguous(op->src[1]) &&
+                   ggml_is_contiguous(op->src[2]) &&
+                   ggml_is_contiguous(op) &&
+                   ggml_are_same_shape(op->src[1], op->src[2]) &&
+                   ggml_are_same_shape(op->src[1], op);
         case GGML_OP_SOLVE_TRI:
-            return op->src[0]->ne[0] <= SYCL_SOLVE_TRI_MAX_N && op->src[1]->ne[0] <= SYCL_SOLVE_TRI_MAX_K;
+            return op->src[0] && op->src[1] &&
+                   op->src[0]->type == GGML_TYPE_F32 &&
+                   op->src[1]->type == GGML_TYPE_F32 &&
+                   op->type == GGML_TYPE_F32 &&
+                   ggml_is_contiguous(op->src[0]) &&
+                   ggml_is_contiguous(op->src[1]) &&
+                   ggml_is_contiguous(op) &&
+                   op->src[0]->ne[0] <= SYCL_SOLVE_TRI_MAX_N &&
+                   op->src[1]->ne[0] <= SYCL_SOLVE_TRI_MAX_K;
         case GGML_OP_FLASH_ATTN_EXT:
             // dense bias is not supported
             return (!ggml_flash_attn_ext_has_bias(op) || ggml_flash_attn_ext_bias_is_indexed(op)) && ggml_sycl_flash_attn_ext_supported(device, op);

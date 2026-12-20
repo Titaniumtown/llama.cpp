@@ -1163,8 +1163,7 @@ using mmid_sched_atomic = sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed
 
 bool ggml_sycl_build_mmid_schedule(const int32_t * ids_dev, size_t ids_token_stride, int64_t n_as, int64_t n_ids,
                                    int64_t n_tokens, int64_t n_tiles_max, mmid_row_mapping * row_mapping,
-                                   ggml_sycl_grouped_gemm_tile * tiles, uint32_t * expert_offsets,
-                                   dpct::queue_ptr stream) {
+                                   ggml_sycl_grouped_gemm_tile * tiles, dpct::queue_ptr stream) {
     if (n_as <= 0 || n_as > GGML_SYCL_MMID_SCHED_MAX_EXPERTS || n_ids <= 0 || n_tokens <= 0 || n_ids > INT32_MAX / n_tokens) {
         return false;
     }
@@ -1189,10 +1188,6 @@ bool ggml_sycl_build_mmid_schedule(const int32_t * ids_dev, size_t ids_token_str
 
                 for (int64_t e = tid; e < n_as; e += MMID_SCHED_WG) {
                     cnt[e] = 0;
-                }
-                // a dropped route must leave a row that names (0, 0) rather than stale memory
-                for (int64_t r = tid; r < n_routes; r += MMID_SCHED_WG) {
-                    row_mapping[r] = { 0, 0 };
                 }
                 sycl::group_barrier(grp);
 
@@ -1258,9 +1253,6 @@ bool ggml_sycl_build_mmid_schedule(const int32_t * ids_dev, size_t ids_token_str
                 for (int64_t t = n_tiles + tid; t < n_tiles_max; t += MMID_SCHED_WG) {
                     tiles[t] = { 0, 0, 0 };
                 }
-                for (int64_t e = tid; e <= n_as; e += MMID_SCHED_WG) {
-                    expert_offsets[e] = off[e];
-                }
             });
     });
     return true;
@@ -1283,9 +1275,8 @@ static bool fg_grouped_device_run(ggml_type src0_type, bool reordered, const voi
         const int Npad = (int) (max_tiles * S::BN);
         ggml_sycl_pool_alloc<mmid_row_mapping> rows(pool, total_rows);
         ggml_sycl_pool_alloc<ggml_sycl_grouped_gemm_tile> tiles(pool, max_tiles);
-        ggml_sycl_pool_alloc<uint32_t> offsets(pool, n_as + 1);
         if (!ggml_sycl_build_mmid_schedule(ids_dev, ids_token_stride, n_as, n_ids, n_tokens, max_tiles,
-                                           rows.get(), tiles.get(), offsets.get(), stream)) {
+                                           rows.get(), tiles.get(), stream)) {
             return false;
         }
         src1.map = rows.get();

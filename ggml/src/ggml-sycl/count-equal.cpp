@@ -30,17 +30,28 @@ static void count_equal(const T *__restrict__ x, const T *__restrict__ y,
         (int *)dst, nequal);
 }
 
-void ggml_sycl_count_equal(ggml_backend_sycl_context &ctx, ggml_tensor *dst) {
+bool ggml_sycl_count_equal_supported(const ggml_tensor * dst) {
+    if (dst == nullptr || dst->src[0] == nullptr || dst->src[1] == nullptr) {
+        return false;
+    }
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
+    const int64_t ne = ggml_nelements(src0);
+    return src0->type == GGML_TYPE_I32 &&
+           src1->type == GGML_TYPE_I32 &&
+           dst->type == GGML_TYPE_I64 &&
+           ggml_are_same_shape(src0, src1) &&
+           ggml_is_contiguous(src0) &&
+           ggml_is_contiguous(src1) &&
+           ggml_is_contiguous(dst) &&
+           ne > 0 &&
+           ne < (1 << 30);
+}
 
-    GGML_ASSERT(src0->type == src1->type);
-    GGML_ASSERT( dst->type == GGML_TYPE_I64);
-
-    GGML_ASSERT(ggml_are_same_shape(src0, src1));
-    GGML_ASSERT(ggml_is_contiguous(src0));
-    GGML_ASSERT(ggml_is_contiguous(src1));
-    GGML_ASSERT(ggml_is_contiguous(dst));
+void ggml_sycl_count_equal(ggml_backend_sycl_context &ctx, ggml_tensor *dst) {
+    GGML_ASSERT(ggml_sycl_count_equal_supported(dst));
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
 
     int64_t * dst_d  = (int64_t *) dst->data;
 
@@ -49,7 +60,6 @@ void ggml_sycl_count_equal(ggml_backend_sycl_context &ctx, ggml_tensor *dst) {
     const int nsm = ggml_sycl_info().devices[id].nsm;
 
     const int64_t ne = ggml_nelements(src0);
-    GGML_ASSERT(ne < (1 << 30) && "atomicAdd implementation only supports int");
     const int64_t dne =
         GGML_PAD((ne + 4 * nsm - 1) / (4 * nsm), SYCL_COUNT_EQUAL_CHUNK_SIZE);
 

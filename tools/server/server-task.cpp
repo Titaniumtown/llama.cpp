@@ -1812,6 +1812,15 @@ std::string server_task_result_metrics::to_metrics() {
     add_items("counter", counters);
     add_items("gauge",   gauges);
 
+    prometheus << "# HELP llamacpp:decode_tokens_by_slots_total Generation tokens produced, split by active slot concurrency (1 = solo, 2+ = shared)\n"
+               << "# TYPE llamacpp:decode_tokens_by_slots_total counter\n"
+               << "llamacpp:decode_tokens_by_slots_total{slots=\"1\"} "  << metrics.decode_by_slots[0].tokens << "\n"
+               << "llamacpp:decode_tokens_by_slots_total{slots=\"2+\"} " << metrics.decode_by_slots[1].tokens << "\n"
+               << "# HELP llamacpp:decode_seconds_by_slots_total Time spent generating tokens, split by active slot concurrency (1 = solo, 2+ = shared)\n"
+               << "# TYPE llamacpp:decode_seconds_by_slots_total counter\n"
+               << "llamacpp:decode_seconds_by_slots_total{slots=\"1\"} "  << metric_value_str(metrics.decode_by_slots[0].time_us / 1.e6) << "\n"
+               << "llamacpp:decode_seconds_by_slots_total{slots=\"2+\"} " << metric_value_str(metrics.decode_by_slots[1].time_us / 1.e6) << "\n";
+
     prometheus << "# HELP llamacpp:prompt_cache_disk_skips_total Disk prompt cache: Number of saves skipped by reason\n"
                << "# TYPE llamacpp:prompt_cache_disk_skips_total counter\n"
                << "llamacpp:prompt_cache_disk_skips_total{reason=\"lora\"} "       << cache_disk.n_skips_lora       << "\n"

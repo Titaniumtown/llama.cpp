@@ -11528,7 +11528,7 @@ static void ggml_backend_sycl_device_get_props(ggml_backend_dev_t dev, ggml_back
     props->type        = ggml_backend_sycl_device_get_type(dev);
     ggml_backend_sycl_device_get_memory(dev, &props->memory_free, &props->memory_total);
 
-    bool host_buffer = getenv("GGML_SYCL_NO_PINNED") == nullptr;
+    bool host_buffer = g_ggml_sycl_enable_host_pinned_mem != 0;
 #ifdef GGML_SYCL_NO_PEER_COPY
     bool events = false;
 #else

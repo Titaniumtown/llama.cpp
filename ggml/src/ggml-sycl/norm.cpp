@@ -1275,7 +1275,7 @@ void ggml_sycl_op_rms_norm_back(ggml_backend_sycl_context & ctx, ggml_tensor * d
 
     float eps = 1e-5f;
     std::memcpy(&eps, dst->op_params, sizeof(float));
-    if (!(eps > 0.0f) || !std::isfinite(eps)) eps = 1e-5f;
+    if (!ggml_sycl_f32_isfinite(eps) || !(eps > 0.0f)) eps = 1e-5f;
 
     const float * g_base  = static_cast<const float *>(dst->src[0]->data); // dz
     const float * x_base  = static_cast<const float *>(dst->src[1]->data); // x

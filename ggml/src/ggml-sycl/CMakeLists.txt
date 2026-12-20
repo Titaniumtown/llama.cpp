@@ -247,6 +247,25 @@ else()
 endif()
 target_compile_definitions(ggml-sycl PRIVATE GGML_SYCL_DNNL=${GGML_SYCL_DNNL})
 
+# NaN/Inf predicates use IEEE-754 bit patterns across headers; scope non-finite
+# arithmetic flags only to the TUs that compare or reduce +/-INFINITY directly.
+set(GGML_SYCL_NONFINITE_SOURCES
+    "${CMAKE_CURRENT_SOURCE_DIR}/fattn-sparse.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/topk-moe.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/top-k-mask.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/ggml-sycl.cpp"
+)
+check_cxx_compiler_flag("-fno-finite-math-only" GGML_SYCL_HAS_NO_FINITE_MATH_ONLY)
+if (GGML_SYCL_HAS_NO_FINITE_MATH_ONLY)
+    set_property(SOURCE ${GGML_SYCL_NONFINITE_SOURCES}
+        APPEND PROPERTY COMPILE_OPTIONS "-fno-finite-math-only")
+endif()
+check_cxx_compiler_flag("-fhonor-nans" GGML_SYCL_HAS_HONOR_NANS)
+if (GGML_SYCL_HAS_HONOR_NANS)
+    set_property(SOURCE ${GGML_SYCL_NONFINITE_SOURCES}
+        APPEND PROPERTY COMPILE_OPTIONS "-fhonor-nans")
+endif()
+
 if (GGML_SYCL_F16)
     add_compile_definitions(GGML_SYCL_F16)
 endif()

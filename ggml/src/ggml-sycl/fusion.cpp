@@ -1,6 +1,7 @@
 #include "fusion.hpp"
 #include "binbcast.hpp"
 #include "dmmv.hpp"
+#include "reorder.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -37,9 +38,7 @@ bool ggml_sycl_should_fuse_mul_mat_pair(const ggml_tensor * a, const ggml_tensor
     if (!ggml_is_contiguous(a) || !ggml_is_contiguous(b)) {
         return false;
     }
-    const auto * ea = (const ggml_tensor_extra_gpu *) wa->extra;
-    const auto * eb = (const ggml_tensor_extra_gpu *) wb->extra;
-    if (!ea || !eb || !ea->optimized_feature.reorder || !eb->optimized_feature.reorder) {
+    if (!ggml_sycl_tensor_is_reordered(wa) || !ggml_sycl_tensor_is_reordered(wb)) {
         return false;
     }
     if (ggml_sycl_info().device_count > 1) {
@@ -93,9 +92,7 @@ bool ggml_sycl_should_fuse_mul_mat_pair_grouped(const ggml_tensor * a, const ggm
     if (ggml_mul_mat_get_row_limit(a) > 0 || ggml_mul_mat_get_row_limit(b) > 0) {
         return false;
     }
-    const auto * ea = (const ggml_tensor_extra_gpu *) wa->extra;
-    const auto * eb = (const ggml_tensor_extra_gpu *) wb->extra;
-    if (!ea || !eb || !ea->optimized_feature.reorder || !eb->optimized_feature.reorder) {
+    if (!ggml_sycl_tensor_is_reordered(wa) || !ggml_sycl_tensor_is_reordered(wb)) {
         return false;
     }
     if (ggml_sycl_info().device_count > 1) {

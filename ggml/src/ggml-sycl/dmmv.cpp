@@ -3,6 +3,7 @@
 #include "dequantize.hpp"
 #include "presets.hpp"
 #include <type_traits>
+#include "reorder.hpp"
 
 #include <type_traits>
 
@@ -2381,6 +2382,7 @@ void ggml_sycl_op_dequantize_mul_mat_vec(
     const int64_t row_diff = row_high - row_low;
     GGML_ASSERT(ne00 <= INT32_MAX && row_diff <= INT32_MAX);
     GGML_ASSERT(src1->type == GGML_TYPE_F32);
+    const bool src0_reordered = ggml_sycl_tensor_is_reordered(dst->src[0]);
     // on some GPUs it is faster to convert src1 to half and to use half precision intrinsics
 #ifdef GGML_SYCL_F16
     ggml_sycl_pool_alloc<sycl::half> src1_dfloat_a(ctx.pool());
@@ -2388,9 +2390,7 @@ void ggml_sycl_op_dequantize_mul_mat_vec(
 
 #ifdef GGML_SYCL_DMMV_HAS_ESIMD
     // The ESIMD Q8_0 kernel reads F32 activations.
-    const bool q8_0_esimd = src0->type == GGML_TYPE_Q8_0 && g_ggml_sycl_enable_esimd &&
-                            ((ggml_tensor_extra_gpu *) dst->src[0]->extra) &&
-                            ((ggml_tensor_extra_gpu *) dst->src[0]->extra)->optimized_feature.reorder;
+    const bool q8_0_esimd = src0->type == GGML_TYPE_Q8_0 && g_ggml_sycl_enable_esimd && src0_reordered;
 #else
     const bool q8_0_esimd = false;
 #endif
@@ -2419,8 +2419,7 @@ void ggml_sycl_op_dequantize_mul_mat_vec(
             launch_dequantize_mul_mat_vec<QK1_0, QR1_0, dequantize_q1_0>(src0_dd_i, src1_dfloat, dst_dd_i, ne00, row_diff, stream);
             break;
         case GGML_TYPE_Q4_0:
-            if ((ggml_tensor_extra_gpu*)dst->src[0]->extra &&
-                ((ggml_tensor_extra_gpu*)dst->src[0]->extra)->optimized_feature.reorder) {
+            if (src0_reordered) {
                 launch_dequantize_mul_mat_vec_reorder<QK4_0, QR4_0, QK4_0/2, dequantize_q4_0_reorder>(src0_dd_i, src1_dfloat, dst_dd_i, ne00, row_diff, stream);
             } else {
                 launch_dequantize_mul_mat_vec<QK4_0, QR4_0, dequantize_q4_0>(src0_dd_i, src1_dfloat, dst_dd_i, ne00, row_diff, stream);
@@ -2436,8 +2435,7 @@ void ggml_sycl_op_dequantize_mul_mat_vec(
             launch_dequantize_mul_mat_vec<QK5_1, QR5_1, dequantize_q5_1>(src0_dd_i, src1_dfloat, dst_dd_i, ne00, row_diff, stream);
             break;
         case GGML_TYPE_Q8_0:
-            if ((ggml_tensor_extra_gpu *) dst->src[0]->extra &&
-                ((ggml_tensor_extra_gpu *) dst->src[0]->extra)->optimized_feature.reorder) {
+            if (src0_reordered) {
 #ifdef GGML_SYCL_DMMV_HAS_ESIMD
                 if (g_ggml_sycl_enable_esimd) {
                     dequantize_mul_mat_vec_q8_0_sycl_reorder_esimd(src0_dd_i, src1_ddf_i, dst_dd_i, ne00, row_diff, stream);
@@ -2451,8 +2449,7 @@ void ggml_sycl_op_dequantize_mul_mat_vec(
             }
             break;
         case GGML_TYPE_Q2_K:
-            if ((ggml_tensor_extra_gpu *) dst->src[0]->extra &&
-                ((ggml_tensor_extra_gpu *) dst->src[0]->extra)->optimized_feature.reorder) {
+            if (src0_reordered) {
 #ifdef GGML_SYCL_DMMV_HAS_ESIMD
                 if (g_ggml_sycl_enable_esimd) {
                     dequantize_mul_mat_vec_q2_K_sycl_reorder_esimd(src0_dd_i, src1_ddf_i, dst_dd_i, ne00, row_diff, stream);
@@ -2467,8 +2464,7 @@ void ggml_sycl_op_dequantize_mul_mat_vec(
             }
             break;
         case GGML_TYPE_Q3_K:
-            if ((ggml_tensor_extra_gpu *) dst->src[0]->extra &&
-                ((ggml_tensor_extra_gpu *) dst->src[0]->extra)->optimized_feature.reorder) {
+            if (src0_reordered) {
 #ifdef GGML_SYCL_DMMV_HAS_ESIMD
                 if (g_ggml_sycl_enable_esimd) {
                     dequantize_mul_mat_vec_q3_K_sycl_reorder_esimd(src0_dd_i, src1_ddf_i, dst_dd_i, ne00, row_diff, stream);
@@ -2483,8 +2479,7 @@ void ggml_sycl_op_dequantize_mul_mat_vec(
             }
             break;
         case GGML_TYPE_Q4_K:
-            if ((ggml_tensor_extra_gpu *) dst->src[0]->extra &&
-                ((ggml_tensor_extra_gpu *) dst->src[0]->extra)->optimized_feature.reorder) {
+            if (src0_reordered) {
 #ifdef GGML_SYCL_DMMV_HAS_ESIMD
                 if (g_ggml_sycl_enable_esimd) {
                     dequantize_mul_mat_vec_q4_K_sycl_reorder_esimd(src0_dd_i, src1_ddf_i, dst_dd_i, ne00, row_diff, stream);
@@ -2499,8 +2494,7 @@ void ggml_sycl_op_dequantize_mul_mat_vec(
             }
             break;
         case GGML_TYPE_Q5_K:
-            if ((ggml_tensor_extra_gpu *) dst->src[0]->extra &&
-                ((ggml_tensor_extra_gpu *) dst->src[0]->extra)->optimized_feature.reorder) {
+            if (src0_reordered) {
 #ifdef GGML_SYCL_DMMV_HAS_ESIMD
                 if (g_ggml_sycl_enable_esimd) {
                     dequantize_mul_mat_vec_q5_K_sycl_reorder_esimd(src0_dd_i, src1_ddf_i, dst_dd_i, ne00, row_diff, stream);
@@ -2515,8 +2509,7 @@ void ggml_sycl_op_dequantize_mul_mat_vec(
             }
             break;
         case GGML_TYPE_Q6_K:
-            if ((ggml_tensor_extra_gpu *) dst->src[0]->extra &&
-                ((ggml_tensor_extra_gpu *) dst->src[0]->extra)->optimized_feature.reorder) {
+            if (src0_reordered) {
 #ifdef GGML_SYCL_DMMV_HAS_ESIMD
                 if (g_ggml_sycl_enable_esimd) {
                     dequantize_mul_mat_vec_q6_K_sycl_reorder_esimd(src0_dd_i, src1_ddf_i, dst_dd_i, ne00, row_diff, stream);

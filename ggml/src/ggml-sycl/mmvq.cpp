@@ -4,6 +4,7 @@
 #include "ggml.h"
 #include "common.hpp"
 #include "element_wise.hpp"
+#include "reorder.hpp"
 #include "quants.hpp"
 #include "vecdotq.hpp"
 
@@ -4466,13 +4467,12 @@ static bool ggml_sycl_mul_mat_vec_q_xmx(const ggml_backend_sycl_context & ctx,
                                         int64_t                           src1_ncols,
                                         int64_t                           src1_padded_col_size,
                                         dpct::queue_ptr                   stream) {
-    const int    device = ctx.device;
-    const auto * extra  = static_cast<const ggml_tensor_extra_gpu *>(src0->extra);
+    const int device = ctx.device;
     if (ctx.mmvq_glu_epi_out != nullptr || ctx.mmvq_pair_other != nullptr || ctx.mmvq_dsa_out != nullptr) {
         return false;
     }
     if (ggml_mul_mat_get_row_limit(dst) > 0 || !ggml_sycl_xmx_enabled(device) ||
-        !ggml_sycl_xmx_supports_type(src0->type) || !extra || !extra->optimized_feature.reorder) {
+        !ggml_sycl_xmx_supports_type(src0->type) || !ggml_sycl_tensor_is_reordered(src0)) {
         return false;
     }
     if (src1_ncols < ggml_sycl_xmx_min_cols(src0->type) || src1_ncols > g_ggml_sycl_xmx_max_cols) {
@@ -4556,8 +4556,7 @@ static void mul_mat_vec_q_col_group(ggml_backend_sycl_context & ctx, const ggml_
     const size_t q8_1_ts = sizeof(block_q8_1);
     const size_t q8_1_bs = QK8_1;
 
-    const auto * src0_extra = static_cast<const ggml_tensor_extra_gpu *>(dst->src[0]->extra);
-    const bool   reordered  = src0_extra && src0_extra->optimized_feature.reorder;
+    const bool reordered = ggml_sycl_tensor_is_reordered(dst->src[0]);
 
     for (int i = 0; i < src1_ncols; i++) {
         const size_t src1_ddq_i_offset = i * src1_padded_col_size * q8_1_ts / q8_1_bs;
@@ -4577,8 +4576,7 @@ static void mul_mat_vec_q_col_group(ggml_backend_sycl_context & ctx, const ggml_
         };
         switch (src0->type) {
             case GGML_TYPE_Q4_0:
-                if ((ggml_tensor_extra_gpu *) dst->src[0]->extra &&
-                    ((ggml_tensor_extra_gpu *) dst->src[0]->extra)->optimized_feature.reorder) {
+                if (reordered) {
                     if (i == 0 && src1_ncols > 1 && src1_ncols <= 8) {
                         const int stride_col_y_bytes = src1_padded_col_size * q8_1_ts / q8_1_bs;
                         const int stride_col_dst     = (int) nrows_dst;
@@ -4644,8 +4642,7 @@ static void mul_mat_vec_q_col_group(ggml_backend_sycl_context & ctx, const ggml_
                 }
                 break;
             case GGML_TYPE_Q8_0:
-                if ((ggml_tensor_extra_gpu *) dst->src[0]->extra &&
-                    ((ggml_tensor_extra_gpu *) dst->src[0]->extra)->optimized_feature.reorder) {
+                if (reordered) {
                     if (i == 0 && src1_ncols > 1 && src1_ncols <= 8) {
                         const int stride_col_y_bytes = src1_padded_col_size * q8_1_ts / q8_1_bs;
                         const int stride_col_dst     = (int) nrows_dst;
@@ -4700,8 +4697,7 @@ static void mul_mat_vec_q_col_group(ggml_backend_sycl_context & ctx, const ggml_
                 }
                 break;
             case GGML_TYPE_Q2_K:
-                if ((ggml_tensor_extra_gpu *) dst->src[0]->extra &&
-                    ((ggml_tensor_extra_gpu *) dst->src[0]->extra)->optimized_feature.reorder) {
+                if (reordered) {
                     if (i == 0 && src1_ncols > 1 && src1_ncols <= 8) {
                         const int stride_col_y_bytes = src1_padded_col_size * q8_1_ts / q8_1_bs;
                         const int stride_col_dst     = (int) nrows_dst;
@@ -4728,8 +4724,7 @@ static void mul_mat_vec_q_col_group(ggml_backend_sycl_context & ctx, const ggml_
                 }
                 break;
             case GGML_TYPE_Q3_K:
-                if ((ggml_tensor_extra_gpu *) dst->src[0]->extra &&
-                    ((ggml_tensor_extra_gpu *) dst->src[0]->extra)->optimized_feature.reorder) {
+                if (reordered) {
                     if (i == 0 && src1_ncols > 1 && src1_ncols <= 8) {
                         const int stride_col_y_bytes = src1_padded_col_size * q8_1_ts / q8_1_bs;
                         const int stride_col_dst     = (int) nrows_dst;
@@ -4756,8 +4751,7 @@ static void mul_mat_vec_q_col_group(ggml_backend_sycl_context & ctx, const ggml_
                 }
                 break;
             case GGML_TYPE_Q4_K:
-                if ((ggml_tensor_extra_gpu *) dst->src[0]->extra &&
-                    ((ggml_tensor_extra_gpu *) dst->src[0]->extra)->optimized_feature.reorder) {
+                if (reordered) {
                     // 16 exists only on the plain switch below; the glu-epi twin stops at
                     // MMVQ_MAX_BATCH_SIZE, so a group wider than that must never reach it.
                     const int wide_ok_q4 = ctx.mmvq_glu_epi_out == nullptr
@@ -4844,8 +4838,7 @@ static void mul_mat_vec_q_col_group(ggml_backend_sycl_context & ctx, const ggml_
                 }
                 break;
             case GGML_TYPE_Q5_K:
-                if ((ggml_tensor_extra_gpu *) dst->src[0]->extra &&
-                    ((ggml_tensor_extra_gpu *) dst->src[0]->extra)->optimized_feature.reorder) {
+                if (reordered) {
                     // 16 exists only on the plain switch; the glu-epi twin stops at 8.
                     const int wide_ok_q5 = ctx.mmvq_glu_epi_out == nullptr
                                                ? ggml_sycl_mmvq_wide_batch_size() : MMVQ_MAX_BATCH_SIZE;
@@ -4908,8 +4901,7 @@ static void mul_mat_vec_q_col_group(ggml_backend_sycl_context & ctx, const ggml_
                 }
                 break;
             case GGML_TYPE_Q6_K:
-                if ((ggml_tensor_extra_gpu *) dst->src[0]->extra &&
-                    ((ggml_tensor_extra_gpu *) dst->src[0]->extra)->optimized_feature.reorder) {
+                if (reordered) {
                     const int wide_ok_q6 = ctx.mmvq_glu_epi_out == nullptr
                                                ? ggml_sycl_mmvq_wide_batch_size() : MMVQ_MAX_BATCH_SIZE;
                     if (i == 0 && src1_ncols > 1 && src1_ncols <= wide_ok_q6) {
@@ -4973,8 +4965,7 @@ static void mul_mat_vec_q_col_group(ggml_backend_sycl_context & ctx, const ggml_
                 }
                 break;
             case GGML_TYPE_IQ3_XXS:
-                if ((ggml_tensor_extra_gpu *) dst->src[0]->extra &&
-                    ((ggml_tensor_extra_gpu *) dst->src[0]->extra)->optimized_feature.reorder) {
+                if (reordered) {
                     if (i == 0 && src1_ncols > 1 && src1_ncols <= 8) {
                         const int stride_col_y_bytes = src1_padded_col_size * q8_1_ts / q8_1_bs;
                         const int stride_col_dst     = (int) nrows_dst;
@@ -4994,8 +4985,7 @@ static void mul_mat_vec_q_col_group(ggml_backend_sycl_context & ctx, const ggml_
                 }
                 break;
             case GGML_TYPE_IQ3_S:
-                if ((ggml_tensor_extra_gpu *) dst->src[0]->extra &&
-                    ((ggml_tensor_extra_gpu *) dst->src[0]->extra)->optimized_feature.reorder) {
+                if (reordered) {
                     if (i == 0 && src1_ncols > 1 && src1_ncols <= 8) {
                         const int stride_col_y_bytes = src1_padded_col_size * q8_1_ts / q8_1_bs;
                         const int stride_col_dst     = (int) nrows_dst;
@@ -5014,8 +5004,7 @@ static void mul_mat_vec_q_col_group(ggml_backend_sycl_context & ctx, const ggml_
                 }
                 break;
             case GGML_TYPE_IQ4_NL:
-                if ((ggml_tensor_extra_gpu *) dst->src[0]->extra &&
-                    ((ggml_tensor_extra_gpu *) dst->src[0]->extra)->optimized_feature.reorder) {
+                if (reordered) {
                     if (i == 0 && src1_ncols > 1 && src1_ncols <= 8) {
                         const int stride_col_y_bytes = src1_padded_col_size * q8_1_ts / q8_1_bs;
                         const int stride_col_dst     = (int) nrows_dst;
@@ -5034,8 +5023,7 @@ static void mul_mat_vec_q_col_group(ggml_backend_sycl_context & ctx, const ggml_
                 }
                 break;
             case GGML_TYPE_IQ4_XS:
-                if ((ggml_tensor_extra_gpu *) dst->src[0]->extra &&
-                    ((ggml_tensor_extra_gpu *) dst->src[0]->extra)->optimized_feature.reorder) {
+                if (reordered) {
                     // The reordered switch is instantiated up to the wide width, so a group
                     // wider than MMVQ_MAX_BATCH_SIZE is one launch and one weight read.
                     const int wide_ok_iq4 = ggml_sycl_mmvq_type_max_group_cols(src0->type);
@@ -5065,8 +5053,7 @@ static void mul_mat_vec_q_col_group(ggml_backend_sycl_context & ctx, const ggml_
                 }
                 break;
             case GGML_TYPE_MXFP4:
-                if ((ggml_tensor_extra_gpu *) dst->src[0]->extra &&
-                    ((ggml_tensor_extra_gpu *) dst->src[0]->extra)->optimized_feature.reorder) {
+                if (reordered) {
                     if (i == 0 && src1_ncols > 1 && src1_ncols <= 8) {
                         const int stride_col_y_bytes = src1_padded_col_size * q8_1_ts / q8_1_bs;
                         const int stride_col_dst     = (int) nrows_dst;
@@ -5155,8 +5142,7 @@ void ggml_sycl_op_mul_mat_vec_q(ggml_backend_sycl_context & ctx, const ggml_tens
     // A group's cost is dominated by reading the weight once, so take the widest
     // instantiated group first: the reordered Q4_K/Q5_K/Q6_K/IQ4_XS weights have a
     // wide kernel, everything else stops at MMVQ_MAX_BATCH_SIZE.
-    const ggml_tensor_extra_gpu * ex = (const ggml_tensor_extra_gpu *) dst->src[0]->extra;
-    const int64_t wide = (ex != nullptr && ex->optimized_feature.reorder)
+    const int64_t wide = ggml_sycl_tensor_is_reordered(dst->src[0])
                              ? ggml_sycl_mmvq_type_max_group_cols(src0->type)
                              : MMVQ_MAX_BATCH_SIZE;
 

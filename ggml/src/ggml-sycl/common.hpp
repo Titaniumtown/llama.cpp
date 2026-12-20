@@ -13,12 +13,14 @@
 #ifndef GGML_SYCL_COMMON_HPP
 #define GGML_SYCL_COMMON_HPP
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <fstream>
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -345,8 +347,18 @@ inline dpct::err0 ggml_sycl_set_device(const int device) try {
 
 //////////////////////
 struct optimize_feature {
-    bool reorder=false;
-    bool onednn_optimized_gemm=false;
+    std::atomic<bool> reorder{false};
+    bool onednn_optimized_gemm = false;
+
+    optimize_feature() = default;
+    optimize_feature(const optimize_feature & other)
+        : reorder(other.reorder.load(std::memory_order_relaxed)),
+          onednn_optimized_gemm(other.onednn_optimized_gemm) {}
+    optimize_feature & operator=(const optimize_feature & other) {
+        reorder.store(other.reorder.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        onednn_optimized_gemm = other.onednn_optimized_gemm;
+        return *this;
+    }
 };
 
 struct sycl_device_info {
@@ -494,7 +506,14 @@ struct ggml_tensor_extra_gpu {
                                        // tensors
   dpct::event_ptr events[GGML_SYCL_MAX_DEVICES]; // event per device for synchronizing multiple GPUs
   optimize_feature optimized_feature;
+  mutable std::mutex reorder_mutex;
 };
+
+extern std::atomic<uint64_t> g_ggml_sycl_reorder_epoch;
+
+static inline uint64_t ggml_sycl_current_reorder_epoch() {
+    return g_ggml_sycl_reorder_epoch.load(std::memory_order_acquire);
+}
 
 extern int g_ggml_sycl_use_level_zero_api;
 extern int g_ggml_sycl_vram_check;
@@ -536,9 +555,11 @@ struct ggml_sycl_graph {
     uint64_t uid             = 0;
     int64_t  last_used_time  = 0;
 
-    // result of check_graph_compatibility() and the uid it was made for
-    bool     compatible     = false;
-    uint64_t compatible_uid = 0;
+    // result of check_graph_compatibility() and the uid/reorder epoch it was made for
+    bool     compatible               = false;
+    uint64_t compatible_uid           = 0;
+    uint64_t compatible_reorder_epoch = 0;
+    uint64_t recorded_reorder_epoch   = 0;
 
     static constexpr size_t MATRIX_INFO_SLAB_SLOTS = 64;
 

@@ -1,6 +1,7 @@
 #include "convert.hpp"
 #include "dequantize.hpp"
 #include "presets.hpp"
+#include "reorder.hpp"
 
 template <int qk, int qr, dequantize_kernel_t dequantize_kernel, typename dst_t>
 static void dequantize_block(const void * __restrict__ vx, dst_t * __restrict__ y, const int64_t k,
@@ -1175,8 +1176,7 @@ void ggml_sycl_reordered_to_fp16_nc(ggml_type type, const void * vx, sycl::half 
     }
 }
 static bool is_reordered_src0(const ggml_tensor * dst) {
-    return dst->src[0]->extra &&
-           ((ggml_tensor_extra_gpu *) dst->src[0]->extra)->optimized_feature.reorder;
+    return ggml_sycl_tensor_is_reordered(dst->src[0]);
 }
 template <typename dst_t>
 static to_t_sycl_t<dst_t> ggml_get_dequant_sycl(ggml_type type, ggml_tensor * dst) {
@@ -1267,7 +1267,7 @@ static to_t_sycl_t<dst_t> ggml_get_dequant_sycl(ggml_type type, ggml_tensor * ds
         case GGML_TYPE_IQ3_S:
             // reordered layout: ggml_sycl_layout<block_iq3_s> (layout.hpp), the contract
             // dequantize_block_iq3_s_reorder_wide documents
-            if (dst->src[0]->extra && ((ggml_tensor_extra_gpu *) dst->src[0]->extra)->optimized_feature.reorder) {
+            if (is_reordered_src0(dst)) {
                 return dequantize_row_iq3_s_sycl_reorder;
             } else {
                 return dequantize_row_iq3_s_sycl;

@@ -513,71 +513,13 @@ static void fattn_gather_kv_rows(sycl::queue * stream,
 void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     ggml_sycl_set_device(ctx.device);
 
-    ggml_tensor * Q = dst->src[0];
-    ggml_tensor * K = dst->src[1];
-    ggml_tensor * V = dst->src[2];
-    if (K && Q && K->ne[0] != Q->ne[0] && Q->ne[0] > 0 && K->ne[0] % Q->ne[0] == 0) {
-        const int64_t d = Q->ne[0];
-        const int64_t n_heads = (K->ne[0] * K->ne[2]) / d;
-        K->ne[0] = d;
-        K->ne[2] = n_heads;
-    }
-    if (V && Q && V->ne[0] != Q->ne[0] && Q->ne[0] > 0 && V->ne[0] % Q->ne[0] == 0) {
-        const int64_t d = Q->ne[0];
-        const int64_t n_heads = (V->ne[0] * V->ne[2]) / d;
-        V->ne[0] = d;
-        V->ne[2] = n_heads;
-    }
-
     // sparse nodes are gathered down to n_kv_max rows and re-dispatched here
     if (ggml_sycl_flash_attn_ext_sparse(ctx, dst)) {
         return;
     }
 
-    // n_kv watchdog: log when n_kv differs from the last FA call with
-    // the same D — helps detect cache-truncation issues.
-    static int nkv_debug = ggml_sycl_get_env("GGML_SYCL_MKL_FA_DEBUG", 0);
-    if (nkv_debug == 1) {
-        const ggml_tensor * K_dbg = dst->src[1];
-        const ggml_tensor * V_dbg = dst->src[2];
-        static int64_t last_nkv_d256 = 0, last_nkv_d512 = 0;
-        static int fa_call_seq = 0;
-        fa_call_seq++;
-        int64_t cur_nkv = K_dbg->ne[1];
-        int Dk = (int)K_dbg->ne[0];
-        // Every enum value must be named here. NONE fell through to the "TILE"
-        // initialiser, so a declined dispatch was reported as a TILE one and this
-        // diagnostic could not answer the question it exists for: which path ran.
-        // A switch with no default also makes -Wswitch catch the next enum value
-        // added upstream, which an if-chain silently mislabels.
-        best_fattn_kernel k = ggml_sycl_get_best_fattn_kernel(ctx.device, dst);
-        const char * kname = "?";
-        switch (k) {
-            case BEST_FATTN_KERNEL_NONE:   kname = "NONE";   break;
-            case BEST_FATTN_KERNEL_VEC:    kname = "VEC";    break;
-            case BEST_FATTN_KERNEL_ONEDNN: kname = "ONEDNN"; break;
-            case BEST_FATTN_KERNEL_TILE:   kname = "TILE";   break;
-            case BEST_FATTN_KERNEL_MKL:    kname = "MKL";    break;
-            case BEST_FATTN_KERNEL_DPAS:   kname = "DPAS";   break;
-            case BEST_FATTN_KERNEL_DPAS_R: kname = "DPAS-R"; break;
-        }
-        int64_t delta = 0;
-        if (Dk == 256) {
-            delta = cur_nkv - last_nkv_d256;
-            last_nkv_d256 = cur_nkv;
-        } else if (Dk == 512) {
-            delta = cur_nkv - last_nkv_d512;
-            last_nkv_d512 = cur_nkv;
-        }
-        // n_q is Q->ne[1]: the quantity BEST_FATTN_KERNEL_ONEDNN is gated on, so the line
-        // has to carry it for the log to explain its own verdict.
-        GGML_LOG_INFO("[FA-DISP] #%d %s D=%d n_q=%lld n_kv=%lld delta=%lld "
-                "V_ne1=%lld\n",
-                fa_call_seq, kname, Dk,
-                (long long)dst->src[0]->ne[1],
-                (long long)cur_nkv, (long long)delta,
-                (long long)V_dbg->ne[1]);
-    }
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
 
     const best_fattn_kernel fk = ggml_sycl_get_best_fattn_kernel(ggml_sycl_get_device(), dst);
     if (dst->src[5] != nullptr && (fk == BEST_FATTN_KERNEL_ONEDNN || fk == BEST_FATTN_KERNEL_MKL)) {
@@ -666,51 +608,6 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst
             case BEST_FATTN_KERNEL_MKL:
                 ggml_sycl_flash_attn_ext_mkl(ctx, dst);
                 break;
-        }
-    }
-
-    // --- Output fingerprint (GGML_SYCL_MKL_FA_DIAG=1) ---
-    // Copy first 64 float output values to host for fingerprinting.
-    // Compare MKL vs TILE (GGML_SYCL_ENABLE_MKL_FA=0) to detect divergence.
-    // Only fingerprints the first 6 FA calls with n_kv >= 1024.
-    static int fa_diag = ggml_sycl_get_env("GGML_SYCL_MKL_FA_DIAG", 0);
-    static int fa_diag_count = 0;
-    if (fa_diag == 1 && fa_diag_count < 6) {
-        const ggml_tensor * K_diag = dst->src[1];
-        const ggml_tensor * V_diag = dst->src[2];
-        const ggml_tensor * Q_diag = dst->src[0];
-        dpct::queue_ptr q = ctx.stream();
-        if (K_diag->ne[1] >= 1024 && q->ext_oneapi_get_state() != sycl::ext::oneapi::experimental::queue_state::recording) {
-            fa_diag_count++;
-            float diag_buf[64];
-            q->memcpy(diag_buf, dst->data, 64 * sizeof(float));
-            q->wait();
-            const char * kname = "???";
-            best_fattn_kernel kb = ggml_sycl_get_best_fattn_kernel(ctx.device, dst);
-            if (kb == BEST_FATTN_KERNEL_ONEDNN) kname = "ONEDNN";
-            if (kb == BEST_FATTN_KERNEL_MKL) kname = "MKL";
-            if (kb == BEST_FATTN_KERNEL_TILE) kname = "TILE";
-            if (kb == BEST_FATTN_KERNEL_VEC) kname = "VEC";
-            if (kb == BEST_FATTN_KERNEL_DPAS) kname = "DPAS";
-            if (kb == BEST_FATTN_KERNEL_DPAS_R) kname = "DPAS-R";
-            GGML_LOG_INFO("[FA-DIAG] #%d %s D=%d n_kv=%lld n_q=%lld "
-                    "n_qh=%lld n_kvh=%lld K=%s V=%s "
-                    "nb1=%zu nb2=%zu first 64 floats:\n",
-                    fa_diag_count, kname,
-                    (int)K_diag->ne[0], (long long)K_diag->ne[1],
-                    (long long)Q_diag->ne[1],
-                    (long long)Q_diag->ne[2], (long long)K_diag->ne[2],
-                    ggml_type_name(K_diag->type),
-                    ggml_type_name(V_diag->type),
-                    K_diag->nb[1], K_diag->nb[2]);
-            for (int i = 0; i < 64; i += 8) {
-                GGML_LOG_INFO("  [%2d] %08x %08x %08x %08x %08x %08x %08x %08x\n",
-                        i,
-                        *(unsigned *)&diag_buf[i+0], *(unsigned *)&diag_buf[i+1],
-                        *(unsigned *)&diag_buf[i+2], *(unsigned *)&diag_buf[i+3],
-                        *(unsigned *)&diag_buf[i+4], *(unsigned *)&diag_buf[i+5],
-                        *(unsigned *)&diag_buf[i+6], *(unsigned *)&diag_buf[i+7]);
-            }
         }
     }
 

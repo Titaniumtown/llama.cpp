@@ -71,6 +71,7 @@
 #include "ggml-backend-impl.h"
 
 #include "ggml-sycl/backend.hpp"
+#include "ggml-sycl/bf16mm.hpp"
 #include "ggml-sycl/common.hpp"
 #include "ggml-sycl/cpy.hpp"
 #include "ggml-sycl/dmmv.hpp"
@@ -629,6 +630,7 @@ static void ggml_check_sycl() try {
         g_ggml_sycl_mmvq_wide = ggml_sycl_get_env("GGML_SYCL_MMVQ_WIDE", 1);
         g_ggml_sycl_mmvq_max_cols =
             std::max(-1, ggml_sycl_get_env("GGML_SYCL_MMVQ_MAX_COLS", GGML_SYCL_MMVQ_MAX_COLS_DEFAULT));
+        g_ggml_sycl_bf16mm = ggml_sycl_get_env("GGML_SYCL_BF16MM", 1);
         g_ggml_sycl_enable_xmx_esimd = ggml_sycl_get_env("GGML_SYCL_ENABLE_XMX_ESIMD", 1);
         g_ggml_sycl_xmx_max_cols = std::max(0, ggml_sycl_get_env("GGML_SYCL_XMX_MAX_COLS", GGML_SYCL_XMX_MAX_COLS_DEFAULT));
         g_ggml_sycl_xmx_glu_max_cols =
@@ -816,6 +818,7 @@ static void ggml_check_sycl() try {
 
         GGML_LOG_INFO("  GGML_SYCL_MMVQ_WIDE: %d\n", g_ggml_sycl_mmvq_wide);
         GGML_LOG_INFO("  GGML_SYCL_MMVQ_MAX_COLS: %d\n", g_ggml_sycl_mmvq_max_cols);
+        GGML_LOG_INFO("  GGML_SYCL_BF16MM: %d\n", g_ggml_sycl_bf16mm);
 
         GGML_LOG_INFO("  GGML_SYCL_ENABLE_XMX_ESIMD: %d\n", g_ggml_sycl_enable_xmx_esimd);
         GGML_LOG_INFO("  GGML_SYCL_XMX_MAX_COLS: %d\n", g_ggml_sycl_xmx_max_cols);
@@ -5523,6 +5526,24 @@ static void ggml_sycl_mul_mat_batched_sycl(ggml_backend_sycl_context & ctx, cons
 // A BF16 src0 batched in dims 2/3 (Qwen4's PLE runs a depthwise conv as a mat-vec per channel) otherwise
 // reaches the generic path, which issues one GEMM per dim-2 slice. Here dim 2 is one oneDNN matmul and
 // dim 3 a loop of them.
+static bool ggml_sycl_mul_mat_batched_bf16_native_ok(const ggml_tensor * src0, const ggml_tensor * src1,
+                                                     const ggml_tensor * dst) {
+#ifdef GGML_SYCL_HAS_BF16
+    if (g_ggml_sycl_bf16mm == 0 || src0->type != GGML_TYPE_BF16 || src0->ne[2] * src0->ne[3] <= 1 ||
+        dst->type != GGML_TYPE_F32 || (src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) ||
+        src1->ne[1] < 1 || src1->ne[1] > 8 || ggml_backend_buffer_is_sycl_split(src0->buffer) ||
+        !ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst)) {
+        return false;
+    }
+    return ggml_sycl_src1_prec_allows(dst, GGML_PREC_F32);
+#else
+    GGML_UNUSED(src0);
+    GGML_UNUSED(src1);
+    GGML_UNUSED(dst);
+    return false;
+#endif
+}
+
 static bool ggml_sycl_mul_mat_batched_bf16_ok(const ggml_tensor * src0, const ggml_tensor * src1,
                                               const ggml_tensor * dst) {
 #if GGML_SYCL_DNNL && defined(GGML_SYCL_HAS_BF16)
@@ -5548,6 +5569,13 @@ static bool ggml_sycl_mul_mat_batched_bf16_ok(const ggml_tensor * src0, const gg
 
 static void ggml_sycl_mul_mat_batched_bf16(ggml_backend_sycl_context & ctx, const ggml_tensor * src0,
                                            const ggml_tensor * src1, ggml_tensor * dst) try {
+    if (ggml_sycl_mul_mat_batched_bf16_native_ok(src0, src1, dst)) {
+        if (src1->type == GGML_TYPE_F32) {
+            ggml_sycl_elide_f32_check_read(ctx, src1->data, (size_t) ggml_nelements(src1) * sizeof(float), src1);
+        }
+        ggml_sycl_mul_mat_batched_bf16_vec(ctx, src0, src1, dst);
+        return;
+    }
 #if GGML_SYCL_DNNL && defined(GGML_SYCL_HAS_BF16)
     using bf16_t = sycl::ext::oneapi::bfloat16;
     GGML_TENSOR_BINARY_OP_LOCALS
@@ -7238,6 +7266,23 @@ char * ggml_sycl_q8_emit_for_next_matvec(ggml_backend_sycl_context & ctx,
                                          bool self_reading) {
     return q8_emit_for_next_matvec(ctx, dst, kx, self_reading, /*pad_rows=*/false);
 }
+
+static bool ggml_sycl_bf16mm_routes(const ggml_tensor * src0, const ggml_tensor * src1,
+                                    const ggml_tensor * dst) {
+#ifdef GGML_SYCL_HAS_BF16
+    if (g_ggml_sycl_bf16mm == 0 || src0->type != GGML_TYPE_BF16 || dst->type != GGML_TYPE_F32 ||
+        (src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) ||
+        src1->ne[1] < 1 || src1->ne[1] > 8 || !ggml_is_contiguous(src0)) {
+        return false;
+    }
+    return ggml_sycl_src1_prec_allows(dst, GGML_PREC_F32);
+#else
+    GGML_UNUSED(src0);
+    GGML_UNUSED(src1);
+    GGML_UNUSED(dst);
+    return false;
+#endif
+}
 // The GDN output projection hands its MTP columns to mul_mat in ne[2], not ne[1]:
 // src1='final_output' is ne=[6144, 1, 5, 1] where the attention block's identically
 // shaped attn_output gets ne=[6144, 5, 1, 1]. Every multi-column path keys off ne[1],
@@ -7269,6 +7314,7 @@ enum class ggml_sycl_mul_mat_route {
     VEC_NC,
     BATCHED_F16,
     BATCHED_BF16,
+    BF16_VEC,
     DMMV,
     MMVQ,
     MMQ,
@@ -7369,9 +7415,15 @@ static ggml_sycl_mul_mat_plan ggml_sycl_plan_mul_mat(ggml_backend_sycl_context &
         plan.route = ggml_sycl_mul_mat_route::VEC_NC;
     } else if (!split && src0->type == GGML_TYPE_F16 && !ggml_is_transposed(src0) && !ggml_is_transposed(src1) && src1->ne[2] * src1->ne[3] > 1 && src1_f16_ok) {
         plan.route = ggml_sycl_mul_mat_route::BATCHED_F16;
+    } else if (ggml_sycl_mul_mat_batched_bf16_native_ok(src0, src1, dst)) {
+        plan.route       = ggml_sycl_mul_mat_route::BATCHED_BF16;
+        plan.uses_onednn = false;
     } else if (ggml_sycl_mul_mat_batched_bf16_ok(src0, src1, dst)) {
         plan.route       = ggml_sycl_mul_mat_route::BATCHED_BF16;
         plan.uses_onednn = true;
+    } else if (!(g_ggml_sycl_prioritize_dmmv && use_dequantize_mul_mat_vec) && ggml_sycl_bf16mm_routes(src0, src1, dst)) {
+        plan.route       = ggml_sycl_mul_mat_route::BF16_VEC;
+        plan.uses_onednn = false;
     } else if (use_dequantize_mul_mat_vec) {
         plan.route        = ggml_sycl_mul_mat_route::DMMV;
         plan.reorder_algo = mul_mat_algo::DMMV;
@@ -7506,8 +7558,12 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
             ggml_sycl_mul_mat_batched_sycl(ctx, src0, src1, dst);
             break;
         case ggml_sycl_mul_mat_route::BATCHED_BF16:
-            log_mul_mat_route("batched_bf16");
+            log_mul_mat_route(plan.uses_onednn ? "batched_bf16" : "batched_bf16_vec");
             ggml_sycl_mul_mat_batched_bf16(ctx, src0, src1, dst);
+            break;
+        case ggml_sycl_mul_mat_route::BF16_VEC:
+            log_mul_mat_route("vec_bf16");
+            ggml_sycl_op_mul_mat<no_quantize_q8_1>(ctx, src0, src1, dst, ggml_sycl_op_mul_mat_vec_bf16);
             break;
         case ggml_sycl_mul_mat_route::DMMV:
             opt_for_reorder(&ctx, src0, src1, dst, mul_mat_algo::DMMV);

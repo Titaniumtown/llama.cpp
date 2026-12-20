@@ -43,6 +43,8 @@ static void init_quantized(ggml_tensor * t, uint32_t seed) {
     std::vector<uint8_t> q(ggml_nbytes(t));
     if (t->type == GGML_TYPE_F16) {
         ggml_fp32_to_fp16_row(src.data(), (ggml_fp16_t *) q.data(), ne0 * nrows);
+    } else if (t->type == GGML_TYPE_BF16) {
+        ggml_fp32_to_bf16_row(src.data(), (ggml_bf16_t *) q.data(), ne0 * nrows);
     } else if (ggml_is_quantized(t->type)) {
         ggml_quantize_chunk(t->type, src.data(), q.data(), 0, nrows, ne0, nullptr);
     } else {
@@ -372,6 +374,403 @@ static bool test_reused_key_shape_change(ggml_backend_t sycl, ggml_backend_t cpu
     return true;
 }
 
+static bool test_bf16_replay(ggml_backend_t sycl, ggml_backend_t cpu,
+                             int64_t m, int64_t n, int64_t k,
+                             ggml_type src1_type, bool misalign_w, const char * label) {
+    ggml_init_params params = {
+        /* .mem_size = */ ggml_tensor_overhead() * 16 + ggml_graph_overhead(),
+        /* .mem_base = */ nullptr,
+        /* .no_alloc = */ true,
+    };
+    ggml_context_ptr ctx(ggml_init(params));
+    ggml_context_ptr ctx_alt0(ggml_init(params));
+    ggml_context_ptr ctx_alt1(ggml_init(params));
+
+    ggml_tensor * w_store = misalign_w
+        ? ggml_new_tensor_1d(ctx.get(), GGML_TYPE_BF16, m * k + 1)
+        : ggml_new_tensor_2d(ctx.get(), GGML_TYPE_BF16, k, m);
+    ggml_tensor * w = misalign_w
+        ? ggml_view_2d(ctx.get(), w_store, k, m, (size_t) k * sizeof(uint16_t), sizeof(uint16_t))
+        : w_store;
+    ggml_tensor * x = ggml_new_tensor_2d(ctx.get(), src1_type, k, n);
+    ggml_tensor * out = ggml_mul_mat(ctx.get(), w, x);
+    ggml_tensor * x0 = ggml_new_tensor_2d(ctx_alt0.get(), src1_type, k, n);
+    ggml_tensor * x1 = ggml_new_tensor_2d(ctx_alt1.get(), src1_type, k, n);
+
+    if (!ggml_backend_dev_supports_op(ggml_backend_get_device(sycl), out)) {
+        return true;
+    }
+
+    ggml_cgraph * gf = ggml_new_graph(ctx.get());
+    ggml_build_forward_expand(gf, out);
+
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), sycl));
+    ggml_backend_buffer_ptr buf0(ggml_backend_alloc_ctx_tensors(ctx_alt0.get(), sycl));
+    ggml_backend_buffer_ptr buf1(ggml_backend_alloc_ctx_tensors(ctx_alt1.get(), sycl));
+    if (!buf || !buf0 || !buf1) {
+        return false;
+    }
+
+    init_quantized(w_store, 900);
+    init_quantized(x, 901);
+
+    struct ggml_backend_graph_copy copy = ggml_backend_graph_copy(cpu, gf);
+    if (!copy.buffer) {
+        return false;
+    }
+    ggml_tensor * cpu_out = ggml_graph_node(copy.graph, -1);
+    ggml_tensor * cpu_x = cpu_out->src[1];
+    void * const orig_x_data = x->data;
+
+    bool ok = true;
+    for (int iter = 0; iter < 8 && ok; ++iter) {
+        const bool use_alt1 = (iter >= 3 && iter <= 5);
+        ggml_tensor * active_x = use_alt1 ? x1 : x0;
+        const uint32_t seed = 920u + (uint32_t) iter;
+        init_quantized(active_x, seed);
+        init_quantized(cpu_x, seed);
+        x->data = active_x->data;
+
+        if (ggml_backend_graph_compute(sycl, gf) != GGML_STATUS_SUCCESS ||
+            ggml_backend_graph_compute(cpu, copy.graph) != GGML_STATUS_SUCCESS) {
+            ok = false;
+            break;
+        }
+        ok = check_outputs(label, iter, out, cpu_out, 5e-4);
+    }
+
+    x->data = orig_x_data;
+    ggml_backend_graph_copy_free(copy);
+    return ok;
+}
+
+static bool test_batched_bf16_replay(ggml_backend_t sycl, ggml_backend_t cpu,
+                                     int64_t m, int64_t n, int64_t k,
+                                     int64_t batches_a, int64_t batches_b,
+                                     ggml_type src1_type, bool misalign_w, const char * label) {
+    ggml_init_params params = {
+        /* .mem_size = */ ggml_tensor_overhead() * 16 + ggml_graph_overhead(),
+        /* .mem_base = */ nullptr,
+        /* .no_alloc = */ true,
+    };
+    ggml_context_ptr ctx(ggml_init(params));
+    ggml_context_ptr ctx_alt0(ggml_init(params));
+    ggml_context_ptr ctx_alt1(ggml_init(params));
+
+    ggml_tensor * w_store = misalign_w
+        ? ggml_new_tensor_1d(ctx.get(), GGML_TYPE_BF16, batches_a * m * k + 1)
+        : ggml_new_tensor_3d(ctx.get(), GGML_TYPE_BF16, k, m, batches_a);
+    ggml_tensor * w = misalign_w
+        ? ggml_view_3d(ctx.get(), w_store, k, m, batches_a,
+                       (size_t) k * sizeof(uint16_t),
+                       (size_t) m * k * sizeof(uint16_t),
+                       sizeof(uint16_t))
+        : w_store;
+    ggml_tensor * x = ggml_new_tensor_3d(ctx.get(), src1_type, k, n, batches_b);
+    ggml_tensor * out = ggml_mul_mat(ctx.get(), w, x);
+    ggml_tensor * x0 = ggml_new_tensor_3d(ctx_alt0.get(), src1_type, k, n, batches_b);
+    ggml_tensor * x1 = ggml_new_tensor_3d(ctx_alt1.get(), src1_type, k, n, batches_b);
+
+    if (!ggml_backend_dev_supports_op(ggml_backend_get_device(sycl), out)) {
+        return true;
+    }
+
+    ggml_cgraph * gf = ggml_new_graph(ctx.get());
+    ggml_build_forward_expand(gf, out);
+
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), sycl));
+    ggml_backend_buffer_ptr buf0(ggml_backend_alloc_ctx_tensors(ctx_alt0.get(), sycl));
+    ggml_backend_buffer_ptr buf1(ggml_backend_alloc_ctx_tensors(ctx_alt1.get(), sycl));
+    if (!buf || !buf0 || !buf1) {
+        return false;
+    }
+
+    init_quantized(w_store, 950);
+    init_quantized(x, 951);
+
+    struct ggml_backend_graph_copy copy = ggml_backend_graph_copy(cpu, gf);
+    if (!copy.buffer) {
+        return false;
+    }
+    ggml_tensor * cpu_out = ggml_graph_node(copy.graph, -1);
+    ggml_tensor * cpu_x = cpu_out->src[1];
+    void * const orig_x_data = x->data;
+
+    bool ok = true;
+    for (int iter = 0; iter < 8 && ok; ++iter) {
+        const bool use_alt1 = (iter >= 3 && iter <= 5);
+        ggml_tensor * active_x = use_alt1 ? x1 : x0;
+        const uint32_t seed = 960u + (uint32_t) iter;
+        init_quantized(active_x, seed);
+        init_quantized(cpu_x, seed);
+        x->data = active_x->data;
+
+        if (ggml_backend_graph_compute(sycl, gf) != GGML_STATUS_SUCCESS ||
+            ggml_backend_graph_compute(cpu, copy.graph) != GGML_STATUS_SUCCESS) {
+            ok = false;
+            break;
+        }
+        ok = check_outputs(label, iter, out, cpu_out, 5e-4);
+    }
+
+    x->data = orig_x_data;
+    ggml_backend_graph_copy_free(copy);
+    return ok;
+}
+
+static bool test_bf16_row_limit_replay(ggml_backend_t sycl, ggml_backend_t cpu,
+                                       int64_t m, int64_t n, int64_t k,
+                                       int64_t batches, int32_t limit, const char * label) {
+    ggml_init_params params = {
+        /* .mem_size = */ ggml_tensor_overhead() * 16 + ggml_graph_overhead(),
+        /* .mem_base = */ nullptr,
+        /* .no_alloc = */ true,
+    };
+    ggml_context_ptr ctx(ggml_init(params));
+    ggml_context_ptr ctx_alt0(ggml_init(params));
+    ggml_context_ptr ctx_alt1(ggml_init(params));
+
+    ggml_tensor * w = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_BF16, k, m, batches);
+    ggml_tensor * x = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, k, n, batches);
+    ggml_tensor * out = ggml_mul_mat(ctx.get(), w, x);
+    ggml_mul_mat_set_row_limit(out, limit);
+    ggml_tensor * x0 = ggml_new_tensor_3d(ctx_alt0.get(), GGML_TYPE_F32, k, n, batches);
+    ggml_tensor * x1 = ggml_new_tensor_3d(ctx_alt1.get(), GGML_TYPE_F32, k, n, batches);
+
+    if (!ggml_backend_dev_supports_op(ggml_backend_get_device(sycl), out)) {
+        return true;
+    }
+
+    ggml_cgraph * gf = ggml_new_graph(ctx.get());
+    ggml_build_forward_expand(gf, out);
+
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), sycl));
+    ggml_backend_buffer_ptr buf0(ggml_backend_alloc_ctx_tensors(ctx_alt0.get(), sycl));
+    ggml_backend_buffer_ptr buf1(ggml_backend_alloc_ctx_tensors(ctx_alt1.get(), sycl));
+    if (!buf || !buf0 || !buf1) {
+        return false;
+    }
+
+    init_quantized(w, 970);
+    init_quantized(x, 971);
+
+    struct ggml_backend_graph_copy copy = ggml_backend_graph_copy(cpu, gf);
+    if (!copy.buffer) {
+        return false;
+    }
+    ggml_tensor * cpu_out = ggml_graph_node(copy.graph, -1);
+    ggml_tensor * cpu_x = cpu_out->src[1];
+    void * const orig_x_data = x->data;
+
+    bool ok = true;
+    const size_t total = ggml_nelements(out);
+    const int64_t ncols_total = n * batches;
+    std::vector<float> v_sycl(total), v_cpu(total);
+
+    for (int iter = 0; iter < 8 && ok; ++iter) {
+        const bool use_alt1 = (iter >= 3 && iter <= 5);
+        ggml_tensor * active_x = use_alt1 ? x1 : x0;
+        const uint32_t seed = 980u + (uint32_t) iter;
+        init_quantized(active_x, seed);
+        init_quantized(cpu_x, seed);
+        x->data = active_x->data;
+
+        if (ggml_backend_graph_compute(sycl, gf) != GGML_STATUS_SUCCESS ||
+            ggml_backend_graph_compute(cpu, copy.graph) != GGML_STATUS_SUCCESS) {
+            ok = false;
+            break;
+        }
+
+        ggml_backend_tensor_get(out, v_sycl.data(), 0, total * sizeof(float));
+        ggml_backend_tensor_get(cpu_out, v_cpu.data(), 0, total * sizeof(float));
+
+        double mse = 0.0;
+        double norm = 0.0;
+        for (int64_t c = 0; c < ncols_total && ok; ++c) {
+            const int64_t base = c * m;
+            for (int64_t r = 0; r < limit; ++r) {
+                const float a = v_sycl[base + r];
+                const float b = v_cpu[base + r];
+                if (!std::isfinite(a) || !std::isfinite(b)) {
+                    fprintf(stderr, "FAIL %s iter=%d: non-finite live row (%lld, %lld)\n",
+                            label, iter, (long long) c, (long long) r);
+                    ok = false;
+                    break;
+                }
+                const double d = (double) a - (double) b;
+                mse += d * d;
+                norm += (double) b * (double) b;
+            }
+            for (int64_t r = limit; r < m && ok; ++r) {
+                const float a = v_sycl[base + r];
+                if (!(std::isinf(a) && a < 0.0f)) {
+                    fprintf(stderr, "FAIL %s iter=%d: tail row (%lld, %lld)=%.6g expected -inf\n",
+                            label, iter, (long long) c, (long long) r, a);
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if (ok) {
+            const double err = norm > 0.0 ? mse / norm : mse;
+            if (!std::isfinite(err) || err > 5e-4) {
+                fprintf(stderr, "FAIL %s iter=%d: NMSE=%.9f > 5e-4\n", label, iter, err);
+                ok = false;
+            }
+        }
+    }
+
+    x->data = orig_x_data;
+    ggml_backend_graph_copy_free(copy);
+    return ok;
+}
+
+// after a pointer change the backend runs this many calls eagerly, then records and replays
+static int graph_record_threshold() {
+    const char * s = std::getenv("GGML_SYCL_GRAPH_RECORD_THRESHOLD");
+    const int    t = s != nullptr ? std::atoi(s) : 8;
+    return t < 1 ? 1 : t;
+}
+
+// src1 alternates between an aligned and a misaligned buffer, which moves the BF16 kernels between
+// their vec16 and strided summation orders. At each address the first call is eager and the last two
+// record and replay; the replayed output must equal that address's eager output bit for bit.
+static bool test_bf16_eager_replay_bitwise(ggml_backend_t sycl, ggml_backend_t cpu,
+                                           int64_t m, int64_t n, int64_t k,
+                                           int64_t batches_a, int64_t batches_b,
+                                           ggml_type src1_type, int32_t row_limit,
+                                           const char * label) {
+    ggml_init_params params = {
+        /* .mem_size = */ ggml_tensor_overhead() * 16 + ggml_graph_overhead(),
+        /* .mem_base = */ nullptr,
+        /* .no_alloc = */ true,
+    };
+    ggml_context_ptr ctx(ggml_init(params));
+    ggml_context_ptr ctx_alt0(ggml_init(params));
+    ggml_context_ptr ctx_alt1(ggml_init(params));
+
+    ggml_tensor * w   = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_BF16, k, m, batches_a);
+    ggml_tensor * x   = ggml_new_tensor_3d(ctx.get(), src1_type, k, n, batches_b);
+    ggml_tensor * out = ggml_mul_mat(ctx.get(), w, x);
+    if (row_limit > 0) {
+        ggml_mul_mat_set_row_limit(out, row_limit);
+    }
+    ggml_tensor * x0  = ggml_new_tensor_3d(ctx_alt0.get(), src1_type, k, n, batches_b);
+    ggml_tensor * x1_store = ggml_new_tensor_1d(ctx_alt1.get(), src1_type, k * n * batches_b + 1);
+    ggml_tensor * x1  = ggml_view_3d(ctx_alt1.get(), x1_store, k, n, batches_b, x->nb[1], x->nb[2],
+                                     ggml_type_size(src1_type));
+
+    if (!ggml_backend_dev_supports_op(ggml_backend_get_device(sycl), out)) {
+        return true;
+    }
+
+    ggml_cgraph * gf = ggml_new_graph(ctx.get());
+    ggml_build_forward_expand(gf, out);
+
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), sycl));
+    ggml_backend_buffer_ptr buf0(ggml_backend_alloc_ctx_tensors(ctx_alt0.get(), sycl));
+    ggml_backend_buffer_ptr buf1(ggml_backend_alloc_ctx_tensors(ctx_alt1.get(), sycl));
+    if (!buf || !buf0 || !buf1) {
+        return false;
+    }
+    if (((uintptr_t) x0->data & 15) != 0 || ((uintptr_t) x1->data & 15) == 0) {
+        fprintf(stderr, "FAIL %s: expected an aligned and a misaligned src1\n", label);
+        return false;
+    }
+
+    init_quantized(w, 1000);
+    init_quantized(x, 1001);
+
+    struct ggml_backend_graph_copy copy = ggml_backend_graph_copy(cpu, gf);
+    if (!copy.buffer) {
+        return false;
+    }
+    ggml_tensor * cpu_out = ggml_graph_node(copy.graph, -1);
+    ggml_tensor * cpu_x   = cpu_out->src[1];
+    void * const  orig_x_data = x->data;
+
+    const int    calls = graph_record_threshold() + 2;
+    const size_t total = ggml_nelements(out);
+    std::vector<float> poison(total, -12345.0f), eager(total), got(total), v_cpu(total);
+
+    bool ok = true;
+    for (int round = 0; round < 6 && ok; ++round) {
+        ggml_tensor *  active = (round % 2 == 0) ? x0 : x1;
+        const uint32_t seed   = 1010u + (uint32_t) round;
+        init_quantized(active, seed);
+        init_quantized(cpu_x, seed);
+        x->data = active->data;
+
+        for (int call = 0; call < calls && ok; ++call) {
+            ggml_backend_tensor_set(out, poison.data(), 0, total * sizeof(float));
+            if (ggml_backend_graph_compute(sycl, gf) != GGML_STATUS_SUCCESS) {
+                ok = false;
+                break;
+            }
+            std::vector<float> & dst = call == 0 ? eager : got;
+            ggml_backend_tensor_get(out, dst.data(), 0, total * sizeof(float));
+            if (call > 0 && std::memcmp(eager.data(), got.data(), total * sizeof(float)) != 0) {
+                size_t diff = 0, first = total;
+                for (size_t i = 0; i < total; ++i) {
+                    if (std::memcmp(&eager[i], &got[i], sizeof(float)) != 0) {
+                        first = first == total ? i : first;
+                        ++diff;
+                    }
+                }
+                fprintf(stderr, "FAIL %s round=%d call=%d: %zu of %zu values differ from eager, first [%zu] %.9g vs %.9g\n",
+                        label, round, call, diff, total, first, eager[first], got[first]);
+                ok = false;
+            }
+        }
+        if (ok) {
+            if (ggml_backend_graph_compute(cpu, copy.graph) != GGML_STATUS_SUCCESS) {
+                ok = false;
+            } else if (row_limit <= 0) {
+                ok = check_outputs(label, round, out, cpu_out, 5e-4);
+            } else {
+                ggml_backend_tensor_get(cpu_out, v_cpu.data(), 0, total * sizeof(float));
+                double mse = 0.0, norm = 0.0;
+                const int64_t ncols_total = n * batches_b;
+                for (int64_t c = 0; c < ncols_total && ok; ++c) {
+                    const int64_t base = c * m;
+                    for (int64_t r = 0; r < row_limit; ++r) {
+                        const float a = got[base + r];
+                        const float b = v_cpu[base + r];
+                        if (!std::isfinite(a) || !std::isfinite(b)) {
+                            fprintf(stderr, "FAIL %s round=%d: non-finite live row (%lld, %lld)\n",
+                                    label, round, (long long) c, (long long) r);
+                            ok = false;
+                            break;
+                        }
+                        const double d = (double) a - (double) b;
+                        mse += d * d;
+                        norm += (double) b * (double) b;
+                    }
+                    for (int64_t r = row_limit; r < m && ok; ++r) {
+                        if (!(std::isinf(got[base + r]) && got[base + r] < 0.0f)) {
+                            fprintf(stderr, "FAIL %s round=%d: tail row (%lld, %lld)=%.6g expected -inf\n",
+                                    label, round, (long long) c, (long long) r, got[base + r]);
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if (ok) {
+                    const double err = norm > 0.0 ? mse / norm : mse;
+                    if (!std::isfinite(err) || err > 5e-4) {
+                        fprintf(stderr, "FAIL %s round=%d: NMSE=%.9f > 5e-4\n", label, round, err);
+                        ok = false;
+                    }
+                }
+            }
+        }
+    }
+
+    x->data = orig_x_data;
+    ggml_backend_graph_copy_free(copy);
+    return ok;
+}
+
 int main() {
     set_env_if_unset("GGML_SYCL_ENABLE_GRAPH", "1");
     set_env_if_unset("GGML_SYCL_GRAPH_RECORD_THRESHOLD", "1");
@@ -412,6 +811,28 @@ int main() {
     ok = test_moe_replay(sycl.get(), cpu.get(), 4, "moe_mmvq_replay") && ok;
     ok = test_moe_replay(sycl.get(), cpu.get(), 16, "moe_sched_replay") && ok;
     ok = test_reused_key_shape_change(sycl.get(), cpu.get()) && ok;
+    ok = test_bf16_replay(sycl.get(), cpu.get(), 256, 3, 512, GGML_TYPE_F32, false, "bf16_sg_replay") && ok;
+    ok = test_bf16_replay(sycl.get(), cpu.get(), 64, 6, 2048, GGML_TYPE_F32, false, "bf16_wg_replay") && ok;
+    ok = test_bf16_replay(sycl.get(), cpu.get(), 256, 3, 512, GGML_TYPE_BF16, false, "bf16_src1_bf16_sg_replay") && ok;
+    ok = test_bf16_replay(sycl.get(), cpu.get(), 64, 6, 2048, GGML_TYPE_BF16, false, "bf16_src1_bf16_wg_replay") && ok;
+    ok = test_bf16_replay(sycl.get(), cpu.get(), 256, 3, 517, GGML_TYPE_F32, false, "bf16_odd_k_replay") && ok;
+    ok = test_bf16_replay(sycl.get(), cpu.get(), 256, 3, 512, GGML_TYPE_F32, true, "bf16_misalign_replay") && ok;
+    ok = test_batched_bf16_replay(sycl.get(), cpu.get(), 1, 3, 4, 256, 256, GGML_TYPE_F32, false, "bf16_batched_small_k_replay") && ok;
+    ok = test_batched_bf16_replay(sycl.get(), cpu.get(), 8, 3, 33, 4, 4, GGML_TYPE_F32, false, "bf16_batched_odd_sg_replay") && ok;
+    ok = test_batched_bf16_replay(sycl.get(), cpu.get(), 8, 3, 32, 4, 4, GGML_TYPE_F32, true, "bf16_batched_misalign_sg_replay") && ok;
+    ok = test_batched_bf16_replay(sycl.get(), cpu.get(), 8, 3, 32, 2, 6, GGML_TYPE_BF16, false, "bf16_batched_bcast_bf16_replay") && ok;
+    ok = test_bf16_row_limit_replay(sycl.get(), cpu.get(), 1024, 3, 512, 1, 300, "bf16_row_limit_sg_replay") && ok;
+    ok = test_bf16_row_limit_replay(sycl.get(), cpu.get(), 256, 6, 2048, 1, 120, "bf16_row_limit_wg_replay") && ok;
+    ok = test_bf16_row_limit_replay(sycl.get(), cpu.get(), 64, 3, 32, 4, 20, "bf16_row_limit_batched_sg_replay") && ok;
+    ok = test_bf16_row_limit_replay(sycl.get(), cpu.get(), 64, 3, 4, 4, 20, "bf16_row_limit_batched_small_k_replay") && ok;
+    ok = test_bf16_eager_replay_bitwise(sycl.get(), cpu.get(), 512, 1, 1024, 1, 1, GGML_TYPE_F32, 0, "bf16_bitwise_n1") && ok;
+    ok = test_bf16_eager_replay_bitwise(sycl.get(), cpu.get(), 256, 3, 512, 1, 1, GGML_TYPE_F32, 0, "bf16_bitwise_sg") && ok;
+    ok = test_bf16_eager_replay_bitwise(sycl.get(), cpu.get(), 64, 6, 2048, 1, 1, GGML_TYPE_F32, 0, "bf16_bitwise_wg") && ok;
+    ok = test_bf16_eager_replay_bitwise(sycl.get(), cpu.get(), 256, 3, 512, 1, 1, GGML_TYPE_BF16, 0, "bf16_bitwise_src1_bf16") && ok;
+    ok = test_bf16_eager_replay_bitwise(sycl.get(), cpu.get(), 8, 3, 64, 4, 4, GGML_TYPE_F32, 0, "bf16_bitwise_batched") && ok;
+    ok = test_bf16_eager_replay_bitwise(sycl.get(), cpu.get(), 8, 3, 64, 2, 6, GGML_TYPE_BF16, 0, "bf16_bitwise_batched_bcast") && ok;
+    ok = test_bf16_eager_replay_bitwise(sycl.get(), cpu.get(), 256, 6, 2048, 1, 1, GGML_TYPE_F32, 120, "bf16_bitwise_row_limit_wg") && ok;
+    ok = test_bf16_eager_replay_bitwise(sycl.get(), cpu.get(), 64, 3, 32, 4, 4, GGML_TYPE_F32, 20, "bf16_bitwise_row_limit_batched") && ok;
 
     if (ok) {
         printf("test-sycl-graph: all replay checks passed\n");

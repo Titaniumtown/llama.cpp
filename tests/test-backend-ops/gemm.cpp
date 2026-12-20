@@ -224,24 +224,33 @@ struct test_mul_mat_row_limit : public test_case {
     // lives in gemm.cpp, also when its output op belongs to another group
     test_group group(ggml_tensor *) override { return TEST_GROUP_GEMM; }
 
-    const ggml_type type;
-    const int64_t   m;
-    const int64_t   n;
-    const int64_t   k;
-    const int64_t   limit;
+    const ggml_type              type;
+    const int64_t                m;
+    const int64_t                n;
+    const int64_t                k;
+    const int64_t                limit;
+    const std::array<int64_t, 2> bs;
 
-    std::string vars() override { return VARS_TO_STR5(type, m, n, k, limit); }
+    std::string vars() override {
+        std::string s = VARS_TO_STR5(type, m, n, k, limit);
+        if (bs[0] != 1 || bs[1] != 1) {
+            s += "," + VAR_TO_STR(bs);
+        }
+        return s;
+    }
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
         return "MUL_MAT_ROW_LIMIT";
     }
 
-    test_mul_mat_row_limit(ggml_type type, int64_t m, int64_t n, int64_t k, int64_t limit) :
+    test_mul_mat_row_limit(ggml_type type, int64_t m, int64_t n, int64_t k, int64_t limit,
+                           std::array<int64_t, 2> bs = {1, 1}) :
         type(type),
         m(m),
         n(n),
         k(k),
-        limit(limit) {}
+        limit(limit),
+        bs(bs) {}
 
     double max_nmse_err() override { return 5e-4; }
 
@@ -250,13 +259,14 @@ struct test_mul_mat_row_limit : public test_case {
     // the limited rows of the weight, the activations and the output
     size_t op_size(ggml_tensor * t) override {
         GGML_UNUSED(t);
-        return limit * ggml_row_size(type, k) + n * k * sizeof(float) + n * m * sizeof(float);
+        const int64_t n_batches = bs[0] * bs[1];
+        return n_batches * (limit * ggml_row_size(type, k) + n * k * sizeof(float) + n * m * sizeof(float));
     }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * w = ggml_new_tensor_2d(ctx, type, k, m);
+        ggml_tensor * w = ggml_new_tensor_4d(ctx, type, k, m, bs[0], bs[1]);
         ggml_set_name(w, "w");
-        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_tensor * x = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, k, n, bs[0], bs[1]);
         ggml_set_name(x, "x");
         ggml_tensor * mm = ggml_mul_mat(ctx, w, x);
         ggml_mul_mat_set_row_limit(mm, (int32_t) limit);
@@ -264,7 +274,7 @@ struct test_mul_mat_row_limit : public test_case {
         if (mode == MODE_PERF) {
             return mm;
         }
-        ggml_tensor * out = ggml_cont(ctx, ggml_view_2d(ctx, mm, limit, n, mm->nb[1], 0));
+        ggml_tensor * out = ggml_cont(ctx, ggml_view_4d(ctx, mm, limit, n, bs[0], bs[1], mm->nb[1], mm->nb[2], mm->nb[3], 0));
         ggml_set_name(out, "out");
         return out;
     }
@@ -708,28 +718,34 @@ struct test_mul_mat_gemm_max : public test_mul_mat {
 // test_mul_mat's k_v views src0 too, which keeps a backend off its paths that need a contiguous src0
 struct test_mul_mat_strided_b : public test_case {
     const ggml_type type_a;
+    const ggml_type type_b;
     const int64_t m;
     const int64_t n;
     const int64_t k;
     const int64_t k_v; // row length of src1 in memory, k_v > k
 
     std::string vars() override {
-        return VARS_TO_STR5(type_a, m, n, k, k_v);
+        std::string s = VARS_TO_STR5(type_a, m, n, k, k_v);
+        if (type_b != GGML_TYPE_F32) {
+            s += "," + VAR_TO_STR(type_b);
+        }
+        return s;
     }
 
     double max_nmse_err() override {
         return 5e-4;
     }
 
-    test_mul_mat_strided_b(ggml_type type_a = GGML_TYPE_Q4_0, int64_t m = 64, int64_t n = 4, int64_t k = 256, int64_t k_v = 512)
-        : type_a(type_a), m(m), n(n), k(k), k_v(k_v) {}
+    test_mul_mat_strided_b(ggml_type type_a = GGML_TYPE_Q4_0, int64_t m = 64, int64_t n = 4, int64_t k = 256, int64_t k_v = 512,
+                           ggml_type type_b = GGML_TYPE_F32)
+        : type_a(type_a), type_b(type_b), m(m), n(n), k(k), k_v(k_v) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         GGML_ASSERT(k_v > k);
         ggml_tensor * a = ggml_new_tensor_2d(ctx, type_a, k, m);
         ggml_set_name(a, "a");
 
-        ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k_v, n);
+        ggml_tensor * b = ggml_new_tensor_2d(ctx, type_b, k_v, n);
         b = ggml_view_2d(ctx, b, k, n, b->nb[1], 0);
         ggml_set_name(b, "b");
 
@@ -1990,7 +2006,7 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     }
 
     // Row-split matmul across multi-device split buffer type (aligned 512 + unaligned 500 for get_row_rounding)
-    for (ggml_type type_a : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0,
+    for (ggml_type type_a : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0,
                               GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_XS }) {
         for (int64_t m : { 500, 512 }) {
             for (int64_t n : { 1, 5, 16, 64 }) {
@@ -2720,6 +2736,31 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F16, 64, 32, 588, {1, 1}, {1, 1})); // 14*14*3, e.g. conv_2d im2col
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F16, 64, 32,  80, {4, 1}, {1, 1}));
 
+    // BF16 small-batch mat-vec (n=1..8): WG-per-row and SG-per-row crossovers, odd K, F32/BF16 src1,
+    // non-contiguous src1, misaligned view offsets, batched PLE/scalar-SG shapes, and row-limit shortlist.
+    for (ggml_type type_b : {GGML_TYPE_F32, GGML_TYPE_BF16}) {
+        for (int n : {1, 2, 3, 4, 5, 6, 7, 8}) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, type_b, 64, n, 2048, {1, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, type_b, 512, n, 512, {1, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, type_b, 128, n, 1024, {1, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, type_b, 64, n, 33, {1, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat_strided_b(GGML_TYPE_BF16, 64, n, 256, 512, type_b));
+            test_cases.emplace_back(new test_mul_mat_strided_b(GGML_TYPE_BF16, 64, n, 2048, 2560, type_b));
+        }
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, type_b, 1, 3, 4, {256, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, type_b, 1, 6, 4, {256, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, type_b, 8, 3, 33, {4, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, type_b, 8, 6, 33, {4, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, type_b, 32, 3, 64, {3, 2}, {2, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, type_b, 64, 6, 256, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 66, 0, sizeof(uint16_t)));
+    }
+    for (int n : {1, 3, 6}) {
+        test_cases.emplace_back(new test_mul_mat_row_limit(GGML_TYPE_BF16, 1024, n, 512, 300));
+        test_cases.emplace_back(new test_mul_mat_row_limit(GGML_TYPE_BF16, 256, n, 2048, 120));
+        test_cases.emplace_back(new test_mul_mat_row_limit(GGML_TYPE_BF16, 64, n, 32, 20, {4, 1}));
+        test_cases.emplace_back(new test_mul_mat_row_limit(GGML_TYPE_BF16, 64, n, 4, 20, {4, 1}));
+    }
+
 #if 0
     // test the mat-mat path for Metal
     for (int k = 1; k < 512; ++k) {
@@ -3027,6 +3068,12 @@ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     // BF16 depthwise conv as a batched mat-vec (Qwen4 PLE), decode and MTP verify widths
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 1, 1, 4, {8192, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 1, 3, 4, {8192, 1}, {1, 1}));
+    // Qwen4 BF16 dense projections (WG and SG) at decode/verify widths
+    for (int n : {1, 3, 6}) {
+        for (int64_t m : {64, 128, 512}) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, m, n, 2048, {1, 1}, {1, 1}));
+        }
+    }
 
     // q4_K quantised mat-vec, K x M sweep at both MTP widths (n=2 and n=4). This exists
     // instrument, not as coverage: on Arc the reorder mat-vec reaches ~470 GB/s at most

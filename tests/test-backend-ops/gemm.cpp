@@ -17,26 +17,27 @@ struct test_mul_mat_reorder_then_big_batch : public test_case {
     const ggml_type type;
     const int n; // cols of the big batch
     const int m; // rows
+    const int64_t k;
 
     std::string vars() override {
-        return VARS_TO_STR3(type, n, m);
+        return VARS_TO_STR3(type, n, m) + (k != 256 ? ",k=" + std::to_string(k) : "");
     }
 
-    test_mul_mat_reorder_then_big_batch(ggml_type type = GGML_TYPE_IQ3_S, int n = 64, int m = 64)
-        : type(type), n(n), m(m) {}
+    test_mul_mat_reorder_then_big_batch(ggml_type type = GGML_TYPE_IQ3_S, int n = 64, int m = 64, int64_t k = 256)
+        : type(type), n(n), m(m), k(k) {}
 
     double max_nmse_err() override {
         return 5e-4; // same as test_mul_mat
     }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * w = ggml_new_tensor_2d(ctx, type, 1*256, m);
+        ggml_tensor * w = ggml_new_tensor_2d(ctx, type, k, m);
         ggml_set_name(w, "w");
 
-        ggml_tensor * x1 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1*256, 1);
+        ggml_tensor * x1 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 1);
         ggml_set_name(x1, "x1");
 
-        ggml_tensor * x2 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1*256, n);
+        ggml_tensor * x2 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
         ggml_set_name(x2, "x2");
 
         ggml_tensor * mm1 = ggml_mul_mat(ctx, w, x1);
@@ -62,21 +63,27 @@ struct test_mul_mat_glu_mixed : public test_case {
     // lives in gemm.cpp, also when its output op belongs to another group
     test_group group(ggml_tensor *) override { return TEST_GROUP_GEMM; }
 
-    const ggml_type type_gate;
-    const ggml_type type_up;
-    const int64_t   m;
-    const int64_t   n;
-    const int64_t   k;
+    const ggml_type   type_gate;
+    const ggml_type   type_up;
+    const int64_t     m;
+    const int64_t     n;
+    const int64_t     k;
+    const ggml_glu_op glu_op;
 
-    std::string vars() override { return VARS_TO_STR5(type_gate, type_up, m, n, k); }
+    std::string vars() override {
+        return VARS_TO_STR5(type_gate, type_up, m, n, k) +
+               (glu_op != GGML_GLU_OP_SWIGLU ? ",glu_op=" + std::string(ggml_glu_op_name(glu_op)) : "");
+    }
 
     test_mul_mat_glu_mixed(ggml_type type_gate = GGML_TYPE_Q4_K, ggml_type type_up = GGML_TYPE_Q5_K,
-                           int64_t m = 512, int64_t n = 5, int64_t k = 1024) :
+                           int64_t m = 512, int64_t n = 5, int64_t k = 1024,
+                           ggml_glu_op glu_op = GGML_GLU_OP_SWIGLU) :
         type_gate(type_gate),
         type_up(type_up),
         m(m),
         n(n),
-        k(k) {}
+        k(k),
+        glu_op(glu_op) {}
 
     double max_nmse_err() override { return 5e-4; }
 
@@ -88,7 +95,10 @@ struct test_mul_mat_glu_mixed : public test_case {
         ggml_set_name(wg, "wg");
         ggml_tensor * wu = ggml_new_tensor_2d(ctx, type_up, k, m);
         ggml_set_name(wu, "wu");
-        ggml_tensor * x0 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 1);
+        // IQ4_XS and IQ4_NL only install reorder on the GEMM path (>16 cols), not 1-col MMVQ
+        const int64_t n_warm = (type_gate == GGML_TYPE_IQ4_XS || type_gate == GGML_TYPE_IQ4_NL ||
+                                type_up == GGML_TYPE_IQ4_XS || type_up == GGML_TYPE_IQ4_NL) ? 32 : 1;
+        ggml_tensor * x0 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n_warm);
         ggml_set_name(x0, "x0");
         ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
         ggml_set_name(x, "x");
@@ -96,11 +106,12 @@ struct test_mul_mat_glu_mixed : public test_case {
         ggml_tensor * warm = ggml_add(ctx, ggml_mul_mat(ctx, wg, x0), ggml_mul_mat(ctx, wu, x0));
         ggml_set_name(warm, "warm");
 
-        ggml_tensor * glu = ggml_swiglu_split(ctx, ggml_mul_mat(ctx, wg, x), ggml_mul_mat(ctx, wu, x));
+        ggml_tensor * glu = ggml_glu_split(ctx, ggml_mul_mat(ctx, wg, x), ggml_mul_mat(ctx, wu, x), glu_op);
         ggml_set_name(glu, "glu");
 
         // warm is the first source, so the reorder-installing mat-vecs run before the triple
-        ggml_tensor * out = ggml_add(ctx, ggml_repeat(ctx, warm, glu), glu);
+        ggml_tensor * warm_col = n_warm > 1 ? ggml_view_2d(ctx, warm, m, 1, warm->nb[1], 0) : warm;
+        ggml_tensor * out = ggml_add(ctx, ggml_repeat(ctx, warm_col, glu), glu);
         ggml_set_name(out, "out");
         return out;
     }
@@ -284,7 +295,9 @@ struct test_mul_mat_warm : public test_case {
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * w = ggml_new_tensor_2d(ctx, type, k, m);
         ggml_set_name(w, "w");
-        ggml_tensor * x1 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 1);
+        // IQ4_XS and IQ4_NL only install reorder on the GEMM path (>16 cols), not 1-col MMVQ
+        const int64_t n_warm = (type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_IQ4_NL) ? 32 : 1;
+        ggml_tensor * x1 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n_warm);
         ggml_set_name(x1, "x1");
         ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
         ggml_set_name(x, "x");
@@ -295,7 +308,8 @@ struct test_mul_mat_warm : public test_case {
         ggml_set_name(mm2, "mm2");
 
         // mm1 is the first source, so the reorder-installing mul_mat runs before mm2
-        ggml_tensor * out = ggml_add(ctx, ggml_repeat(ctx, mm1, mm2), mm2);
+        ggml_tensor * mm1_col = n_warm > 1 ? ggml_view_2d(ctx, mm1, m, 1, mm1->nb[1], 0) : mm1;
+        ggml_tensor * out = ggml_add(ctx, ggml_repeat(ctx, mm1_col, mm2), mm2);
         ggml_set_name(out, "out");
         return out;
     }
@@ -421,11 +435,15 @@ struct test_mul_mat : public test_case {
     const bool weights; // a in a weights buffer (CUDA with PDL reads weights early)
     const int scale_gran; // weight scale granularity: 0=default, 1=per-tensor, 2=per-output-channel
     const bool scale_view;
+    const bool warm_reorder;
 
     std::string vars() override {
         std::string s = VARS_TO_STR16(type_a, type_b, m, n, k, bs, nr, per, k_v, o, src_overlap, m_v, pad, offset_a, scale_gran, scale_view);
         if (weights) {
             s += ",weights=1";
+        }
+        if (warm_reorder) {
+            s += ",warm=1";
         }
         return s;
     }
@@ -462,8 +480,8 @@ struct test_mul_mat : public test_case {
             std::array<int64_t, 2> bs = {10, 10},
             std::array<int64_t, 2> nr = {2, 2},
             std::array<int64_t, 4> per = {0, 1, 2, 3},
-            int64_t k_v = 0, uint32_t o = 1, bool src_overlap = false, int64_t m_v = 0, int64_t pad = 0, size_t offset_a = 0, bool weights = false, int scale_gran = 0, bool scale_view = false)
-        : type_a(type_a), type_b(type_b), m(m), n(n), k(k), bs(bs), nr(nr), per(per), k_v(k_v), o(o), src_overlap(src_overlap), m_v(m_v), pad(pad), offset_a(offset_a), weights(weights), scale_gran(scale_gran), scale_view(scale_view) {}
+            int64_t k_v = 0, uint32_t o = 1, bool src_overlap = false, int64_t m_v = 0, int64_t pad = 0, size_t offset_a = 0, bool weights = false, int scale_gran = 0, bool scale_view = false, bool warm_reorder = false)
+        : type_a(type_a), type_b(type_b), m(m), n(n), k(k), bs(bs), nr(nr), per(per), k_v(k_v), o(o), src_overlap(src_overlap), m_v(m_v), pad(pad), offset_a(offset_a), weights(weights), scale_gran(scale_gran), scale_view(scale_view), warm_reorder(warm_reorder) {}
 
     bool use_weight_context() override {
         return weights;
@@ -568,18 +586,32 @@ struct test_mul_mat : public test_case {
             ggml_set_name(s, "s");
         }
 
-        ggml_tensor * out = ggml_mul_mat_ext(ctx, a, b, s, nullptr);
-        ggml_set_name(out, "out");
+        ggml_tensor * mm_warm = nullptr;
+        if (warm_reorder) {
+            const int64_t n_warm = (type_a == GGML_TYPE_IQ4_XS || type_a == GGML_TYPE_IQ4_NL) ? 32 : 1;
+            ggml_tensor * x_warm = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n_warm);
+            ggml_set_name(x_warm, "x_warm");
+            mm_warm = ggml_mul_mat_ext(ctx, a, x_warm, s, nullptr);
+            ggml_set_name(mm_warm, "mm_warm");
+            if (n_warm > 1) {
+                mm_warm = ggml_view_2d(ctx, mm_warm, m, 1, mm_warm->nb[1], 0);
+            }
+        }
+
+        ggml_tensor * mm = ggml_mul_mat_ext(ctx, a, b, s, nullptr);
+        ggml_set_name(mm, "mm");
         for (uint32_t i = 1; i < o; ++i) {
             ggml_tensor * out2 = ggml_mul_mat_ext(ctx, a, b, s, nullptr);
             ggml_set_name(out2, "out2");
-            out = ggml_add(ctx, out, out2);
+            mm = ggml_add(ctx, mm, out2);
         }
+        ggml_tensor * out = mm_warm ? ggml_add(ctx, ggml_repeat(ctx, mm_warm, mm), mm) : mm;
+        ggml_set_name(out, "out");
 
         return out;
     }
 
-    bool run_whole_graph() override { return o > 1; }
+    bool run_whole_graph() override { return o > 1 || warm_reorder; }
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -1514,6 +1546,12 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     for (ggml_type type : {GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS}) {
         test_cases.emplace_back(new test_mul_mat_reorder_then_big_batch(type, 128));
     }
+    // reordered weights across fused-gemm N<=64 prefill and wide conversion N>64 at 1000x1024
+    for (ggml_type type : {GGML_TYPE_IQ4_NL, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_XS, GGML_TYPE_IQ3_XXS}) {
+        for (int n : {17, 33, 64, 80, 128}) {
+            test_cases.emplace_back(new test_mul_mat_reorder_then_big_batch(type, n, 1000, 1024));
+        }
+    }
 
     // FWHT tests
     test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F32, 128, 1, 128));
@@ -1832,6 +1870,14 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
             test_cases.emplace_back(new test_mul_mat_glu_mixed(t, t, 17408, n, 5120));
         }
     }
+    for (ggml_type t : { GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K,
+                         GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_IQ4_XS }) {
+        for (ggml_glu_op glu_op : { GGML_GLU_OP_SWIGLU, GGML_GLU_OP_GEGLU }) {
+            for (int n : { 1, 2, 5, 8, 9, 13, 16, 17 }) {
+                test_cases.emplace_back(new test_mul_mat_glu_mixed(t, t, 1000, n, 1024, glu_op));
+            }
+        }
+    }
     // the SWIGLU epilogue anchored at the gate (the up mat-vec dispatched first)
     for (auto [tg, tu] : std::vector<std::pair<ggml_type, ggml_type>>{ { GGML_TYPE_Q5_K, GGML_TYPE_Q4_K },
                                                                       { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K } }) {
@@ -1883,6 +1929,32 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
             for (int n = 1; n <= 16; ++n) {
                 test_cases.emplace_back(new test_mul_mat_warm(type, m, n, k));
             }
+        }
+    }
+    // warm XMX widths 17..80 (GGML_SYCL_XMX_MAX_COLS=80) and -o MUL_MAT warm coverage
+    for (ggml_type type :
+         { GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0,
+           GGML_TYPE_IQ4_XS }) {
+        for (int n : { 17, 32, 64, 80 }) {
+            test_cases.emplace_back(new test_mul_mat_warm(type, 1000, n, 1024));
+        }
+        for (int n : { 1, 9, 16, 17, 80 }) {
+            test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 1000, n, 1024, { 1, 1 }, { 1, 1 },
+                                                     { 0, 1, 2, 3 }, 0, 1, false, 0, 0, 0, false, 0, false, true));
+        }
+    }
+    for (ggml_type type : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K }) {
+        for (int n : { 17, 32, 64, 80 }) {
+            test_cases.emplace_back(new test_mul_mat_warm(type, 5120, n, 5120));
+        }
+    }
+    for (int n : { 1, 17, 32, 64 }) {
+        test_cases.emplace_back(new test_mul_mat_warm(GGML_TYPE_Q4_0, 1000, n, 1024));
+    }
+    for (ggml_type type : { GGML_TYPE_Q4_0, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_XXS }) {
+        for (int n : { 1, 17, 64 }) {
+            test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 1000, n, 1024, { 1, 1 }, { 1, 1 },
+                                                     { 0, 1, 2, 3 }, 0, 1, false, 0, 0, 0, false, 0, false, true));
         }
     }
     // prefill-shape GEMMs (the f16 GEMM library path) on the production weights: every DPAS on the

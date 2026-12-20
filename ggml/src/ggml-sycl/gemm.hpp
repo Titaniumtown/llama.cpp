@@ -45,47 +45,82 @@ public:
         auto stream = dnnl_ctx.stream_dnnl(q);
         auto eng = dnnl_ctx.engine_dnnl(q);
 
-        // broadcast as a size-1 dimension: oneDNN f16 matmul is wrong for shifted, only 2-byte aligned base pointers
-        const dnnl_dim_t outer = std::min(batches_a, batches_b);
-        const dnnl_dim_t ra    = batches_a / outer;
-        const dnnl_dim_t rb    = batches_b / outer;
-        GGML_ASSERT(ra * outer == batches_a && rb * outer == batches_b);
-
-        dnnl::memory::dims a_dims    = { outer, ra, m, k };
-        dnnl::memory::dims a_strides = { stra2 * ra, stra2, stra1, stra0 };
-        const auto a_in_md = dnnl::memory::desc(a_dims, at, a_strides);
-
-        dnnl::memory::dims b_dims    = { outer, rb, k, n };
-        dnnl::memory::dims b_strides = { strb2 * rb, strb2, strb0, strb1 };
-        const auto b_in_md = dnnl::memory::desc(b_dims, bt, b_strides);
-
         const dnnl_dim_t eff_ldc = ldc > 0 ? ldc : m;
-        dnnl::memory::dims   c_dims    = { outer, std::max(ra, rb), m, n };
-        dnnl::memory::dims   c_strides = { eff_ldc * n * std::max(ra, rb), eff_ldc * n, 1, eff_ldc };
-        const auto c_md    = dnnl::memory::desc(c_dims, ct, c_strides);
-        dnnl::primitive_attr primitive_attr;
-        primitive_attr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
+        static const int cache_enabled = ggml_sycl_get_env("GGML_SYCL_DNNL_MATMUL_CACHE", 1);
 
-        auto a_mem = dnnl::memory(a_in_md, eng, const_cast<void*>(a));
-        auto b_mem = dnnl::memory(b_in_md, eng, const_cast<void*>(b));
-        auto matmul_pd = dnnl::matmul::primitive_desc(eng, a_in_md, b_in_md, c_md, primitive_attr);
-        auto c_mem = dnnl::memory(matmul_pd.dst_desc(), eng, c);
+        const ggml_sycl_dnnl_matmul_key key {
+            q, m, n, k, static_cast<int>(at), static_cast<int>(bt), static_cast<int>(ct),
+            stra0, stra1, stra2, strb0, strb1, strb2, batches_a, batches_b, eff_ldc,
+        };
 
-        const auto scratchpad_md = matmul_pd.scratchpad_desc();
+        const ggml_sycl_dnnl_matmul_entry * entry = cache_enabled ? dnnl_ctx.lookup_matmul(key) : nullptr;
+        ggml_sycl_dnnl_matmul_entry uncached_entry;
+
+        if (entry == nullptr) {
+            // broadcast as a size-1 dimension: oneDNN f16 matmul is wrong for shifted, only 2-byte aligned base pointers
+            const dnnl_dim_t outer = std::min(batches_a, batches_b);
+            const dnnl_dim_t ra    = batches_a / outer;
+            const dnnl_dim_t rb    = batches_b / outer;
+            GGML_ASSERT(ra * outer == batches_a && rb * outer == batches_b);
+
+            dnnl::memory::dims a_dims    = { outer, ra, m, k };
+            dnnl::memory::dims a_strides = { stra2 * ra, stra2, stra1, stra0 };
+            const auto a_in_md = dnnl::memory::desc(a_dims, at, a_strides);
+
+            dnnl::memory::dims b_dims    = { outer, rb, k, n };
+            dnnl::memory::dims b_strides = { strb2 * rb, strb2, strb0, strb1 };
+            const auto b_in_md = dnnl::memory::desc(b_dims, bt, b_strides);
+
+            dnnl::memory::dims c_dims    = { outer, std::max(ra, rb), m, n };
+            dnnl::memory::dims c_strides = { eff_ldc * n * std::max(ra, rb), eff_ldc * n, 1, eff_ldc };
+            const auto c_md = dnnl::memory::desc(c_dims, ct, c_strides);
+
+            dnnl::primitive_attr primitive_attr;
+            primitive_attr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
+            auto matmul_pd = dnnl::matmul::primitive_desc(eng, a_in_md, b_in_md, c_md, primitive_attr);
+
+            ggml_sycl_dnnl_matmul_entry built;
+            built.a_md            = a_in_md;
+            built.b_md            = b_in_md;
+            built.c_md            = matmul_pd.dst_desc();
+            built.scratchpad_md   = matmul_pd.scratchpad_desc();
+            built.scratchpad_size = built.scratchpad_md.get_size();
+            built.prim            = dnnl::matmul(matmul_pd);
+
+            if (cache_enabled) {
+                entry = dnnl_ctx.insert_matmul(key, std::move(built));
+                GGML_SYCL_DEBUG("[SYCL][DNNL] matmul cache miss m=%lld n=%lld k=%lld ba=%lld bb=%lld ldc=%lld\n",
+                                (long long) m, (long long) n, (long long) k,
+                                (long long) batches_a, (long long) batches_b, (long long) eff_ldc);
+            } else {
+                uncached_entry = std::move(built);
+                entry          = &uncached_entry;
+            }
+        }
+
+        auto a_mem = dnnl::memory(entry->a_md, eng, const_cast<void *>(a));
+        auto b_mem = dnnl::memory(entry->b_md, eng, const_cast<void *>(b));
+        auto c_mem = dnnl::memory(entry->c_md, eng, c);
+
         ggml_sycl_pool_alloc<uint8_t> scratchpad(ctx.pool());
-        void * scratchpad_ptr = scratchpad_md.get_size() > 0 ? scratchpad.alloc(scratchpad_md.get_size()) : nullptr;
-        auto scratchpad_mem = dnnl::memory(scratchpad_md, eng, scratchpad_ptr);
+        void * scratchpad_ptr = entry->scratchpad_size > 0 ? scratchpad.alloc(entry->scratchpad_size) : nullptr;
+        auto scratchpad_mem = dnnl::memory(entry->scratchpad_md, eng, scratchpad_ptr);
 
-        auto matmul_prim = dnnl::matmul(matmul_pd);
+        struct args_guard {
+            std::unordered_map<int, dnnl::memory> & args;
+            ~args_guard() {
+                for (auto & kv : args) {
+                    kv.second = dnnl::memory();
+                }
+            }
+        } guard{ dnnl_ctx.matmul_args };
 
-        std::unordered_map<int, dnnl::memory> matmul_args;
-        matmul_args.insert({ DNNL_ARG_SRC, a_mem });
-        matmul_args.insert({ DNNL_ARG_WEIGHTS, b_mem });
+        dnnl_ctx.matmul_args[DNNL_ARG_SRC]        = std::move(a_mem);
+        dnnl_ctx.matmul_args[DNNL_ARG_WEIGHTS]    = std::move(b_mem);
+        dnnl_ctx.matmul_args[DNNL_ARG_DST]        = std::move(c_mem);
+        dnnl_ctx.matmul_args[DNNL_ARG_SCRATCHPAD] = std::move(scratchpad_mem);
 
-        matmul_args.insert({ DNNL_ARG_DST, c_mem });
-        matmul_args.insert({ DNNL_ARG_SCRATCHPAD, scratchpad_mem });
-
-        matmul_prim.execute(stream, matmul_args);
+        entry->prim.execute(stream, dnnl_ctx.matmul_args);
 
         // oneDNN's jit GEMM cannot repair a defective DPAS EU; recompute the rows it wrote wrong.
         if (ct == dt::f32 && (at == dt::f16 || at == dt::bf16) && at == bt) {

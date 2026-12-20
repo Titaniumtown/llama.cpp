@@ -11492,13 +11492,14 @@ static void ggml_backend_sycl_device_get_props(ggml_backend_dev_t dev, ggml_back
 #else
     bool events = true;
 #endif
+    bool mmap_support = props->type != GGML_BACKEND_DEVICE_TYPE_IGPU;
 
     props->caps = {
         /* .async                 = */ true,
         /* .host_buffer           = */ host_buffer,
         /* .buffer_from_host_ptr  = */ false,
         /* .events                = */ events,
-        /* .mmap_support          = */ true,
+        /* .mmap_support          = */ mmap_support,
         // small input copies are queued on the in-order compute queue ahead of the graph that reads them
         /* .fast_async_host_input = */ true,
     };

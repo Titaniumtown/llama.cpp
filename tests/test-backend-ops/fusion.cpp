@@ -4448,7 +4448,13 @@ struct test_mul_mat_fusion : public test_case {
     bool gate_up_only = false;
     int scale = 0;
     gate_up_variant variant = NORMAL;
+    bool warm_reorder = false;
     std::vector<ggml_tensor *> verify;
+
+    test_mul_mat_fusion * with_warm_reorder() {
+        warm_reorder = true;
+        return this;
+    }
 
     test_mul_mat_fusion(ggml_type type, ggml_glu_op op, int64_t m, int64_t n, int64_t k,
                         bool use_id = false, int n_mats = 1, int n_used = 1, bool b = false, bool with_bias = false, bool with_gate = true,
@@ -4479,6 +4485,9 @@ struct test_mul_mat_fusion : public test_case {
         }
         if (gate_up_only) {
             s += ",gate_up_only=1," + VARS_TO_STR2(scale, variant);
+        }
+        if (warm_reorder) {
+            s += ",warm=1";
         }
         return s;
     }
@@ -4573,6 +4582,7 @@ struct test_mul_mat_fusion : public test_case {
 
         ggml_tensor * gate = nullptr;
         ggml_tensor * up;
+        ggml_tensor * warm = nullptr;
         if (variant == MERGED_GATE_READER || variant == MERGED_GATE_ONLY) {
             ggml_tensor * gu = project(weights(2 * n));
             gate = ggml_view_3d(ctx, gu, n, n_used, m, gu->nb[1], gu->nb[2], 0);
@@ -4580,6 +4590,16 @@ struct test_mul_mat_fusion : public test_case {
         } else {
             ggml_tensor * gate_w = with_gate ? weights(n) : nullptr;
             ggml_tensor * up_w = weights(n);
+            if (warm_reorder && gate_w != nullptr && !ids && batch_dims[0] == 1 && batch_dims[1] == 1) {
+                const int64_t n_warm = (type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_IQ4_NL) ? 32 : 1;
+                ggml_tensor * x0 = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, k, n_warm, 1, 1);
+                ggml_set_name(x0, "x0");
+                warm = ggml_add(ctx, ggml_mul_mat(ctx, gate_w, x0), ggml_mul_mat(ctx, up_w, x0));
+                ggml_set_name(warm, "warm");
+                if (n_warm > 1) {
+                    warm = ggml_view_4d(ctx, warm, n, 1, 1, 1, warm->nb[1], warm->nb[2], warm->nb[3], 0);
+                }
+            }
             gate = with_gate ? project(gate_w) : nullptr;
             up = project(up_w, variant == GATE_AS_SCALE ? gate : nullptr);
         }
@@ -4601,6 +4621,9 @@ struct test_mul_mat_fusion : public test_case {
             } else {
                 out = ggml_add(ctx, out, ggml_new_tensor_4d(ctx, GGML_TYPE_F32, n, 1, batch_dims[0], batch_dims[1]));
             }
+        }
+        if (warm != nullptr) {
+            out = ggml_add(ctx, ggml_repeat(ctx, warm, out), out);
         }
         ggml_set_name(out, "out");
         return out;
@@ -5504,6 +5527,15 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
             for (int64_t m_batch : {1, 2, 3, 5, 8, 9, 16, 17}) {
                 test_cases.emplace_back(new test_mul_mat_fusion(type, glu_op, m_batch, 1000, 1024,
                     false, 16, 8, false, false, true, false, { 1, 1 }));
+            }
+        }
+    }
+    for (ggml_type type : {GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K,
+                           GGML_TYPE_Q8_0, GGML_TYPE_IQ4_XS}) {
+        for (ggml_glu_op glu_op : {GGML_GLU_OP_SWIGLU, GGML_GLU_OP_GEGLU}) {
+            for (int64_t m_batch : {9, 13, 16}) {
+                test_cases.emplace_back((new test_mul_mat_fusion(type, glu_op, m_batch, 1000, 1024,
+                    false, 16, 8, false, false, true, false, { 1, 1 }))->with_warm_reorder());
             }
         }
     }

@@ -144,8 +144,8 @@ void ggml_sycl_op_pool2d(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     sycl::range<3> block_nums(1, 1, num_blocks);
     main_stream->parallel_for(
         sycl::nd_range<3>(block_nums *
-                              sycl::range<3>(1, 1, SYCL_IM2COL_BLOCK_SIZE),
-                          sycl::range<3>(1, 1, SYCL_IM2COL_BLOCK_SIZE)),
+                              sycl::range<3>(1, 1, SYCL_POOL2D_BLOCK_SIZE),
+                          sycl::range<3>(1, 1, SYCL_POOL2D_BLOCK_SIZE)),
         [=](sycl::nd_item<3> item_ct1) {
             pool2d_nchw_kernel(IH, IW, OH, OW, k1, k0, s1, s0, p1, p0,
                                parallel_elements, src0_dd, dst_dd, op,

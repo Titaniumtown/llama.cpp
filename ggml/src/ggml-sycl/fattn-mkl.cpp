@@ -12,6 +12,7 @@
 #include "fattn.hpp"
 
 #include <oneapi/mkl.hpp>
+#include <atomic>
 #include <cstdio>
 #include <climits>
 #include <chrono>
@@ -595,10 +596,10 @@ void ggml_sycl_flash_attn_ext_mkl(ggml_backend_sycl_context & ctx, ggml_tensor *
     const int64_t wg_size = MKL_FA_WG_SIZE;
 
     // --- Debug output (gated by GGML_SYCL_MKL_FA_DEBUG=1) ---
-    static int mkl_call_count = 0;
-    mkl_call_count++;
-    static int mkl_debug = ggml_sycl_get_env("GGML_SYCL_MKL_FA_DEBUG", 0);
+    static const int mkl_debug = ggml_sycl_get_env("GGML_SYCL_MKL_FA_DEBUG", 0);
     const bool do_print = (mkl_debug == 1);
+    static std::atomic<uint64_t> mkl_call_counter{0};
+    const uint64_t mkl_call_count = do_print ? mkl_call_counter.fetch_add(1, std::memory_order_relaxed) + 1 : 0;
 
     const int64_t q_row_stride  = Q->nb[1] / sizeof(float);
     const int64_t q_head_stride = Q->nb[2] / sizeof(float);
@@ -618,10 +619,10 @@ void ggml_sycl_flash_attn_ext_mkl(ggml_backend_sycl_context & ctx, ggml_tensor *
         !V_is_K_view && ((int64_t)V->ne[1] * V->nb[1] != V->nb[2]);
 
     if (do_print) {
-        GGML_LOG_INFO("[MKL-FA] #%d D=%d DV=%d n_q=%d n_kv=%d "
+        GGML_LOG_INFO("[MKL-FA] #%llu D=%d DV=%d n_q=%d n_kv=%d "
                 "n_qh=%d n_kvh=%d gqa=%d batch=%d K=%s V=%s "
                 "chunk=%d buf=%.1fMB%s%s\n",
-                mkl_call_count, DKQ, DV, n_queries, n_kv,
+                (unsigned long long) mkl_call_count, DKQ, DV, n_queries, n_kv,
                 n_q_heads, n_kv_heads, gqa_ratio, n_batch,
                 ggml_type_name(K->type), ggml_type_name(V->type),
                 chunk_size,
@@ -629,9 +630,9 @@ void ggml_sycl_flash_attn_ext_mkl(ggml_backend_sycl_context & ctx, ggml_tensor *
                     / (1024.0 * 1024.0),
                 k_early_interleaved ? " K_ILV" : "",
                 v_early_interleaved ? " V_ILV" : "");
-        GGML_LOG_INFO("[MKL-FA] #%d Q-nb1=%lld Q-nb2=%lld "
+        GGML_LOG_INFO("[MKL-FA] #%llu Q-nb1=%lld Q-nb2=%lld "
                 "q_rs=%lld q_hs=%lld dst_rs=%lld dst_hs=%lld\n",
-                mkl_call_count,
+                (unsigned long long) mkl_call_count,
                 (long long)Q->nb[1], (long long)Q->nb[2],
                 (long long)q_row_stride, (long long)q_head_stride,
                 (long long)(KQV->nb[1] / sizeof(float)),
@@ -878,10 +879,10 @@ void ggml_sycl_flash_attn_ext_mkl(ggml_backend_sycl_context & ctx, ggml_tensor *
           + (int64_t)chunk_size * DKQ * sizeof(sycl::half)         // K_chunk_f16
           + v_chunk_elems * (int64_t)sizeof(sycl::half)            // V_chunk_f16
         ) / (1024.0 * 1024.0);
-        GGML_LOG_INFO("[MKL-FA] #%d n_kv=%d n_q=%d q_tile=%d time_us: "
+        GGML_LOG_INFO("[MKL-FA] #%llu n_kv=%d n_q=%d q_tile=%d time_us: "
                 "dequant=%lld GEMM_KQ=%lld softmax=%lld GEMM_VKQ=%lld "
                 "buf_mb=%.1f\n",
-                mkl_call_count, n_kv, n_queries, q_tile_rows,
+                (unsigned long long) mkl_call_count, n_kv, n_queries, q_tile_rows,
                 (long long)dequant_time_us,
                 (long long)gemm_kq_time_us,
                 (long long)softmax_time_us,

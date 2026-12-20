@@ -363,6 +363,8 @@ void ggml_sycl_cpy(ggml_backend_sycl_context & ctx, const ggml_tensor * src0, co
 // is also the cap on that capture.
 #define GGML_SYCL_CPY_BATCH_MAX 8
 void ggml_sycl_cpy_batch(ggml_backend_sycl_context & ctx, ggml_tensor ** nodes, int count);
+bool ggml_sycl_cpy_supported(const ggml_tensor * src0, const ggml_tensor * src1);
+
 void ggml_sycl_dup(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
 
 #endif  // GGML_SYCL_CPY_HPP

@@ -12417,85 +12417,15 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
                 op->type == GGML_TYPE_F32 &&
                 op->src[0]->ne[0] == WARP_SIZE * 8;
         case GGML_OP_CPY:
-            {
-                ggml_type src0_type = op->src[0]->type;
-                ggml_type src1_type = op->src[1]->type;
-
-                if ((src0_type == GGML_TYPE_F16 || src0_type == GGML_TYPE_BF16 || src0_type == GGML_TYPE_F32) &&
-                    ggml_is_quantized(src1_type)) {
-                    if (!ggml_sycl_can_quantize_rows_sycl(src1_type)) {
-                        return false;
-                    }
-                    if (src0_type == GGML_TYPE_BF16 &&
-                        (src1_type == GGML_TYPE_Q4_0 || //big error in ut
-                         src1_type == GGML_TYPE_Q4_1 || //big error in ut
-                         src1_type == GGML_TYPE_Q8_0)) { //big error in ut
-                        return false;
-                    }
-                }
-
-                if (src1_type == GGML_TYPE_F32) {
-                    if (src0_type == GGML_TYPE_Q1_0 ||
-                        src0_type == GGML_TYPE_NVFP4 ||
-                        src0_type == GGML_TYPE_Q2_K ||
-                        src0_type == GGML_TYPE_Q3_K ||
-                        src0_type == GGML_TYPE_Q4_K ||
-                        src0_type == GGML_TYPE_Q5_K ||
-                        src0_type == GGML_TYPE_Q6_K ||
-                        src0_type == GGML_TYPE_IQ2_XXS ||
-                        src0_type == GGML_TYPE_IQ2_XS ||
-                        src0_type == GGML_TYPE_IQ2_S ||
-                        src0_type == GGML_TYPE_IQ3_XXS ||
-                        src0_type == GGML_TYPE_IQ1_S ||
-                        src0_type == GGML_TYPE_IQ1_M ||
-                        src0_type == GGML_TYPE_IQ3_S ||
-                        src0_type == GGML_TYPE_IQ4_NL ||
-                        src0_type == GGML_TYPE_IQ4_XS
-                    ) {
-                        return false;
-                    }
-                }
-
-                if (src0_type == src1_type) {
-                    if (src1_type == GGML_TYPE_IQ2_XXS ||
-                        src1_type == GGML_TYPE_IQ2_XS ||
-                        src1_type == GGML_TYPE_IQ2_S ||
-                        src1_type == GGML_TYPE_IQ3_XXS ||
-                        src1_type == GGML_TYPE_IQ3_S ||
-                        src1_type == GGML_TYPE_IQ1_S ||
-                        src1_type == GGML_TYPE_IQ1_M ||
-                        src1_type == GGML_TYPE_TQ2_0 ||
-                        src1_type == GGML_TYPE_TQ1_0 ||
-                        src1_type == GGML_TYPE_PTQ1_0) {
-                        return false;
-                    }
-                }
-
-                // ggml_sycl_cpy has same-type branches for Q1_0/Q2_0 (enum 41/42) but no
-                // branch AT ALL for the ternary TQ1_0/TQ2_0 (enum 34/35) -- neither as
-                // source nor destination. Accepting any TQ endpoint here ran into its
-                // trailing GGML_ABORT instead of the CPU fallback (test-backend-ops CPY
-                // type_src=tq2_0, then f16->tq2_0 once the same-type case was declined).
-                if (src0_type == GGML_TYPE_TQ1_0 || src0_type == GGML_TYPE_TQ2_0 ||
-                    src1_type == GGML_TYPE_TQ1_0 || src1_type == GGML_TYPE_TQ2_0) {
-                    return false;
-                }
-
-                if (src0_type == GGML_TYPE_TQ2_0 || src1_type == GGML_TYPE_TQ2_0 ||
-                    src0_type == GGML_TYPE_TQ1_0 || src1_type == GGML_TYPE_TQ1_0 ||
-                    src0_type == GGML_TYPE_PTQ1_0 || src1_type == GGML_TYPE_PTQ1_0) {
-                    return false;
-                }
-
-                return true;
-            }
+            return ggml_sycl_cpy_supported(op->src[0], op->src[1]);
+        case GGML_OP_DUP:
+            return ggml_sycl_cpy_supported(op->src[0], op);
         case GGML_OP_REPEAT_BACK:
             {
                 ggml_type src0_type = op->src[0]->type;
                 return src0_type == GGML_TYPE_F32;
             }
         case GGML_OP_CONCAT:
-        case GGML_OP_DUP:
         case GGML_OP_ARGMAX:
         case GGML_OP_NONE:
         case GGML_OP_RESHAPE:
@@ -12537,7 +12467,7 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
             return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 &&
                    (ggml_is_contiguous(op->src[0]) || ggml_is_contiguous(op));
         case GGML_OP_CONT:
-            return true;
+            return ggml_sycl_cpy_supported(op->src[0], op);
         case GGML_OP_TRI:
             {
                 const ggml_tensor * src0 = op->src[0];

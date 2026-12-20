@@ -5315,9 +5315,15 @@ static void ggml_sycl_mul_mat_batched_sycl(ggml_backend_sycl_context & ctx, cons
         } else {
             const int ne23 = ne12 * ne13;
 
-            ggml_sycl_pool_alloc<const void *>         ptrs_src(ctx.pool(), 2 * ne23);
-            ggml_sycl_pool_alloc<void *>               ptrs_dst(ctx.pool(), 1 * ne23);
-            ggml_sycl_pool_alloc<matrix_info_t<float>> matrix_info(ctx.host_pool(), 1);
+            ggml_sycl_pool_alloc<const void *> ptrs_src(ctx.pool(), 2 * ne23);
+            ggml_sycl_pool_alloc<void *>       ptrs_dst(ctx.pool(), 1 * ne23);
+#ifdef GGML_SYCL_GRAPH
+            const auto acquired = ctx.matrix_info.acquire(*queue, ctx.recording_graph);
+#else
+            const auto acquired = ctx.matrix_info.acquire(*queue);
+#endif
+            matrix_info_t<float> * const matrix_info      = acquired.first;
+            const size_t                 matrix_info_slot = acquired.second;
 
             sycl::range<3> block_dims(1, ne12, ne13);
             queue->submit([&](sycl::handler & cgh) {
@@ -5331,11 +5337,14 @@ static void ggml_sycl_mul_mat_batched_sycl(ggml_backend_sycl_context & ctx, cons
                 });
             });
 
-            SYCL_CHECK(CHECK_TRY_ERROR(dpct::gemm_batch(
-                *queue, oneapi::mkl::transpose::trans, oneapi::mkl::transpose::nontrans, ne01, ne11, ne10, alpha,
-                (const void **) (ptrs_src.get() + 0 * ne23), dpct::library_data_t::real_half, nb01 / nb00,
-                (const void **) (ptrs_src.get() + 1 * ne23), dpct::library_data_t::real_half, s11, beta,
-                (void **) (ptrs_dst.get() + 0 * ne23), mkl_data_type, ne0, ne23, mkl_compute_type, matrix_info.get())));
+            SYCL_CHECK(CHECK_TRY_ERROR([&]() {
+                const sycl::event gemm_ev = dpct::gemm_batch(
+                    *queue, oneapi::mkl::transpose::trans, oneapi::mkl::transpose::nontrans, ne01, ne11, ne10, alpha,
+                    (const void **) (ptrs_src.get() + 0 * ne23), dpct::library_data_t::real_half, nb01 / nb00,
+                    (const void **) (ptrs_src.get() + 1 * ne23), dpct::library_data_t::real_half, s11, beta,
+                    (void **) (ptrs_dst.get() + 0 * ne23), mkl_data_type, ne0, ne23, mkl_compute_type, matrix_info);
+                ctx.matrix_info.arm(matrix_info_slot, gemm_ev);
+            }()));
         }
     }
 } catch (const sycl::exception & exc) {
@@ -11358,10 +11367,22 @@ static ggml_status ggml_backend_sycl_graph_compute(ggml_backend_t backend, ggml_
             if (sycl_graph_update_required) {
                 const bool graph_update_support = ggml_sycl_info().devices[sycl_ctx->device].graph_update_support;
 
+                if (!graph->matrix_info_slabs.empty()) {
+                    sycl_ctx->stream()->wait_and_throw();
+                    graph->reset_matrix_info();
+                }
+
                 sycl_ex::command_graph model_sycl_graph(*(sycl_ctx->stream()), {sycl_ex::property::graph::assume_buffer_outlives_graph{}});
 
                 model_sycl_graph.begin_recording(*(sycl_ctx->stream()));
-                ggml_backend_sycl_graph_compute_impl(sycl_ctx, cgraph);
+                {
+                    sycl_ctx->recording_graph = graph;
+                    struct reset_guard {
+                        ggml_sycl_graph * & slot;
+                        ~reset_guard() { slot = nullptr; }
+                    } guard{sycl_ctx->recording_graph};
+                    ggml_backend_sycl_graph_compute_impl(sycl_ctx, cgraph);
+                }
                 model_sycl_graph.end_recording();
 
                 if (!graph->exec_graph || !graph_update_support) {

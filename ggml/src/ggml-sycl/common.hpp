@@ -528,6 +528,49 @@ struct ggml_sycl_graph {
     // result of check_graph_compatibility() and the uid it was made for
     bool     compatible     = false;
     uint64_t compatible_uid = 0;
+
+    static constexpr size_t MATRIX_INFO_SLAB_SLOTS = 64;
+
+    sycl::queue *                       matrix_info_queue = nullptr;
+    std::vector<matrix_info_t<float> *> matrix_info_slabs;
+    size_t                              matrix_info_used = 0;
+
+    void reset_matrix_info() {
+        matrix_info_used = 0;
+    }
+
+    matrix_info_t<float> * alloc_matrix_info(sycl::queue & q) {
+        const size_t slab_idx = matrix_info_used / MATRIX_INFO_SLAB_SLOTS;
+        const size_t slot_idx = matrix_info_used % MATRIX_INFO_SLAB_SLOTS;
+        if (slab_idx >= matrix_info_slabs.size()) {
+            matrix_info_t<float> * mem = static_cast<matrix_info_t<float> *>(
+                sycl::malloc_host(MATRIX_INFO_SLAB_SLOTS * sizeof(matrix_info_t<float>), q));
+            if (mem == nullptr) {
+                GGML_ABORT("ggml-sycl: failed to allocate graph matrix_info host memory");
+            }
+            if (matrix_info_queue == nullptr) {
+                matrix_info_queue = &q;
+            }
+            matrix_info_slabs.push_back(mem);
+        }
+        ++matrix_info_used;
+        return matrix_info_slabs[slab_idx] + slot_idx;
+    }
+
+    ~ggml_sycl_graph() {
+        if (matrix_info_queue != nullptr) {
+            for (matrix_info_t<float> * slab : matrix_info_slabs) {
+                try {
+                    sycl::free(slab, *matrix_info_queue);
+                } catch (const std::exception & exc) {
+                    GGML_LOG_ERROR("%s: exception freeing graph matrix_info slab: %s\n", __func__, exc.what());
+                }
+            }
+        }
+        matrix_info_slabs.clear();
+        matrix_info_used  = 0;
+        matrix_info_queue = nullptr;
+    }
 };
 
 static_assert(std::is_trivial<ggml_sycl_graph::node_properties>::value, "node_properties must be trivial");
@@ -759,6 +802,69 @@ struct ggml_backend_sycl_context {
     // on no decode-only one -- decode's ne1 == 1 takes mmvq, never converts src1, and so never
     // populates the cache. The results had already been printed by then, which is exactly what
     // makes it easy to miss.
+    struct matrix_info_pool {
+        static constexpr size_t SLOTS = 64;
+
+        matrix_info_t<float> * ring = nullptr;
+        sycl::event            events[SLOTS];
+        bool                   armed[SLOTS] = {};
+        size_t                 cursor       = 0;
+
+#ifdef GGML_SYCL_GRAPH
+        std::pair<matrix_info_t<float> *, size_t> acquire(sycl::queue & q, ggml_sycl_graph * rec_graph) {
+            if (rec_graph != nullptr) {
+                return { rec_graph->alloc_matrix_info(q), SLOTS };
+            }
+            return acquire(q);
+        }
+#endif
+
+        std::pair<matrix_info_t<float> *, size_t> acquire(sycl::queue & q) {
+            if (ring == nullptr) {
+                ring = static_cast<matrix_info_t<float> *>(
+                    sycl::malloc_host(SLOTS * sizeof(matrix_info_t<float>), q));
+                if (ring == nullptr) {
+                    GGML_ABORT("ggml-sycl: failed to allocate matrix_info host memory");
+                }
+            }
+            const size_t idx = cursor;
+            cursor = (cursor + 1) % SLOTS;
+            if (armed[idx]) {
+                events[idx].wait_and_throw();
+                armed[idx] = false;
+            }
+            return { ring + idx, idx };
+        }
+
+        void arm(size_t idx, const sycl::event & ev) {
+            if (idx < SLOTS) {
+                events[idx] = ev;
+                armed[idx]  = true;
+            }
+        }
+
+        void release(sycl::queue & q) {
+            for (size_t i = 0; i < SLOTS; ++i) {
+                if (armed[i]) {
+                    try {
+                        events[i].wait_and_throw();
+                    } catch (const std::exception & exc) {
+                        GGML_LOG_ERROR("%s: exception waiting on matrix_info event: %s\n", __func__, exc.what());
+                    }
+                    armed[i] = false;
+                }
+            }
+            if (ring != nullptr) {
+                sycl::free(ring, q);
+                ring = nullptr;
+            }
+        }
+    } matrix_info;
+
+#ifdef GGML_SYCL_GRAPH
+    ggml_sycl_graph * recording_graph = nullptr;
+#endif
+
     ~ggml_backend_sycl_context() {
         for (int i = 0; i < GGML_SYCL_MAX_DEVICES; ++i) {
             if (own_queues[i] != nullptr) {
@@ -770,6 +876,7 @@ struct ggml_backend_sycl_context {
                 ggml_sycl_unregister_context_queue(i, *own_queues[i]);
             }
         }
+        matrix_info.release(*stream());
         src1_f16_reset();
         src1_q8_reset();
         if (src1_q8_ext_buf != nullptr) {
@@ -833,6 +940,14 @@ struct ggml_backend_sycl_context {
             last_graph_eviction_sweep = time_now;
             for (auto it = sycl_graphs.begin(); it != sycl_graphs.end(); ) {
                 if (time_now - it->second->last_used_time >= eviction_timeout_us) {
+                    if (!it->second->matrix_info_slabs.empty()) {
+                        try {
+                            stream()->wait_and_throw();
+                        } catch (const std::exception & exc) {
+                            GGML_LOG_ERROR("%s: exception draining queue before graph eviction: %s\n",
+                                           __func__, exc.what());
+                        }
+                    }
                     it = sycl_graphs.erase(it);
                 } else {
                     ++it;

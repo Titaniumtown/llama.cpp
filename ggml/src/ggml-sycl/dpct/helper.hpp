@@ -1407,10 +1407,10 @@ namespace dpct
         };
 
         template <class Ta, class Tb, class Tc, class Ts>
-        inline void gemm_batch_impl(sycl::queue & q, oneapi::mkl::transpose a_trans, oneapi::mkl::transpose b_trans,
-                                    int m, int n, int k, const void * alpha, const void ** a, int lda, const void ** b,
-                                    int ldb, const void * beta, void ** c, int ldc, int batch_size,
-                                    matrix_info_t<float> * matrix_info) {
+        inline sycl::event gemm_batch_impl(sycl::queue & q, oneapi::mkl::transpose a_trans,
+                                           oneapi::mkl::transpose b_trans, int m, int n, int k, const void * alpha,
+                                           const void ** a, int lda, const void ** b, int ldb, const void * beta,
+                                           void ** c, int ldc, int batch_size, matrix_info_t<float> * matrix_info) {
             Ts alpha_value = dpct::get_value(reinterpret_cast<const Ts *>(alpha), q);
             Ts beta_value = dpct::get_value(reinterpret_cast<const Ts *>(beta), q);
 
@@ -1426,7 +1426,7 @@ namespace dpct
             matrix_info->ld_info[2] = ldc;
             matrix_info->groupsize_info = batch_size;
 
-            sycl::event e = oneapi::mkl::blas::column_major::gemm_batch(
+            return oneapi::mkl::blas::column_major::gemm_batch(
                 q, matrix_info->transpose_info, matrix_info->transpose_info + 1,
                 matrix_info->size_info, matrix_info->size_info + 1, matrix_info->size_info + 2,
                 reinterpret_cast<Ts *>(matrix_info->value_info), reinterpret_cast<const Ta **>(a), matrix_info->ld_info,
@@ -1776,11 +1776,11 @@ namespace dpct
     /// \param [in] ldc Leading dimension of C.
     /// \param [in] batch_size Specifies the number of matrix multiply operations to perform.
     /// \param [in] scaling_type Data type of the scaling factors.
-    inline void gemm_batch(sycl::queue & q, oneapi::mkl::transpose a_trans, oneapi::mkl::transpose b_trans, int m,
-                           int n, int k, const void * alpha, const void * a[], library_data_t a_type, int lda,
-                           const void * b[], library_data_t b_type, int ldb, const void * beta, void * c[],
-                           library_data_t c_type, int ldc, int batch_size, library_data_t scaling_type,
-                           matrix_info_t<float> * matrix_info) {
+    inline sycl::event gemm_batch(sycl::queue & q, oneapi::mkl::transpose a_trans, oneapi::mkl::transpose b_trans,
+                                  int m, int n, int k, const void * alpha, const void * a[], library_data_t a_type,
+                                  int lda, const void * b[], library_data_t b_type, int ldb, const void * beta,
+                                  void * c[], library_data_t c_type, int ldc, int batch_size,
+                                  library_data_t scaling_type, matrix_info_t<float> * matrix_info) {
         std::uint64_t key =
             detail::get_type_combination_id(a_type, b_type, c_type, scaling_type);
         switch (key)
@@ -1789,9 +1789,8 @@ namespace dpct
             library_data_t::real_half, library_data_t::real_half,
             library_data_t::real_float, library_data_t::real_float):
         {
-            detail::gemm_batch_impl<sycl::half, sycl::half, float, float>(
+            return detail::gemm_batch_impl<sycl::half, sycl::half, float, float>(
                 q, a_trans, b_trans, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc, batch_size, matrix_info);
-            break;
         }
         default:
             throw std::runtime_error("the combination of data type is unsupported");

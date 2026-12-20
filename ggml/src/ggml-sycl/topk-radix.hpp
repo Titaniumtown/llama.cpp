@@ -2,14 +2,10 @@
 
 #include "common.hpp"
 
-// The legacy implementation uses SLM to implement sorting and top_k selection.
-// SLM is limited to 128KB on Xe, which limits how much can be sorted to k<32.
-// After a k=8, the radix selection becomes beneficial for most cases, because
-// scan-merge has (block + 1) * k pairs of (value, index). Given normal sorting of nlog(n),
-// radix-select becomes beneficial quite early. This sets it to 8 - however, the other parameters
-// (columns and rows) may also be a driving factor.
-// We select the legacy implementation for k below this constant because the overhead of radix select
-// exceeds the benefit for very small problems
+// The legacy scan-merge path uses SLM to sort and select top-k.
+// SLM per group is (block + 1) * k pairs of (value, index). Beyond k=8, radix selection
+// is faster for typical shapes, so ggml_sycl_op_top_k dispatches k <=
+// SYCL_TOP_K_SCAN_MERGE_MAX_K to top_k_f32_sycl and larger k to radix select.
 constexpr int SYCL_TOP_K_SCAN_MERGE_MAX_K = 8;
 
 // Top-k of every row of src, k indices per row into dst_indices, in no particular order.

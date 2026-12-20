@@ -807,112 +807,6 @@ static void flash_attn_mask_to_KV_max(const sycl::half2 * __restrict__ mask,
     KV_max[sequence*ne31 + jt] = KV_max_sj;
 }
 
-template <int D, int ncols1, int ncols2>  // D == head size
-
-static void flash_attn_stream_k_fixup(float * __restrict__ dst,
-                                      const sycl::float2 * __restrict__ dst_fixup,
-                                      const int ne01,
-                                      const int ne02,
-                                      const int ne03,
-                                      const int ne11,
-                                      const int ne12,
-                                      const int nbatch_fa) {
-    auto          item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
-    constexpr int ncols    = ncols1 * ncols2;
-
-    const int bidx0 = item_ct1.get_group(2);
-    const int j     = item_ct1.get_group(1);
-    const int c     = item_ct1.get_group(0);
-    const int jc    = j*ncols2 + c;
-    const int tid   = item_ct1.get_local_id(2);
-
-    const float * dst_fixup_data = ((const float *) dst_fixup) + item_ct1.get_group_range(2) * (2 * 2 * ncols);
-
-    const int gqa_ratio = ne02 / ne12; // With grouped query attention there are > 1 Q matrices per K, V matrix.
-
-    const int iter_k     = (ne11      + (nbatch_fa - 1)) / nbatch_fa;
-    const int iter_j     = (ne01      + (ncols1    - 1)) / ncols1;
-    const int iter_z_gqa = (gqa_ratio + (ncols2    - 1)) / ncols2;
-
-    const int kbc0 = int64_t(bidx0 + 0) * (iter_k * iter_j * iter_z_gqa * ne12 * ne03) / item_ct1.get_group_range(2);
-    const int kbc0_stop =
-        int64_t(bidx0 + 1) * (iter_k * iter_j * iter_z_gqa * ne12 * ne03) / item_ct1.get_group_range(2);
-
-    const bool did_not_have_any_data   = kbc0 == kbc0_stop;
-    const bool wrote_beginning_of_tile = kbc0 % iter_k == 0;
-    const bool did_not_write_last      = kbc0/iter_k == kbc0_stop/iter_k && kbc0_stop % iter_k != 0;
-    if (did_not_have_any_data || wrote_beginning_of_tile || did_not_write_last) {
-        return;
-    }
-
-    // z_KV == K/V head index, zt_gqa = Q head start index per K/V head, jt = token position start index
-    const int sequence =  kbc0 /(iter_k*iter_j*iter_z_gqa*ne12);
-    const int z_KV     = (kbc0 - iter_k*iter_j*iter_z_gqa*ne12 * sequence)/(iter_k*iter_j*iter_z_gqa);
-    const int zt_gqa   = (kbc0 - iter_k*iter_j*iter_z_gqa*ne12 * sequence - iter_k*iter_j*iter_z_gqa * z_KV)/(iter_k*iter_j);
-    const int jt       = (kbc0 - iter_k*iter_j*iter_z_gqa*ne12 * sequence - iter_k*iter_j*iter_z_gqa * z_KV - iter_k*iter_j * zt_gqa) / iter_k;
-
-    const int zt_Q = z_KV*gqa_ratio + zt_gqa*ncols2; // Global Q head start index.
-
-    if (jt*ncols1 + j >= ne01 || zt_gqa*ncols2 + c >= gqa_ratio) {
-        return;
-    }
-
-    dst += sequence*ne02*ne01*D + jt*ne02*(ncols1*D) + zt_Q*D + (j*ne02 + c)*D + tid;
-
-    // Load the partial result that needs a fixup:
-    float dst_val = 0.0f;
-    float max_val = 0.0f;
-    float rowsum  = 0.0f;
-    {
-        dst_val = *dst;
-
-        const sycl::float2 tmp = dst_fixup[bidx0 * ncols + jc];
-        max_val                = tmp.x();
-        rowsum                 = tmp.y();
-    }
-
-    // Iterate over previous blocks and compute the combined results.
-    // All SYCL blocks that get here must have a previous block that needs a fixup.
-    int bidx = bidx0 - 1;
-    int kbc_stop = kbc0;
-    while(true) {
-        const int kbc = int64_t(bidx) * (iter_k * iter_j * iter_z_gqa * ne12 * ne03) / item_ct1.get_group_range(2);
-        if (kbc == kbc_stop) { // Did not have any data.
-            bidx--;
-            kbc_stop = kbc;
-            continue;
-        }
-
-        const float dst_add = dst_fixup_data[bidx*ncols*D + jc*D + tid];
-
-        const sycl::float2 tmp = dst_fixup[(item_ct1.get_group_range(2) + bidx) * ncols + jc];
-
-        // Scale the current and new value accumulators depending on the max. values.
-        const float max_val_new = sycl::fmax(max_val, tmp.x());
-
-        const float diff_val = max_val - max_val_new;
-        const float diff_add = tmp.x() - max_val_new;
-
-        const float scale_val = diff_val >= SOFTMAX_FTZ_THRESHOLD ? sycl::native::exp(diff_val) : 0.0f;
-        const float scale_add = diff_add >= SOFTMAX_FTZ_THRESHOLD ? sycl::native::exp(diff_add) : 0.0f;
-
-        dst_val = scale_val*dst_val + scale_add*dst_add;
-        rowsum  = scale_val * rowsum + scale_add * tmp.y();
-
-        max_val = max_val_new;
-
-        // If this block started in a previous tile we are done and don't need to combine additional partial results.
-        if (kbc % iter_k == 0 || kbc/iter_k < kbc0/iter_k) {
-            break;
-        }
-        bidx--;
-        kbc_stop = kbc;
-    }
-
-    // Write back final result:
-    *dst = dst_val / rowsum;
-}
-
 template <int D>  // D == head size
 
 static void flash_attn_combine_results(const float * __restrict__ VKQ_parts,
@@ -1105,7 +999,7 @@ static void lauch_kernel(
 template <int DV, int ncols1, int ncols2, fattn_kernel_t fattn_kernel, int warp_size, bool use_large_grf = false>
 void launch_fattn(
     ggml_backend_sycl_context & ctx, ggml_tensor * dst, const int nwarps, const size_t nbytes_shared,
-    const int nbatch_fa, const bool need_f16_K, const bool need_f16_V, const bool stream_k) {
+    const int nbatch_fa, const bool need_f16_K, const bool need_f16_V) {
 
     constexpr int ncols = ncols1 * ncols2;
 
@@ -1330,20 +1224,7 @@ void launch_fattn(
     int max_blocks_per_sm = ggml_sycl_info().devices[id].max_wg_per_cu;
     int parallel_blocks = max_blocks_per_sm;
     dpct::dim3 blocks_num;
-    if (stream_k) {
-        // For short contexts it can be faster to have the SMs work on whole tiles because this lets us skip the fixup.
-        const int max_blocks = max_blocks_per_sm*nsm;
-        const int nblocks_stream_k = max_blocks;
-        const bool use_stream_k = true;
-
-        blocks_num.x = use_stream_k ? nblocks_stream_k : ntiles_total;
-        blocks_num.y = 1;
-        blocks_num.z = 1;
-
-        if (ntiles_total % blocks_num.x != 0) { // Fixup is only needed if the SMs work on fractional tiles.
-            dst_tmp_meta.alloc((size_t(blocks_num.x) * ncols * (2 + DV/2)));
-        }
-    } else {
+    {
         const int ntiles_KQ = (n_kv + nbatch_fa - 1) / nbatch_fa; // Max. number of parallel blocks limited by tensor size.
 
         // parallel_blocks must not be larger than what the tensor size allows:
@@ -1518,7 +1399,7 @@ void launch_fattn(
         // boundary itself, so it must not be handed the tensor to read.
         (mask && !implicit_causal) ? ((const char *) mask->data) : nullptr, sinks ? ((const char *) sinks->data) : nullptr, KV_max.ptr,
         kv_rows ? (const int32_t *) kv_rows->data : nullptr,
-        !stream_k && parallel_blocks > 1 ? dst_tmp.ptr : (float *) KQV->data, (sycl::float2 *)dst_tmp_meta.ptr, scale, max_bias, m0, m1,
+        parallel_blocks > 1 ? dst_tmp.ptr : (float *) KQV->data, (sycl::float2 *)dst_tmp_meta.ptr, scale, max_bias, m0, m1,
         n_head_log2, logit_softcap, Q->ne[0], ne01, Q->ne[2], Q->ne[3], Q->nb[1], Q->nb[2], Q->nb[3], K->ne[0],
         n_kv, K->ne[2], K->ne[3], nb11, nb12, nb13, nb21, nb22, nb23, mask ? mask->ne[1] : 0,
         mask ? mask->ne[2] : 0, mask ? mask->ne[3] : 0, mask ? mask->nb[1] : 0, mask ? mask->nb[2] : 0,
@@ -1532,30 +1413,7 @@ void launch_fattn(
         n_past);
     SYCL_CHECK(0);
 
-    if (stream_k) {
-        if (ntiles_total % blocks_num.x != 0) { // Fixup is only needed if the SMs work on fractional tiles.
-            const dpct::dim3 block_dim_combine(DV, 1, 1);
-            const dpct::dim3 blocks_num_combine = { blocks_num.x, ncols1, ncols2 };
-
-            main_stream->submit([&](sycl::handler & cgh) {
-                auto KQV_data_ct0         = (float *) KQV->data;
-                auto dst_tmp_meta_ptr_ct1 = dst_tmp_meta.ptr;
-                auto Q_ne_ct2             = Q->ne[1];
-                auto Q_ne_ct3             = Q->ne[2];
-                auto Q_ne_ct4             = Q->ne[3];
-                auto K_ne_ct5             = n_kv;
-                auto K_ne_ct6             = K->ne[2];
-
-                cgh.parallel_for(sycl::nd_range<3>(blocks_num_combine * block_dim_combine, block_dim_combine),
-                                 [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(warp_size)]] {
-                                     GGML_UNUSED(item_ct1);
-                                     flash_attn_stream_k_fixup<DV, ncols1, ncols2>(KQV_data_ct0, dst_tmp_meta_ptr_ct1,
-                                                                                   Q_ne_ct2, Q_ne_ct3, Q_ne_ct4,
-                                                                                   K_ne_ct5, K_ne_ct6, nbatch_fa);
-                                 });
-            });
-        }
-    } else if (parallel_blocks > 1) {
+    if (parallel_blocks > 1) {
         // Read once, but copied into a NON-static local before the lambda captures it:
         // a `static const` whose initializer is a runtime call is not constant-initialized,
         // and SYCL rejects referencing one from device code.

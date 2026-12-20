@@ -1796,12 +1796,12 @@ static void launch_fattn_tile_one(ggml_backend_sycl_context & ctx, ggml_tensor *
                     flash_attn_tile<DKQ, DV, ncols1, ncols2, use_logit_softcap, warp_size,
                                     /*bias_indexed=*/false, /*q8_KV=*/false, /*int_qk=*/false,
                                     /*q4_0_KV=*/true, /*q5_1_KV=*/true, /*kv_ecs=*/16>, warp_size>
-                    (ctx, dst, nwarps, nbytes_shared, nbatch_fa, false, false, false);
+                    (ctx, dst, nwarps, nbytes_shared, nbatch_fa, false, false);
             } else {
                 launch_fattn<DV, ncols1, ncols2,
                     flash_attn_tile<DKQ, DV, ncols1, ncols2, use_logit_softcap, warp_size,
                                     false, false, false, true, false>, warp_size>
-                    (ctx, dst, nwarps, nbytes_shared, nbatch_fa, false, false, false);
+                    (ctx, dst, nwarps, nbytes_shared, nbatch_fa, false, false);
             }
             return;
         }
@@ -1812,18 +1812,18 @@ static void launch_fattn_tile_one(ggml_backend_sycl_context & ctx, ggml_tensor *
             if (int_qk) {
                 launch_fattn<DV, ncols1, ncols2,
                     flash_attn_tile<DKQ, DV, ncols1, ncols2, use_logit_softcap, warp_size, false, true, true>, warp_size>
-                    (ctx, dst, nwarps, nbytes_shared, nbatch_fa, false, false, false);
+                    (ctx, dst, nwarps, nbytes_shared, nbatch_fa, false, false);
             } else {
                 launch_fattn<DV, ncols1, ncols2,
                     flash_attn_tile<DKQ, DV, ncols1, ncols2, use_logit_softcap, warp_size, false, true, false>, warp_size>
-                    (ctx, dst, nwarps, nbytes_shared, nbatch_fa, false, false, false);
+                    (ctx, dst, nwarps, nbytes_shared, nbatch_fa, false, false);
             }
             return;
         }
     }
     launch_fattn<DV, ncols1, ncols2,
         flash_attn_tile<DKQ, DV, ncols1, ncols2, use_logit_softcap, warp_size, false, false>, warp_size>
-        (ctx, dst, nwarps, nbytes_shared, nbatch_fa, true, true, false);
+        (ctx, dst, nwarps, nbytes_shared, nbatch_fa, true, true);
 }
 
 template <int DKQ, int DV, int ncols2, bool use_logit_softcap, bool bias_indexed = false>
@@ -1844,7 +1844,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_sycl_context & ctx, ggm
             const int nbatch_fa = ggml_sycl_fattn_tile_get_nbatch_fa(DKQ, DV, cols_per_block, cc);
             launch_fattn<DV, cols_per_block, 1,
                 flash_attn_tile<DKQ, DV, cols_per_block, 1, use_logit_softcap, warp_size, true>, warp_size>
-                (ctx, dst, nwarps, nbytes_shared, nbatch_fa, true, true, false);
+                (ctx, dst, nwarps, nbytes_shared, nbatch_fa, true, true);
         };
         if constexpr (DV < 512) {
             if (Q->ne[1] > 4) {

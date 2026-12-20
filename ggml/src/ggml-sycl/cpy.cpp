@@ -1,5 +1,6 @@
 #include "cpy.hpp"
 
+#include <cstdint>
 #include <float.h>
 #include <type_traits>
 #include <vector>
@@ -1148,12 +1149,163 @@ void ggml_sycl_cpy_batch(ggml_backend_sycl_context & ctx, ggml_tensor ** nodes, 
                                 nb11, nb12, nb13, ctx.stream());
 }
 
+bool ggml_sycl_cpy_supported(const ggml_tensor * src0, const ggml_tensor * src1) {
+    if (src0 == nullptr || src1 == nullptr) {
+        return false;
+    }
+
+    const int64_t ne = ggml_nelements(src0);
+    if (ne != ggml_nelements(src1)) {
+        return false;
+    }
+
+    const ggml_type t0 = src0->type;
+    const ggml_type t1 = src1->type;
+
+    if (t0 == GGML_TYPE_TQ1_0 || t1 == GGML_TYPE_TQ1_0 ||
+        t0 == GGML_TYPE_TQ2_0 || t1 == GGML_TYPE_TQ2_0 ||
+        t0 == GGML_TYPE_PTQ1_0 || t1 == GGML_TYPE_PTQ1_0) {
+        return false;
+    }
+
+    if (t0 == t1) {
+        if (ggml_sycl_kv_reorder_seg(src0) != ggml_sycl_kv_reorder_seg(src1)) {
+            return false;
+        }
+        if (ggml_is_contiguous(src0) && ggml_is_contiguous(src1)) {
+            return true;
+        }
+        switch (t0) {
+            case GGML_TYPE_F32:
+            case GGML_TYPE_F16:
+#ifdef GGML_SYCL_HAS_BF16
+            case GGML_TYPE_BF16:
+#endif
+            case GGML_TYPE_I16:
+            case GGML_TYPE_I32:
+            case GGML_TYPE_F8_E4M3:
+                return true;
+            case GGML_TYPE_Q8_0:
+            case GGML_TYPE_Q5_0:
+            case GGML_TYPE_Q5_1:
+            case GGML_TYPE_Q4_0:
+            case GGML_TYPE_Q4_1:
+            case GGML_TYPE_Q1_0:
+            case GGML_TYPE_Q2_0:
+            case GGML_TYPE_MXFP4:
+            case GGML_TYPE_NVFP4:
+            case GGML_TYPE_Q2_K:
+            case GGML_TYPE_Q3_K:
+            case GGML_TYPE_Q4_K:
+            case GGML_TYPE_Q5_K:
+            case GGML_TYPE_Q6_K:
+            case GGML_TYPE_IQ2_XXS:
+            case GGML_TYPE_IQ2_XS:
+            case GGML_TYPE_IQ2_S:
+            case GGML_TYPE_IQ3_XXS:
+            case GGML_TYPE_IQ1_S:
+            case GGML_TYPE_IQ1_M:
+            case GGML_TYPE_IQ4_NL:
+            case GGML_TYPE_IQ3_S:
+            case GGML_TYPE_IQ4_XS: {
+                const int64_t qk = ggml_blck_size(t0);
+                const size_t  ts = ggml_type_size(t0);
+                return qk > 0 &&
+                       ne % qk == 0 &&
+                       src0->ne[0] % qk == 0 &&
+                       src1->ne[0] % qk == 0 &&
+                       src0->nb[0] == ts &&
+                       src1->nb[0] == ts &&
+                       (ggml_sycl_kv_reorder_seg(src0) == 0 || src0->ne[0] == src1->ne[0]);
+            }
+            default:
+                return false;
+        }
+    }
+
+    if ((t0 == GGML_TYPE_F32 || t0 == GGML_TYPE_F16
+#ifdef GGML_SYCL_HAS_BF16
+         || (t0 == GGML_TYPE_BF16 && t1 != GGML_TYPE_Q4_0 && t1 != GGML_TYPE_Q4_1 && t1 != GGML_TYPE_Q8_0)
+#endif
+        ) && ggml_sycl_can_quantize_rows_sycl(t1)) {
+        const int64_t qk    = ggml_blck_size(t1);
+        const int     kvseg = ggml_sycl_kv_reorder_seg(src1);
+        if (kvseg > 0 &&
+            ((t1 != GGML_TYPE_Q4_0 && t1 != GGML_TYPE_Q5_1 && t1 != GGML_TYPE_Q8_0) ||
+             kvseg % qk != 0 || (kvseg & (kvseg - 1)) != 0 || src1->ne[0] % kvseg != 0)) {
+            return false;
+        }
+        return qk > 0 &&
+               ne % qk == 0 &&
+               src0->ne[0] % qk == 0 &&
+               src1->ne[0] % qk == 0 &&
+               src1->nb[0] == ggml_type_size(t1);
+    }
+
+    if (t1 == GGML_TYPE_F32) {
+        switch (t0) {
+            case GGML_TYPE_Q4_0:
+            case GGML_TYPE_Q5_1:
+            case GGML_TYPE_Q8_0: {
+                const int kvseg = ggml_sycl_kv_reorder_seg(src0);
+                if (kvseg > 0) {
+                    if (ne > UINT32_MAX) {
+                        return false;
+                    }
+                    const int64_t qk = ggml_blck_size(t0);
+                    if (!ggml_is_contiguous(src1) ||
+                        kvseg % qk != 0 ||
+                        (kvseg & (kvseg - 1)) != 0 ||
+                        src0->ne[0] % kvseg != 0 ||
+                        ne % qk != 0) {
+                        return false;
+                    }
+                    if (t0 != GGML_TYPE_Q8_0) {
+                        return ggml_is_contiguous(src0);
+                    }
+                    if (ggml_is_contiguous(src0)) {
+                        return true;
+                    }
+                    return !ggml_is_contiguously_allocated(src0) &&
+                           src0->nb[0] == ggml_type_size(t0) &&
+                           (src0->ne[0] & (src0->ne[0] - 1)) == 0;
+                }
+                [[fallthrough]];
+            }
+            case GGML_TYPE_Q4_1:
+            case GGML_TYPE_Q5_0:
+            case GGML_TYPE_Q2_0:
+            case GGML_TYPE_MXFP4: {
+                const int64_t qk = ggml_blck_size(t0);
+                return qk > 0 &&
+                       ne % qk == 0 &&
+                       src0->ne[0] % qk == 0 &&
+                       src1->ne[0] % qk == 0 &&
+                       src0->nb[0] == ggml_type_size(t0) &&
+                       src1->nb[0] == sizeof(float);
+            }
+            default:
+                break;
+        }
+    }
+
+    return (t0 == GGML_TYPE_F32 && (t1 == GGML_TYPE_F16 || t1 == GGML_TYPE_I32 || t1 == GGML_TYPE_F8_E4M3)) ||
+           (t0 == GGML_TYPE_F16 && (t1 == GGML_TYPE_F32 || t1 == GGML_TYPE_F8_E4M3)) ||
+           (t0 == GGML_TYPE_I32 && t1 == GGML_TYPE_F32) ||
+           (t0 == GGML_TYPE_F8_E4M3 && (t1 == GGML_TYPE_F32 || t1 == GGML_TYPE_F16))
+#ifdef GGML_SYCL_HAS_BF16
+           || (t0 == GGML_TYPE_BF16 && (t1 == GGML_TYPE_F32 || t1 == GGML_TYPE_F16 || t1 == GGML_TYPE_F8_E4M3)) ||
+           ((t0 == GGML_TYPE_F32 || t0 == GGML_TYPE_F16 || t0 == GGML_TYPE_F8_E4M3) && t1 == GGML_TYPE_BF16)
+#endif
+        ;
+}
+
 void ggml_sycl_cpy(ggml_backend_sycl_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1) try {
     // Unlike other operators ggml_sycl_cpy takes 2 distinct tensors instead of a dst ggml_tensor and rely on its src field
     GGML_SYCL_DEBUG("ggml_sycl_cpy: src0->type=%s, src1->type=%s\n",
         ggml_type_name(src0->type), ggml_type_name(src1->type));
+    GGML_ASSERT(ggml_sycl_cpy_supported(src0, src1));
     const int64_t ne = ggml_nelements(src0);
-    GGML_ASSERT(ne == ggml_nelements(src1));
 
     GGML_TENSOR_BINARY_OP_LOCALS01;
 

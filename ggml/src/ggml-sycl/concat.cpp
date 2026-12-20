@@ -446,7 +446,48 @@ bool ggml_sycl_conv_fold_enabled() {
     return on;
 }
 
+bool ggml_sycl_concat_supported(const ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    const int           dim  = ggml_get_op_params_i32(dst, 0);
+    if (src0 == nullptr || src1 == nullptr || src0->type != dst->type || src1->type != dst->type) {
+        return false;
+    }
+    if (dim < 0 || dim > 3 || !ggml_is_contiguous(dst)) {
+        return false;
+    }
+    switch (dst->type) {
+        case GGML_TYPE_F32:
+        case GGML_TYPE_F16:
+#ifdef GGML_SYCL_HAS_BF16
+        case GGML_TYPE_BF16:
+#endif
+        case GGML_TYPE_I32:
+        case GGML_TYPE_I16:
+        case GGML_TYPE_I64:
+        case GGML_TYPE_I8:
+            return true;
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q5_1:
+        case GGML_TYPE_Q8_0: {
+            const int64_t qk = ggml_blck_size(dst->type);
+            const size_t  ts = ggml_type_size(dst->type);
+            return qk > 0 &&
+                   src0->ne[0] % qk == 0 && src1->ne[0] % qk == 0 && dst->ne[0] % qk == 0 &&
+                   src0->nb[0] == ts && src1->nb[0] == ts && dst->nb[0] == ts &&
+                   ggml_sycl_kv_reorder_seg(src0) == 0 &&
+                   ggml_sycl_kv_reorder_seg(src1) == 0 &&
+                   ggml_sycl_kv_reorder_seg(dst) == 0;
+        }
+        default:
+            return false;
+    }
+}
+
 void ggml_sycl_op_concat(ggml_backend_sycl_context & ctx, ggml_tensor *dst, const ggml_tensor * gather) {
+    GGML_ASSERT(ggml_sycl_concat_supported(dst));
     switch (dst->type) {
     case GGML_TYPE_F32:
         concat_impl_sycl<float>(ctx, dst, gather);

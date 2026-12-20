@@ -6,6 +6,7 @@
 void ggml_sycl_add_id(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
 void ggml_sycl_op_col2im_1d(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
 
+bool ggml_sycl_concat_supported(const ggml_tensor * dst);
 void ggml_sycl_op_concat(ggml_backend_sycl_context & ctx, ggml_tensor * dst,
                          const ggml_tensor * gather = nullptr);
 // GGML_SYCL_CONV_FOLD=0 disables the conv-state gather fold (same-binary control).
@@ -84,6 +85,7 @@ void ggml_sycl_rope_back(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
 void ggml_sycl_rope_fused(ggml_backend_sycl_context & ctx, ggml_tensor * dst, ggml_tensor * set_rows);
 
 void ggml_sycl_op_set(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
+bool ggml_sycl_set_rows_supported(const ggml_tensor * dst);
 void ggml_sycl_op_set_rows(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
 bool ggml_sycl_set_rows_uses_host(const ggml_tensor * dst);
 

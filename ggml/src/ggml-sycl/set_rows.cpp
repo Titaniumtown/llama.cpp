@@ -678,11 +678,9 @@ bool ggml_sycl_set_rows_uses_host(const ggml_tensor * dst) {
 }
 
 void ggml_sycl_op_set_rows(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+    GGML_ASSERT(ggml_sycl_set_rows_supported(dst));
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
-
-    GGML_ASSERT(dst->src[0]->type == GGML_TYPE_F32 || dst->src[0]->type == GGML_TYPE_F16);
-    GGML_ASSERT(dst->src[1]->type == GGML_TYPE_I64 || dst->src[1]->type == GGML_TYPE_I32);
 
     // The codebook families quantize on the HOST here (set_rows_sycl_iq_host and the
     // iq3/iq1 _ref quantizers), and those functions GGML_ASSERT that their grid/map
@@ -717,5 +715,75 @@ void ggml_sycl_op_set_rows(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
         } else {
             set_rows_sycl<float, int32_t>(ctx, src0, src1, dst);
         }
+    }
+}
+
+bool ggml_sycl_set_rows_supported(const ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    if (src0 == nullptr || src1 == nullptr) {
+        return false;
+    }
+    if ((src0->type != GGML_TYPE_F32 && src0->type != GGML_TYPE_F16) ||
+        (src1->type != GGML_TYPE_I64 && src1->type != GGML_TYPE_I32)) {
+        return false;
+    }
+    const size_t ts1 = ggml_type_size(src1->type);
+    if (src0->nb[0] != ggml_type_size(src0->type) ||
+        src1->nb[0] != ts1 ||
+        src1->nb[1] % ts1 != 0 ||
+        src1->nb[2] % ts1 != 0 ||
+        dst->nb[0] != ggml_type_size(dst->type)) {
+        return false;
+    }
+    const int64_t qk = ggml_blck_size(dst->type);
+    const int     kvseg = ggml_sycl_kv_reorder_seg(dst);
+    switch (dst->type) {
+        case GGML_TYPE_F32:
+        case GGML_TYPE_F16:
+#ifdef GGML_SYCL_HAS_BF16
+        case GGML_TYPE_BF16:
+#endif
+        case GGML_TYPE_F8_E4M3:
+            return kvseg == 0;
+        case GGML_TYPE_Q8_0:
+        case GGML_TYPE_Q5_1:
+        case GGML_TYPE_Q4_0:
+            if (kvseg > 0 && (kvseg % qk != 0 || dst->ne[0] % kvseg != 0)) {
+                return false;
+            }
+            [[fallthrough]];
+        case GGML_TYPE_Q1_0:
+        case GGML_TYPE_Q2_0:
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q4_1:
+        case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_MXFP4:
+        case GGML_TYPE_NVFP4:
+            if (dst->type != GGML_TYPE_Q8_0 && dst->type != GGML_TYPE_Q5_1 &&
+                dst->type != GGML_TYPE_Q4_0 && kvseg != 0) {
+                return false;
+            }
+            return qk > 0 && src0->ne[0] % qk == 0;
+        case GGML_TYPE_Q2_K:
+        case GGML_TYPE_Q3_K:
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_Q6_K:
+        case GGML_TYPE_IQ2_XXS:
+        case GGML_TYPE_IQ2_XS:
+        case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_IQ3_XXS:
+        case GGML_TYPE_IQ3_S:
+        case GGML_TYPE_IQ1_S:
+        case GGML_TYPE_IQ1_M:
+        case GGML_TYPE_IQ4_XS:
+            return kvseg == 0 &&
+                   qk > 0 &&
+                   src0->ne[0] % qk == 0 &&
+                   ggml_is_contiguous(src0) &&
+                   ggml_is_contiguous(src1);
+        default:
+            return false;
     }
 }

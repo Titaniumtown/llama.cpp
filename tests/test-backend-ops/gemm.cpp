@@ -1998,6 +1998,8 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
             }
         }
     }
+    // Single-column non-ESIMD / reorder DMMV coverage including Q1_0 multi-row
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q1_0, GGML_TYPE_F32, 1000, 1, 1024, {1, 1}, {1, 1}));
     // prefill-shape GEMMs (the f16 GEMM library path) on the production weights: every DPAS on the
     // device takes part, so a wrong output channel of one EU fails these (test_mul_mat_gemm_max)
     for (ggml_type type : { GGML_TYPE_F16, GGML_TYPE_Q4_K }) {

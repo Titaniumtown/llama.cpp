@@ -15,6 +15,7 @@
 #include "ops.hpp"
 
 #include <cstdlib>
+#include <type_traits>
 
 static inline size_t elem_size(ggml_type t) {
     return ggml_type_size(t) / ggml_blck_size(t);
@@ -22,24 +23,24 @@ static inline size_t elem_size(ggml_type t) {
 
 template <typename T>
 static void concat_T_dim0(const T *x, const T *y, T *dst,
-                            const int ne0, const int ne00,
+                            const int64_t ne0, const int64_t ne00,
                             const sycl::nd_item<3> &item_ct1) {
-  int nidx = item_ct1.get_local_id(2) +
-             item_ct1.get_group(2) * item_ct1.get_local_range(2);
+  int64_t nidx = (int64_t) item_ct1.get_local_id(2) +
+                 (int64_t) item_ct1.get_group(2) * item_ct1.get_local_range(2);
   if (nidx >= ne0) {
     return;
   }
   // operation
-  int offset_dst = nidx + item_ct1.get_group(1) * ne0 +
-                   item_ct1.get_group(0) * ne0 * item_ct1.get_group_range(1);
+  int64_t offset_dst = nidx + (int64_t) item_ct1.get_group(1) * ne0 +
+                       (int64_t) item_ct1.get_group(0) * ne0 * (int64_t) item_ct1.get_group_range(1);
   if (nidx < ne00) { // src0
-    int offset_src = nidx + item_ct1.get_group(1) * ne00 +
-                     item_ct1.get_group(0) * ne00 * item_ct1.get_group_range(1);
+    int64_t offset_src = nidx + (int64_t) item_ct1.get_group(1) * ne00 +
+                         (int64_t) item_ct1.get_group(0) * ne00 * (int64_t) item_ct1.get_group_range(1);
     dst[offset_dst] = x[offset_src];
   } else {
-    int offset_src =
-        nidx - ne00 + item_ct1.get_group(1) * (ne0 - ne00) +
-        item_ct1.get_group(0) * (ne0 - ne00) * item_ct1.get_group_range(1);
+    int64_t offset_src =
+        nidx - ne00 + (int64_t) item_ct1.get_group(1) * (ne0 - ne00) +
+        (int64_t) item_ct1.get_group(0) * (ne0 - ne00) * (int64_t) item_ct1.get_group_range(1);
     dst[offset_dst] = y[offset_src];
   }
 }
@@ -52,22 +53,35 @@ static void concat_T_dim0(const T *x, const T *y, T *dst,
 // gridDim=(1, 10240, 1) x 256 work-items, i.e. 2.62M work-items of which 40960 (1.6%) do
 // any work. Flattening the iteration over dst keeps every lane busy and turns the op back
 // into the ~160 KB copy it actually is.
-template <typename T>
+template <typename T, bool SmallIdx>
 static void concat_T_dim0_flat(const T * x, const T * y, T * dst,
                                const int64_t ne0, const int64_t ne00, const int64_t nelem,
                                const int32_t * s0_rows, const int64_t ne1, const int64_t s0_row_elems,
+                               const sycl::uint3 ne0_fd, const sycl::uint3 ne1_fd,
                                const sycl::nd_item<1> & item_ct1) {
   const int64_t i = item_ct1.get_global_linear_id();
   if (i >= nelem) {
     return;
   }
-  const int64_t row = i / ne0;
-  const int64_t col = i - row * ne0;
+  int64_t row, col;
+  if constexpr (SmallIdx) {
+      const sycl::uint2 dm = fast_div_modulo((uint32_t) i, ne0_fd);
+      row = (int64_t) dm.x();
+      col = (int64_t) dm.y();
+  } else {
+      row = i / ne0;
+      col = i - row * ne0;
+  }
   if (col < ne00) {  // src0
     // s0_rows folds away a preceding GET_ROWS: x is then the state cache itself and
     // this sequence's row is selected here. The branch is on a kernel-wide constant.
     if (s0_rows) {
-      const int64_t i2 = row / ne1;
+      int64_t i2;
+      if constexpr (SmallIdx) {
+          i2 = (int64_t) fastdiv((uint32_t) row, ne1_fd);
+      } else {
+          i2 = row / ne1;
+      }
       dst[i] = x[(int64_t) s0_rows[i2] * s0_row_elems + (row - i2 * ne1) * ne00 + col];
       return;
     }
@@ -79,75 +93,87 @@ static void concat_T_dim0_flat(const T * x, const T * y, T * dst,
 
 template <typename T>
 static void concat_T_dim1(const T *x, const T *y, T *dst,
-                            const int ne0, const int ne01,
+                            const int64_t ne0, const int64_t ne01,
                             const sycl::nd_item<3> &item_ct1) {
-  int nidx = item_ct1.get_local_id(2) +
-             item_ct1.get_group(2) * item_ct1.get_local_range(2);
+  int64_t nidx = (int64_t) item_ct1.get_local_id(2) +
+                 (int64_t) item_ct1.get_group(2) * item_ct1.get_local_range(2);
   if (nidx >= ne0) {
     return;
   }
   // operation
-  int offset_dst = nidx + item_ct1.get_group(1) * ne0 +
-                   item_ct1.get_group(0) * ne0 * item_ct1.get_group_range(1);
+  int64_t offset_dst = nidx + (int64_t) item_ct1.get_group(1) * ne0 +
+                       (int64_t) item_ct1.get_group(0) * ne0 * (int64_t) item_ct1.get_group_range(1);
   if (item_ct1.get_group(1) < (size_t) ne01) { // src0
-    int offset_src =
-        nidx + item_ct1.get_group(1) * ne0 + item_ct1.get_group(0) * ne0 * ne01;
+    int64_t offset_src =
+        nidx + (int64_t) item_ct1.get_group(1) * ne0 + (int64_t) item_ct1.get_group(0) * ne0 * ne01;
     dst[offset_dst] = x[offset_src];
   } else {
-    int offset_src =
-        nidx + (item_ct1.get_group(1) - ne01) * ne0 +
-        item_ct1.get_group(0) * ne0 * (item_ct1.get_group_range(1) - ne01);
+    int64_t offset_src =
+        nidx + ((int64_t) item_ct1.get_group(1) - ne01) * ne0 +
+        (int64_t) item_ct1.get_group(0) * ne0 * ((int64_t) item_ct1.get_group_range(1) - ne01);
     dst[offset_dst] = y[offset_src];
   }
 }
 
 template <typename T>
 static void concat_T_dim2(const T *x, const T *y, T *dst,
-                            const int ne0, const int ne02,
+                            const int64_t ne0, const int64_t ne02,
                             const sycl::nd_item<3> &item_ct1) {
-  int nidx = item_ct1.get_local_id(2) +
-             item_ct1.get_group(2) * item_ct1.get_local_range(2);
+  int64_t nidx = (int64_t) item_ct1.get_local_id(2) +
+                 (int64_t) item_ct1.get_group(2) * item_ct1.get_local_range(2);
   if (nidx >= ne0) {
     return;
   }
   // operation
-  int offset_dst = nidx + item_ct1.get_group(1) * ne0 +
-                   item_ct1.get_group(0) * ne0 * item_ct1.get_group_range(1);
+  int64_t offset_dst = nidx + (int64_t) item_ct1.get_group(1) * ne0 +
+                       (int64_t) item_ct1.get_group(0) * ne0 * (int64_t) item_ct1.get_group_range(1);
   if (item_ct1.get_group(0) < (size_t) ne02) { // src0
-    int offset_src = nidx + item_ct1.get_group(1) * ne0 +
-                     item_ct1.get_group(0) * ne0 * item_ct1.get_group_range(1);
+    int64_t offset_src = nidx + (int64_t) item_ct1.get_group(1) * ne0 +
+                         (int64_t) item_ct1.get_group(0) * ne0 * (int64_t) item_ct1.get_group_range(1);
     dst[offset_dst] = x[offset_src];
   } else {
-    int offset_src =
-        nidx + item_ct1.get_group(1) * ne0 +
-        (item_ct1.get_group(0) - ne02) * ne0 * item_ct1.get_group_range(1);
+    int64_t offset_src =
+        nidx + (int64_t) item_ct1.get_group(1) * ne0 +
+        ((int64_t) item_ct1.get_group(0) - ne02) * ne0 * (int64_t) item_ct1.get_group_range(1);
     dst[offset_dst] = y[offset_src];
   }
 }
 
 template <typename T>
 static void concat_T_sycl(const T *x, const T *y, T *dst,
-                            int ne00, int ne01, int ne02, int ne0, int ne1,
-                            int ne2, int dim, queue_ptr stream,
+                            int64_t ne00, int64_t ne01, int64_t ne02, int64_t ne0, int64_t ne1,
+                            int64_t ne2, int dim, queue_ptr stream,
                             const int32_t * s0_rows = nullptr, int64_t s0_row_elems = 0) {
   // only the dim-0 flat form below implements the fold
   GGML_ASSERT(s0_rows == nullptr || dim == 0);
-  int num_blocks = (ne0 + SYCL_CONCAT_BLOCK_SIZE - 1) / SYCL_CONCAT_BLOCK_SIZE;
-  sycl::range<3> gridDim(ne2, ne1, num_blocks);
+  size_t num_blocks = ((size_t) ne0 + SYCL_CONCAT_BLOCK_SIZE - 1) / SYCL_CONCAT_BLOCK_SIZE;
+  sycl::range<3> gridDim((size_t) ne2, (size_t) ne1, num_blocks);
   switch (dim) {
   case 0: {
       // one work-item per dst element, so a short first dimension does not idle the launch
-      const int64_t nelem = (int64_t) ne0 * ne1 * ne2;
+      const int64_t nelem  = ne0 * ne1 * ne2;
       const int64_t nwg    = (nelem + SYCL_CONCAT_BLOCK_SIZE - 1) / SYCL_CONCAT_BLOCK_SIZE;
       const int64_t ne0_l  = ne0;
       const int64_t ne00_l = ne00;
       const int64_t ne1_l  = ne1;
-      stream->parallel_for(
-          sycl::nd_range<1>(sycl::range<1>(nwg * SYCL_CONCAT_BLOCK_SIZE),
-                            sycl::range<1>(SYCL_CONCAT_BLOCK_SIZE)),
-          [=](sycl::nd_item<1> item_ct1) {
-              concat_T_dim0_flat<T>(x, y, dst, ne0_l, ne00_l, nelem, s0_rows, ne1_l, s0_row_elems, item_ct1);
-          });
+      const bool    small_idx = nelem > 0 && nelem <= INT32_MAX;
+      const sycl::uint3 ne0_fd = small_idx ? init_fastdiv_values((uint64_t) ne0_l) : sycl::uint3{0, 0, 0};
+      const sycl::uint3 ne1_fd = small_idx ? init_fastdiv_values((uint64_t) ne1_l) : sycl::uint3{0, 0, 0};
+      const auto launch_dim0 = [&](auto small_tag) {
+          constexpr bool SmallIdx = decltype(small_tag)::value;
+          stream->parallel_for(
+              sycl::nd_range<1>(sycl::range<1>((size_t) nwg * SYCL_CONCAT_BLOCK_SIZE),
+                                sycl::range<1>(SYCL_CONCAT_BLOCK_SIZE)),
+              [=](sycl::nd_item<1> item_ct1) {
+                  concat_T_dim0_flat<T, SmallIdx>(x, y, dst, ne0_l, ne00_l, nelem, s0_rows, ne1_l,
+                                                  s0_row_elems, ne0_fd, ne1_fd, item_ct1);
+              });
+      };
+      if (small_idx) {
+          launch_dim0(std::true_type{});
+      } else {
+          launch_dim0(std::false_type{});
+      }
       break;
   }
   case 1:
@@ -169,7 +195,7 @@ static void concat_T_sycl(const T *x, const T *y, T *dst,
 // WARP_SIZE and launches one work-group per (i1,i2,i3), which at ne0 = 7 means
 // ne1*ne2*ne3 work-groups that each idle 9 of their 16 lanes. This is the same fix
 // concat_T_dim0_flat already carries on the contiguous side.
-template <typename T>
+template <typename T, bool SmallIdx>
 static void concat_T_non_cont_flat(const char * src0, const char * src1, char * dst,
                                    const int64_t ne00, const int64_t ne01, const int64_t ne02,
                                    const int64_t ne03, const uint64_t nb00, const uint64_t nb01,
@@ -180,18 +206,30 @@ static void concat_T_non_cont_flat(const char * src0, const char * src1, char * 
                                    const uint64_t nb3, const int64_t o0, const int64_t o1,
                                    const int64_t o2, const int64_t o3, const int64_t nelem,
                                    const int32_t * s0_rows,
+                                   const sycl::uint3 ne0_fd, const sycl::uint3 ne1_fd, const sycl::uint3 ne2_fd,
                                    const sycl::nd_item<1> & item_ct1) {
   const int64_t idx = item_ct1.get_global_linear_id();
   if (idx >= nelem) {
     return;
   }
 
-  const int64_t r0 = idx / ne0;
-  const int64_t i0 = idx - r0 * ne0;
-  const int64_t r1 = r0 / ne1;
-  const int64_t i1 = r0 - r1 * ne1;
-  const int64_t i3 = r1 / ne2;
-  const int64_t i2 = r1 - i3 * ne2;
+  int64_t i0, i1, i2, i3;
+  if constexpr (SmallIdx) {
+      sycl::uint2 dm = fast_div_modulo((uint32_t) idx, ne0_fd);
+      i0 = (int64_t) dm.y();
+      dm = fast_div_modulo(dm.x(), ne1_fd);
+      i1 = (int64_t) dm.y();
+      dm = fast_div_modulo(dm.x(), ne2_fd);
+      i2 = (int64_t) dm.y();
+      i3 = (int64_t) dm.x();
+  } else {
+      const int64_t r0 = idx / ne0;
+      i0 = idx - r0 * ne0;
+      const int64_t r1 = r0 / ne1;
+      i1 = r0 - r1 * ne1;
+      i3 = r1 / ne2;
+      i2 = r1 - i3 * ne2;
+  }
 
   // s0_rows folds away a preceding GET_ROWS: src0 is then the state cache itself rather
   // than a gathered copy of it, and this sequence's row is selected here instead of by a
@@ -221,7 +259,7 @@ static void concat_T_sycl_non_cont(
     uint64_t nb11, uint64_t nb12, uint64_t nb13, int64_t ne0, int64_t ne1,
     int64_t ne2, int64_t ne3, uint64_t nb0, uint64_t nb1, uint64_t nb2,
     uint64_t nb3, int32_t dim, const int32_t * s0_rows = nullptr) {
-  sycl::range<3> gridDim(ne3, ne2, ne1);
+  sycl::range<3> gridDim((size_t) ne3, (size_t) ne2, (size_t) ne1);
   // the fold is only wired into the flat path below; the detector restricts itself to
   // shapes that take it, so reaching the per-row form with a row index is a bug
   GGML_ASSERT(s0_rows == nullptr || ne0 < WARP_SIZE);
@@ -240,14 +278,27 @@ static void concat_T_sycl_non_cont(
       o[dim]       = dim == 0 ? ne00 : (dim == 1 ? ne01 : (dim == 2 ? ne02 : ne03));
       const int64_t o0 = o[0], o1 = o[1], o2 = o[2], o3 = o[3];
 
-      stream->parallel_for(
-          sycl::nd_range<1>(sycl::range<1>(nwg * SYCL_CONCAT_BLOCK_SIZE),
-                            sycl::range<1>(SYCL_CONCAT_BLOCK_SIZE)),
-          [=](sycl::nd_item<1> item_ct1) {
-              concat_T_non_cont_flat<T>(src0, src1, dst, ne00, ne01, ne02, ne03, nb00, nb01, nb02, nb03,
-                                        nb10, nb11, nb12, nb13, ne0, ne1, ne2, nb0, nb1, nb2, nb3,
-                                        o0, o1, o2, o3, nelem, s0_rows, item_ct1);
-          });
+      const bool        small_idx = nelem > 0 && nelem <= INT32_MAX;
+      const sycl::uint3 ne0_fd    = small_idx ? init_fastdiv_values((uint64_t) ne0) : sycl::uint3{0, 0, 0};
+      const sycl::uint3 ne1_fd    = small_idx ? init_fastdiv_values((uint64_t) ne1) : sycl::uint3{0, 0, 0};
+      const sycl::uint3 ne2_fd    = small_idx ? init_fastdiv_values((uint64_t) ne2) : sycl::uint3{0, 0, 0};
+      const auto launch_non_cont_flat = [&](auto small_tag) {
+          constexpr bool SmallIdx = decltype(small_tag)::value;
+          stream->parallel_for(
+              sycl::nd_range<1>(sycl::range<1>((size_t) nwg * SYCL_CONCAT_BLOCK_SIZE),
+                                sycl::range<1>(SYCL_CONCAT_BLOCK_SIZE)),
+              [=](sycl::nd_item<1> item_ct1) {
+                  concat_T_non_cont_flat<T, SmallIdx>(src0, src1, dst, ne00, ne01, ne02, ne03, nb00, nb01, nb02,
+                                                      nb03, nb10, nb11, nb12, nb13, ne0, ne1, ne2, nb0, nb1, nb2,
+                                                      nb3, o0, o1, o2, o3, nelem, s0_rows, ne0_fd, ne1_fd, ne2_fd,
+                                                      item_ct1);
+              });
+      };
+      if (small_idx) {
+          launch_non_cont_flat(std::true_type{});
+      } else {
+          launch_non_cont_flat(std::false_type{});
+      }
       return;
   }
 
@@ -256,7 +307,7 @@ static void concat_T_sycl_non_cont(
   // is used.
   const int64_t ne0_pad   = GGML_PAD(ne0, WARP_SIZE);
   const int64_t block_ne0 = ne0_pad < SYCL_CONCAT_BLOCK_SIZE ? ne0_pad : (int64_t) SYCL_CONCAT_BLOCK_SIZE;
-  sycl::range<3> blockDim(1, 1, block_ne0);
+  sycl::range<3> blockDim(1, 1, (size_t) block_ne0);
 
   stream->parallel_for(sycl::nd_range<3>(gridDim * blockDim, blockDim), [=](sycl::nd_item<3> item_ct1) {
       int64_t i3 = item_ct1.get_group(0);
@@ -268,7 +319,7 @@ static void concat_T_sycl_non_cont(
 
       const T * x;
 
-      for (int i0 = item_ct1.get_local_id(2); i0 < ne0; i0 += item_ct1.get_local_range(2)) {
+      for (int64_t i0 = (int64_t) item_ct1.get_local_id(2); i0 < ne0; i0 += (int64_t) item_ct1.get_local_range(2)) {
           if (i0 < ne00 && i1 < ne01 && i2 < ne02 && i3 < ne03) {
               x = (const T *) (src0 + (i3) *nb03 + (i2) *nb02 + (i1) *nb01 + (i0) *nb00);
           } else {
@@ -313,7 +364,7 @@ void concat_impl_sycl(ggml_backend_sycl_context & ctx, ggml_tensor *dst, const g
         // would have to be added to the folded address; the detector rejects ne[3] != 1
         const int64_t s0_row_elems = gather != nullptr ? (int64_t) (gather->src[0]->nb[1] / type_size) : 0;
         if (dim != 3) {
-            for (int i3 = 0; i3 < dst->ne[3]; i3++) {
+            for (int64_t i3 = 0; i3 < dst->ne[3]; i3++) {
                 concat_T_sycl<T>(s0_rows ? (const T *) s0_data : src0_d + i3 * (src0->nb[3] / type_size), src1_d + i3 * (src1->nb[3] / type_size),
                                 dst_d + i3 * (dst->nb[3] / type_size), src0->ne[0], src0->ne[1], src0->ne[2], dst->ne[0],
                                 dst->ne[1], dst->ne[2], dim, stream, s0_rows, s0_row_elems);
@@ -349,8 +400,8 @@ static void concat_impl_q_sycl(ggml_backend_sycl_context & ctx, ggml_tensor * ds
     GGML_ASSERT(src1->ne[0] % qk == 0);
     GGML_ASSERT(dst->ne[0] % qk == 0);
 
-    const int ne00_blk = src0->ne[0] / qk;
-    const int ne0_blk  = dst->ne[0] / qk;
+    const int64_t ne00_blk = src0->ne[0] / qk;
+    const int64_t ne0_blk  = dst->ne[0] / qk;
 
     if (ggml_is_contiguous(src0) && ggml_is_contiguous(src1)) {
         const block_t * src0_d = (const block_t *) src0->data;
@@ -359,7 +410,7 @@ static void concat_impl_q_sycl(ggml_backend_sycl_context & ctx, ggml_tensor * ds
         const size_t type_size = sizeof(block_t);
 
         if (dim != 3) {
-            for (int i3 = 0; i3 < dst->ne[3]; i3++) {
+            for (int64_t i3 = 0; i3 < dst->ne[3]; i3++) {
                 concat_T_sycl<block_t>(
                     src0_d + i3 * (src0->nb[3] / type_size),
                     src1_d + i3 * (src1->nb[3] / type_size),

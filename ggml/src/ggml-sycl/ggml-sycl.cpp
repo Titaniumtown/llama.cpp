@@ -11307,6 +11307,13 @@ static bool check_graph_compatibility(ggml_backend_sycl_context * ctx, ggml_cgra
                 }
 #endif
                 break;
+            case GGML_OP_SET_ROWS:
+                if (ggml_sycl_set_rows_uses_host(node)) {
+                    GGML_LOG_DEBUG("%s: disabling SYCL graphs due to host wait in %s (%s)\n", __func__,
+                                   ggml_op_name(node_op), ggml_type_name(node->type));
+                    return false;
+                }
+                break;
             case GGML_OP_OUT_PROD:
             case GGML_OP_CONV_3D:
             case GGML_OP_SOLVE_TRI:

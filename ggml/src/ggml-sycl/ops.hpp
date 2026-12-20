@@ -80,6 +80,7 @@ void ggml_sycl_rope_fused(ggml_backend_sycl_context & ctx, ggml_tensor * dst, gg
 
 void ggml_sycl_op_set(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
 void ggml_sycl_op_set_rows(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
+bool ggml_sycl_set_rows_uses_host(const ggml_tensor * dst);
 
 void ggml_sycl_op_soft_max(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
 void ggml_sycl_op_soft_max_back(ggml_backend_sycl_context & ctx, ggml_tensor * dst);

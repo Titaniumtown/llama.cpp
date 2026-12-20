@@ -699,7 +699,7 @@ static void dequantize_block_nc_sycl(const void *    vx,
 // issues one narrow load and one narrow store, and nothing can merge them. Giving an item a
 // contiguous run instead lets the compiler widen the accesses, while a subgroup still covers a
 // contiguous span so coalescing is unchanged. No sycl::vec, so bf16 needs no special case.
-template <typename src_t, typename dst_t, int w>
+template <typename src_t, typename dst_t, int w, bool Sat = false>
 static void convert_unary_nc(const void * __restrict__ vx, dst_t * __restrict__ y, const int64_t ne00, const int64_t ne01,
                           const int64_t ne02, const int64_t s01, const int64_t s02, const int64_t s03,
                           const sycl::nd_item<3> & item_ct1) {
@@ -718,16 +718,24 @@ static void convert_unary_nc(const void * __restrict__ vx, dst_t * __restrict__ 
 
     const int64_t stride = work_group_size * item_ct1.get_group_range(2) * w;
 
+    auto convert_elem = [](src_t val) -> dst_t {
+        if constexpr (Sat && std::is_same_v<dst_t, sycl::half>) {
+            return ggml_sycl_f32_to_f16_sat(static_cast<float>(val));
+        } else {
+            return ggml_sycl_cast<dst_t>(val);
+        }
+    };
+
     for (int64_t base = global_id * w; base < ne00; base += stride) {
         if (base + w <= ne00) {
 #pragma unroll
             for (int j = 0; j < w; ++j) {
-                y[iy + base + j] = ggml_sycl_cast<dst_t>(x[ix + base + j]);
+                y[iy + base + j] = convert_elem(x[ix + base + j]);
             }
         } else {
             // ragged tail: only the last item of the last group can land here
             for (int64_t i00 = base; i00 < ne00; ++i00) {
-                y[iy + i00] = ggml_sycl_cast<dst_t>(x[ix + i00]);
+                y[iy + i00] = convert_elem(x[ix + i00]);
             }
         }
     }
@@ -745,7 +753,7 @@ static inline int convert_unary_w() {
     return v;
 }
 
-template <typename src_t, typename dst_t, int w>
+template <typename src_t, typename dst_t, int w, bool Sat = false>
 static void convert_unary_nc_launch(const void * __restrict__ vx, dst_t * __restrict__ y,
                                     const int64_t ne00, const int64_t ne01, const int64_t ne02, const int64_t ne03,
                                     const int64_t s01, const int64_t s02, const int64_t s03, dpct::queue_ptr queue) {
@@ -760,11 +768,11 @@ static void convert_unary_nc_launch(const void * __restrict__ vx, dst_t * __rest
     sycl::range<3> workgroup_size(1, 1, downsized_workgroup);
 
     queue->parallel_for(sycl::nd_range<3>(global_size * workgroup_size, workgroup_size), [=](sycl::nd_item<3> item_ct1) {
-        convert_unary_nc<src_t, dst_t, w>(vx, y, ne00, ne01, ne02, s01, s02, s03, item_ct1);
+        convert_unary_nc<src_t, dst_t, w, Sat>(vx, y, ne00, ne01, ne02, s01, s02, s03, item_ct1);
     });
 }
 
-template <typename src_t, typename dst_t>
+template <typename src_t, typename dst_t, bool Sat = false>
 static void convert_unary_nc_sycl(const void * __restrict__ vx, dst_t * __restrict__ y,
                                   const int64_t ne00, const int64_t ne01, const int64_t ne02, const int64_t ne03,
                                   const int64_t s01, const int64_t s02, const int64_t s03, dpct::queue_ptr queue) {
@@ -780,18 +788,18 @@ static void convert_unary_nc_sycl(const void * __restrict__ vx, dst_t * __restri
 
     if (aligned) {
         switch (w) {
-            case 2: convert_unary_nc_launch<src_t, dst_t, 2>(vx, y, ne00, ne01, ne02, ne03, s01, s02, s03, queue); return;
-            case 4: convert_unary_nc_launch<src_t, dst_t, 4>(vx, y, ne00, ne01, ne02, ne03, s01, s02, s03, queue); return;
-            case 8: convert_unary_nc_launch<src_t, dst_t, 8>(vx, y, ne00, ne01, ne02, ne03, s01, s02, s03, queue); return;
+            case 2: convert_unary_nc_launch<src_t, dst_t, 2, Sat>(vx, y, ne00, ne01, ne02, ne03, s01, s02, s03, queue); return;
+            case 4: convert_unary_nc_launch<src_t, dst_t, 4, Sat>(vx, y, ne00, ne01, ne02, ne03, s01, s02, s03, queue); return;
+            case 8: convert_unary_nc_launch<src_t, dst_t, 8, Sat>(vx, y, ne00, ne01, ne02, ne03, s01, s02, s03, queue); return;
             default: break;
         }
     }
-    convert_unary_nc_launch<src_t, dst_t, 1>(vx, y, ne00, ne01, ne02, ne03, s01, s02, s03, queue);
+    convert_unary_nc_launch<src_t, dst_t, 1, Sat>(vx, y, ne00, ne01, ne02, ne03, s01, s02, s03, queue);
 }
 
-template <typename src_t, typename dst_t>
+template <typename src_t, typename dst_t, bool Sat = false>
 static void convert_unary_sycl(const void * vx, dst_t * y, const int64_t k, dpct::queue_ptr queue) {
-    convert_unary_nc_sycl<src_t>(vx, y, k, 1, 1, 1, k, k, k, queue);
+    convert_unary_nc_sycl<src_t, dst_t, Sat>(vx, y, k, 1, 1, 1, k, k, k, queue);
 }
 
 
@@ -1309,6 +1317,19 @@ to_fp16_sycl_t ggml_get_to_fp16_sycl(ggml_type type, ggml_tensor * dst) {
     return ggml_get_dequant_sycl<sycl::half>(type, dst);
 }
 
+to_fp16_sycl_t ggml_get_src1_to_fp16_sycl(ggml_type type, ggml_tensor * dst) {
+    switch (type) {
+        case GGML_TYPE_F32:
+            return convert_unary_sycl<float, sycl::half, true>;
+#ifdef GGML_SYCL_HAS_BF16
+        case GGML_TYPE_BF16:
+            return convert_unary_sycl<sycl::ext::oneapi::bfloat16, sycl::half, true>;
+#endif
+        default:
+            return ggml_get_to_fp16_sycl(type, dst);
+    }
+}
+
 to_fp32_sycl_t ggml_get_to_fp32_sycl(ggml_type type, ggml_tensor *dst) {
     return ggml_get_dequant_sycl<float>(type, dst);
 }
@@ -1351,5 +1372,18 @@ to_fp16_nc_sycl_t ggml_get_to_fp16_nc_sycl(ggml_type type) {
             return dequantize_block_nc_sycl<QK8_0, QR8_0, dequantize_q8_0>;
         default:
             return nullptr;
+    }
+}
+
+to_fp16_nc_sycl_t ggml_get_src1_to_fp16_nc_sycl(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_F32:
+            return convert_unary_nc_sycl<float, sycl::half, true>;
+#ifdef GGML_SYCL_HAS_BF16
+        case GGML_TYPE_BF16:
+            return convert_unary_nc_sycl<sycl::ext::oneapi::bfloat16, sycl::half, true>;
+#endif
+        default:
+            return ggml_get_to_fp16_nc_sycl(type);
     }
 }

@@ -374,7 +374,7 @@ static void unary_gated_op_flat_kernel(const T * x, const T * g, T * dst, sycl::
             dst[i] = v;
         }
         if constexpr (MIRROR) {
-            mir[i] = static_cast<sycl::half>(v);
+            mir[i] = ggml_sycl_f32_to_f16_sat(static_cast<float>(v));
         }
     }
     if constexpr (Q8) {
@@ -422,7 +422,7 @@ static void unary_gated_op_vec_kernel(const T * x, const T * g, T * dst, sycl::h
             sycl::vec<sycl::half, W> hv;
 #pragma unroll
             for (int c = 0; c < W; c++) {
-                hv[c] = static_cast<sycl::half>(ov[c]);
+                hv[c] = ggml_sycl_f32_to_f16_sat(static_cast<float>(ov[c]));
             }
             *reinterpret_cast<sycl::vec<sycl::half, W> *>(mir + i * W) = hv;
         }
@@ -485,7 +485,7 @@ static void unary_gated_op_generic_kernel(
             dst[i] = v;
         }
         if constexpr (MIRROR) {
-            mir[i] = static_cast<sycl::half>(v);
+            mir[i] = ggml_sycl_f32_to_f16_sat(static_cast<float>(v));
         }
     }
     if constexpr (Q8) {
@@ -1285,7 +1285,7 @@ static void fused_unary_mul_launch(const T * a, const T * b, T * dst, sycl::half
                     dst[i] = v;
                 }
                 if constexpr (MIRROR) {
-                    mir[i] = static_cast<sycl::half>(v);
+                    mir[i] = ggml_sycl_f32_to_f16_sat(static_cast<float>(v));
                 }
             }
             if constexpr (Q8) {

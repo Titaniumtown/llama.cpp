@@ -112,6 +112,7 @@
 #define MEM_SIZE_1G	0x40000000
 
 static bool g_sycl_loaded = false;
+static int g_all_sycl_device_count = -1;
 int g_ggml_sycl_debug = 0;
 int g_ggml_sycl_dev_debug = 0;
 int g_ggml_sycl_enable_optimize = 1;

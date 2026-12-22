@@ -294,6 +294,79 @@ static bool test_moe_replay(ggml_backend_t sycl, ggml_backend_t cpu, int64_t n, 
     return ok;
 }
 
+static bool test_moe_glu_replay(ggml_backend_t sycl, ggml_backend_t cpu, int64_t n, const char * label) {
+    constexpr int n_mats = 8;
+    constexpr int n_used = 4;
+    constexpr int64_t m = 256;
+    constexpr int64_t k = 512;
+
+    ggml_init_params params = {
+        /* .mem_size = */ ggml_tensor_overhead() * 24 + ggml_graph_overhead(),
+        /* .mem_base = */ nullptr,
+        /* .no_alloc = */ true,
+    };
+    ggml_context_ptr ctx(ggml_init(params));
+
+    ggml_tensor * wg   = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_IQ3_S, k, m, n_mats);
+    ggml_tensor * wu   = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_IQ3_S, k, m, n_mats);
+    ggml_tensor * b    = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, k, 1, n);
+    ggml_tensor * ids  = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, n_used, n);
+    ggml_tensor * gate = ggml_mul_mat_id(ctx.get(), wg, b, ids);
+    ggml_tensor * up   = ggml_mul_mat_id(ctx.get(), wu, b, ids);
+    ggml_tensor * out  = ggml_swiglu_split(ctx.get(), gate, up);
+
+    ggml_cgraph * gf = ggml_new_graph(ctx.get());
+    ggml_build_forward_expand(gf, out);
+
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), sycl));
+    if (!buf) {
+        return false;
+    }
+
+    init_quantized(wg, 600);
+    init_quantized(wu, 601);
+    auto fill_inputs = [&](int iter, ggml_tensor * b_dst, ggml_tensor * ids_dst) {
+        auto bi = make_floats((size_t) k * n, 650u + (uint32_t) iter);
+        std::vector<int32_t> idv((size_t) n_used * n);
+        for (int64_t row = 0; row < n; ++row) {
+            for (int64_t s = 0; s < n_used; ++s) {
+                idv[row * n_used + s] = (s == n_used - 1 && (row + iter) % 2 == 0)
+                    ? -1
+                    : (int32_t) ((row * 3 + s + iter) % n_mats);
+            }
+        }
+        ggml_backend_tensor_set(b_dst, bi.data(), 0, bi.size() * sizeof(float));
+        ggml_backend_tensor_set(ids_dst, idv.data(), 0, idv.size() * sizeof(int32_t));
+    };
+
+    fill_inputs(0, b, ids);
+    struct ggml_backend_graph_copy copy = ggml_backend_graph_copy(cpu, gf);
+    if (!copy.buffer) {
+        return false;
+    }
+    ggml_tensor * cpu_out  = ggml_graph_node(copy.graph, ggml_graph_n_nodes(copy.graph) - 1);
+    ggml_tensor * cpu_gate = cpu_out->src[0];
+    ggml_tensor * cpu_b    = cpu_gate->src[1];
+    ggml_tensor * cpu_ids  = cpu_gate->src[2];
+
+    bool ok = true;
+    for (int iter = 0; iter < 5 && ok; ++iter) {
+        if (iter > 0) {
+            fill_inputs(iter, b, ids);
+            fill_inputs(iter, cpu_b, cpu_ids);
+        }
+        if (ggml_backend_graph_compute(sycl, gf) != GGML_STATUS_SUCCESS ||
+            ggml_backend_graph_compute(cpu, copy.graph) != GGML_STATUS_SUCCESS) {
+            ok = false;
+            break;
+        }
+        ok = check_outputs(label, iter, out, cpu_out, 5e-3);
+    }
+
+    ggml_backend_graph_copy_free(copy);
+    return ok;
+}
+
 static bool test_reused_key_shape_change(ggml_backend_t sycl, ggml_backend_t cpu) {
     struct case_cfg {
         ggml_type type_a;
@@ -1102,6 +1175,7 @@ int main() {
     ok = test_dense_chain_replay(sycl.get(), cpu.get()) && ok;
     ok = test_pointer_update_replay(sycl.get(), cpu.get()) && ok;
     ok = test_moe_replay(sycl.get(), cpu.get(), 4, "moe_mmvq_replay") && ok;
+    ok = test_moe_glu_replay(sycl.get(), cpu.get(), 3, "moe_mmvq_glu_replay") && ok;
     ok = test_moe_replay(sycl.get(), cpu.get(), 16, "moe_sched_replay") && ok;
     ok = test_reused_key_shape_change(sycl.get(), cpu.get()) && ok;
     ok = test_bf16_replay(sycl.get(), cpu.get(), 256, 3, 512, GGML_TYPE_F32, false, "bf16_sg_replay") && ok;

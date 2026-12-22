@@ -1,6 +1,7 @@
 #include "fusion.hpp"
 #include "binbcast.hpp"
 #include "dmmv.hpp"
+#include "mmvq.hpp"
 #include "reorder.hpp"
 
 #include <algorithm>
@@ -258,6 +259,72 @@ static bool ggml_sycl_should_fuse_mul_mat_glu(const ggml_tensor * gate, const gg
     return true;
 }
 
+// Decode MoE mul_mat_id(gate) + mul_mat_id(up) + GLU: graph shape and tensor properties only.
+// Backend reorder state and buffer aliasing are checked in ggml_sycl_mul_mat_id_glu_fused().
+static bool ggml_sycl_should_fuse_mul_mat_id_glu(const ggml_tensor * gate, const ggml_tensor * up,
+                                                 const ggml_tensor * glu) {
+    const ggml_glu_op glu_op = ggml_get_glu_op(glu);
+    if (glu_op != GGML_GLU_OP_SWIGLU && glu_op != GGML_GLU_OP_GEGLU &&
+        glu_op != GGML_GLU_OP_SWIGLU_CLAMP && glu_op != GGML_GLU_OP_SWIGLU_OAI) {
+        return false;
+    }
+
+    if (ggml_get_op_params_i32(glu, 1) /* swapped */) {
+        return false;
+    }
+
+    if (ggml_get_src_scale(gate, 0) != nullptr || ggml_get_src_scale(up, 0) != nullptr) {
+        return false;
+    }
+
+    const ggml_tensor * wg  = gate->src[0];
+    const ggml_tensor * wu  = up->src[0];
+    const ggml_tensor * act = up->src[1];
+    const ggml_tensor * ids = up->src[2];
+
+    if (act != gate->src[1] || ids != gate->src[2]) {
+        return false;
+    }
+    if (wg->type != wu->type || !ggml_are_same_shape(wg, wu)) {
+        return false;
+    }
+    if (wg->nb[0] != wu->nb[0] || wg->nb[1] != wu->nb[1] || wg->nb[2] != wu->nb[2]) {
+        return false;
+    }
+    if (!ggml_sycl_mul_mat_vec_q_id_reorder_supports_type(wg->type)) {
+        return false;
+    }
+    if (wg->ne[2] < 1 || wg->ne[3] != 1 || act->ne[3] != 1 || ids->ne[2] != 1 || ids->ne[3] != 1 || glu->ne[3] != 1) {
+        return false;
+    }
+    if (act->ne[2] < 1 || act->ne[2] > MMVQ_MAX_BATCH_SIZE || ids->ne[1] != act->ne[2]) {
+        return false;
+    }
+    if (act->type != GGML_TYPE_F32 || gate->type != GGML_TYPE_F32 || up->type != GGML_TYPE_F32 ||
+        glu->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (!ggml_are_same_shape(gate, up) || !ggml_are_same_shape(gate, glu)) {
+        return false;
+    }
+    if (!ggml_is_contiguous(act) || !ggml_is_contiguous(glu)) {
+        return false;
+    }
+    if (act->ne[0] != wg->ne[0] || act->ne[0] % QK8_1 != 0) {
+        return false;
+    }
+    if (wg->nb[0] != ggml_type_size(wg->type) || wg->nb[1] != ggml_row_size(wg->type, wg->ne[0])) {
+        return false;
+    }
+    if (ids->type != GGML_TYPE_I32 || ids->nb[0] != sizeof(int32_t) || ids->nb[1] % sizeof(int32_t) != 0) {
+        return false;
+    }
+    if (act->ne[1] != 1 && act->ne[1] != ids->ne[0]) {
+        return false;
+    }
+    return true;
+}
+
 // the unary ops the fused unary chains in element_wise.cpp have a functor for
 static bool ggml_sycl_fused_unary_has_kernel(ggml_unary_op unary_op) {
     return unary_op == GGML_UNARY_OP_SILU || unary_op == GGML_UNARY_OP_SIGMOID ||
@@ -316,6 +383,25 @@ bool ggml_sycl_can_fuse(const ggml_cgraph * cgraph, int node_idx, std::initializ
         }
 
         return ggml_sycl_should_fuse_mul_mat_glu(gate, up, glu);
+    }
+
+    if (ops.size() == 3 && ops.begin()[0] == GGML_OP_MUL_MAT_ID && ops.begin()[1] == GGML_OP_MUL_MAT_ID &&
+        ops.begin()[2] == GGML_OP_GLU) {
+        if (!ggml_can_fuse_subgraph(cgraph, node_idx, ops, { node_idx + 2 })) {
+            return false;
+        }
+
+        const ggml_tensor * glu  = cgraph->nodes[node_idx + 2];
+        const ggml_tensor * gate = glu->src[0];
+        const ggml_tensor * up   = glu->src[1];
+
+        const bool ok = (gate == cgraph->nodes[node_idx] && up == cgraph->nodes[node_idx + 1]) ||
+                        (gate == cgraph->nodes[node_idx + 1] && up == cgraph->nodes[node_idx]);
+        if (!ok) {
+            return false;
+        }
+
+        return ggml_sycl_should_fuse_mul_mat_id_glu(gate, up, glu);
     }
 
     // the residual sum stays materialised (a later residual add reads it), so ggml_can_fuse cannot

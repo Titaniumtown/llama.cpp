@@ -1998,6 +1998,22 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     for (int n : { 1, 17, 32, 64 }) {
         test_cases.emplace_back(new test_mul_mat_warm(GGML_TYPE_Q4_0, 1000, n, 1024));
     }
+    // Q8_0 decode shapes and short-row (k=256, 768) edge cases on warm reordered XMX
+    for (auto [m, k] : std::vector<std::pair<int64_t, int64_t>>{
+             { 8192, 256 }, { 2048, 512 }, { 512, 2048 }, { 260, 8192 },
+             { 17, 256 }, { 256, 256 }, { 17, 768 }, { 256, 768 } }) {
+        for (int n : { 1, 2, 3, 6, 8, 16 }) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, m, n, k, { 1, 1 }, { 1, 1 },
+                                                     { 0, 1, 2, 3 }, 0, 1, false, 0, 0, 0, false, 0, false, true));
+        }
+    }
+    // IQ4_XS k=256 warm=1 exercises T::slm_lut > 0 with KS_MAX == 1 on XMX
+    for (int64_t m : { 17, 256 }) {
+        for (int n : { 2, 3, 8 }) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_IQ4_XS, GGML_TYPE_F32, m, n, 256, { 1, 1 }, { 1, 1 },
+                                                     { 0, 1, 2, 3 }, 0, 1, false, 0, 0, 0, false, 0, false, true));
+        }
+    }
     for (ggml_type type : { GGML_TYPE_Q4_0, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_XXS }) {
         for (int n : { 1, 17, 64 }) {
             test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 1000, n, 1024, { 1, 1 }, { 1, 1 },
@@ -3190,4 +3206,14 @@ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
             new test_ffn_chain_perf(GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q5_K, 17408, n, 5120, 16));
     }
     test_cases.emplace_back(new test_ffn_chain_perf(GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, 17408, 5, 5120, 16));
+    // small Q8_0 decode shapes and shared-expert FFN chain
+    for (auto [m, k] : std::vector<std::pair<int64_t, int64_t>>{
+             { 8192, 256 }, { 2048, 512 }, { 512, 2048 }, { 260, 8192 } }) {
+        for (int n : { 1, 2, 3, 6, 8 }) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, m, n, k, { 1, 1 }, { 1, 1 }));
+        }
+    }
+    for (int n : { 1, 3, 6, 8 }) {
+        test_cases.emplace_back(new test_ffn_chain_perf(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 512, n, 2048, 16));
+    }
 }

@@ -7685,18 +7685,32 @@ static bool ggml_sycl_mul_mat_glu_xmx(ggml_backend_sycl_context & ctx,
                                       const ggml_tensor *         wu,
                                       const ggml_tensor *         wg,
                                       const ggml_tensor *         act) {
+    const ggml_glu_op glu_op = ggml_get_glu_op(glu);
+    if (glu_op != GGML_GLU_OP_SWIGLU && glu_op != GGML_GLU_OP_GEGLU) {
+        return false;
+    }
+
     const int64_t ne00 = wu->ne[0];
     const int64_t ne11 = act->ne[1];
+    if (ne11 < ggml_sycl_xmx_min_cols(wu->type) || ne11 > g_ggml_sycl_xmx_glu_max_cols) {
+        return false;
+    }
+    if (ne00 < 4 * QK_K && ne11 > 8) {
+        return false;
+    }
+    if (ne00 % QK_K != 0 || (uintptr_t) wu->data % 64 != 0 || (uintptr_t) wg->data % 64 != 0) {
+        return false;
+    }
 
     const queue_ptr stream           = ctx.stream();
     const int       src1_padded_cols = GGML_PAD((int) ne00, MATRIX_ROW_PADDING);
     const int       stride_y_bytes   = src1_padded_cols * (int) sizeof(block_q8_1) / QK8_1;
+    const size_t    ddq_bytes        = (size_t) ne11 * stride_y_bytes;
 
     // log the up mat-mul: glu's own srcs are the two intermediates the fusion never materialises
     scope_op_debug_print scope_dbg_print(__func__, up, /*num_src=*/2, " : fused with gate + GLU (XMX)");
 
-    const size_t ddq_bytes = (size_t) ne11 * stride_y_bytes;
-    const bool   cacheable = ctx.cur_graph != nullptr && ggml_sycl_src1_q8_cache_enabled();
+    const bool cacheable = ctx.cur_graph != nullptr && ggml_sycl_src1_q8_cache_enabled();
     char *     src1_ddq  = cacheable
                                ? src1_q8_lookup(ctx, act->data, (const void *) stream, ddq_bytes,
                                                 (size_t) ggml_nelements(act), (size_t) ne00, /*variant=*/1)
@@ -7707,12 +7721,15 @@ static bool ggml_sycl_mul_mat_glu_xmx(ggml_backend_sycl_context & ctx,
                        ? src1_q8_store(ctx, act->data, (const void *) stream, ddq_bytes,
                                        (size_t) ggml_nelements(act), (size_t) ne00, /*variant=*/1)
                        : src1_q8_alloc.alloc(ctx.pool(), ddq_bytes);
+        if (src1_padded_cols != ne00) {
+            SYCL_CHECK(CHECK_TRY_ERROR(stream->memset(src1_ddq, 0, ddq_bytes)));
+        }
         ggml_sycl_elide_f32_check_read(ctx, act->data, (size_t) ne11 * ne00 * sizeof(float), act);
         quantize_row_q8_1_sycl<quantize_and_reorder_q8_1_soa>((const float *) act->data, src1_ddq, (int) ne00,
                                                               (int) ne11, src1_padded_cols, stream);
     }
 
-    return ggml_sycl_mul_mat_vec_q_glu_xmx(ctx.device, wu->type, ggml_get_glu_op(glu), wu->data, wg->data, src1_ddq,
+    return ggml_sycl_mul_mat_vec_q_glu_xmx(ctx.device, wu->type, glu_op, wu->data, wg->data, src1_ddq,
                                            (float *) glu->data, (int) ne00, (int) wu->ne[1], (int) ne11, stride_y_bytes,
                                            /*stride_col_dst=*/(int) glu->ne[0], stream);
 }

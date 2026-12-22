@@ -5627,6 +5627,23 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
                 false, 16, 8, false, false, true, false, {1, 1}));
         }
     }
+    // small Q8_0 fused XMX GLU decode shapes (2048x512) and short-row (k=256, 768) edge cases
+    for (ggml_glu_op glu_op : {GGML_GLU_OP_SWIGLU, GGML_GLU_OP_GEGLU}) {
+        for (int64_t m_batch : {1, 3, 6, 8}) {
+            test_cases.emplace_back((new test_mul_mat_fusion(GGML_TYPE_Q8_0, glu_op, m_batch, 512, 2048,
+                false, 16, 8, false, false, true, false, {1, 1}))->with_warm_reorder());
+        }
+    }
+    for (int64_t rows : {17, 256}) {
+        for (int64_t m_batch : {1, 3, 6, 8}) {
+            test_cases.emplace_back((new test_mul_mat_fusion(GGML_TYPE_Q8_0, GGML_GLU_OP_SWIGLU, m_batch, rows, 256,
+                false, 16, 8, false, false, true, false, {1, 1}))->with_warm_reorder());
+        }
+    }
+    for (int64_t m_batch : {3, 8}) {
+        test_cases.emplace_back((new test_mul_mat_fusion(GGML_TYPE_Q8_0, GGML_GLU_OP_SWIGLU, m_batch, 17, 768,
+            false, 16, 8, false, false, true, false, {1, 1}))->with_warm_reorder());
+    }
 
     // Fused row-pair coverage: minimum rows, an even pair, and an odd tail.
     // TODO: the max_nmse_err() for these cases is not estimated correctly causing sporadic false failures.

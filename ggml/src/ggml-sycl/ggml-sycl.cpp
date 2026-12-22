@@ -6788,9 +6788,14 @@ static bool opt_for_reorder_id(ggml_backend_sycl_context * ctx, const ggml_tenso
     if (src0->type == GGML_TYPE_Q3_K && ((src0->nb[2] / sizeof(block_q3_K)) % 16 != 0 || (uintptr_t) src0->data % 16 != 0)) {
         return true;
     }
-    // The reordered IQ2_XXS mat-vec and dequantizer load each sub-block's sign/scale word as 4 bytes; a slice
-    // of an odd number of 66-byte blocks would put every other expert at 2 mod 4.
-    if (src0->type == GGML_TYPE_IQ2_XXS && (src0->nb[2] % 4 != 0 || (uintptr_t) src0->data % 4 != 0)) {
+    // Reordered IQ2/IQ3 mat-vecs load 8-byte qs words (4-byte for IQ2_S); odd block counts put
+    // every other expert at 2 mod 4 or 4 mod 8.
+    if ((src0->type == GGML_TYPE_IQ2_XXS || src0->type == GGML_TYPE_IQ2_XS ||
+         src0->type == GGML_TYPE_IQ3_XXS || src0->type == GGML_TYPE_IQ3_S) &&
+        (src0->nb[2] % 8 != 0 || (uintptr_t) src0->data % 8 != 0)) {
+        return true;
+    }
+    if (src0->type == GGML_TYPE_IQ2_S && (src0->nb[2] % 4 != 0 || (uintptr_t) src0->data % 4 != 0)) {
         return true;
     }
     ggml_tensor_extra_gpu * extra = static_cast<ggml_tensor_extra_gpu *>(src0->extra);

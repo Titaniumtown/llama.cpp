@@ -264,6 +264,13 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
     // two copies came to disagree. The only cost is one extra pure-host predicate
     // evaluation for shapes that return NONE before the second call below (unsupported
     // head_dim, mixed K/V type, mask->ne[2] != 1, and the implicit-causal abort).
+    // Row-list small-Q (QSA decode and prefill sel_group = 8) on a row-split cache: evaluate
+    // zero-scratch DPAS_R ahead of oneDNN so quantized caches stay zero-copy without blocking
+    // F16 / non-reordered caches from reaching chunked oneDNN.
+    if (kv_rows && ggml_sycl_flash_attn_ext_dpas_r_supported(device, dst)) {
+        return BEST_FATTN_KERNEL_DPAS_R;
+    }
+
     if (kv_rows_onednn_ok && !ggml_sycl_flash_attn_ext_onednn_failed(device)
         && ggml_sycl_flash_attn_ext_onednn_supported(dst, /* use_shape_limit */ true, device)) {
         return BEST_FATTN_KERNEL_ONEDNN;
@@ -670,7 +677,10 @@ ggml_sycl_fattn_extra ggml_sycl_fattn_get_extra(int device, const ggml_tensor * 
         V->ne[0] == K->ne[0] && V->ne[1] == K->ne[1] && V->ne[2] == K->ne[2] &&
         V->nb[1] == K->nb[1] && V->nb[2] == K->nb[2] && V->nb[3] == K->nb[3];
 
-    const bool onednn_supported = ggml_sycl_flash_attn_ext_onednn_supported(dst, /* use_shape_limit */ true, device);
+    const bool dpas_r_supported = ggml_sycl_flash_attn_ext_dpas_r_supported(device, dst, /* require_registered */ false);
+    const bool dpas_r_kv_rows   = kv_rows && dpas_r_supported;
+    const bool onednn_supported = !dpas_r_kv_rows &&
+        ggml_sycl_flash_attn_ext_onednn_supported(dst, /* use_shape_limit */ true, device);
     const bool kv_rows_gather_ok = !kv_rows || (
         K->nb[0] == ggml_type_size(K->type) &&
         V->nb[0] == ggml_type_size(V->type) &&
@@ -689,6 +699,7 @@ ggml_sycl_fattn_extra ggml_sycl_fattn_get_extra(int device, const ggml_tensor * 
          (tile_q8r_env && K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0));
     const bool direct_quant = !onednn_supported && !mkl_supported && (
         (!will_reorder && ggml_sycl_flash_attn_ext_dpas_supported(device, dst, /* check_reorder_registered */ false)) ||
+        dpas_r_supported ||
         tile_direct_r);
 
     const size_t k_rows_nelem = kv_rows ? (size_t) K->ne[0] * kv_rows->ne[0] * K->ne[2] * kv_rows->ne[1] : 0;

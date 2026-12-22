@@ -160,6 +160,9 @@ static constexpr int LI_VEC_SG          = 4;
 static constexpr int LI_VEC_LANE_E      = LI_EMBD / WARP_SIZE;
 static constexpr int LI_VEC_KEYS_PER_WG = LI_VEC_KEYS * LI_VEC_SG;
 static constexpr int LI_VEC_WG_SIZE     = LI_VEC_SG * WARP_SIZE;
+static constexpr int LI_VEC_MAX_TOK     = 32;
+static constexpr int LI_VEC_TARGET_WGS  = 1024;
+static constexpr int LI_SLM_MIN_BATCH   = 64;
 static_assert(LI_VEC_LANE_E == 8 && LI_VEC_KEYS == 8, "the transposed reduction maps lane pair 2j, 2j+1 to key j");
 
 template <typename k_t>
@@ -184,9 +187,191 @@ static inline void li_load8(const k_t * src, float * out) {
 }
 
 template <typename k_t>
+static inline void li_load8_coalesced(const k_t * row, int lane, float * out) {
+    if constexpr (std::is_same_v<k_t, float>) {
+        const sycl::float4 a = ((const sycl::float4 *) row)[lane];
+        const sycl::float4 b = ((const sycl::float4 *) row)[lane + WARP_SIZE];
+        out[0] = a.x(); out[1] = a.y(); out[2] = a.z(); out[3] = a.w();
+        out[4] = b.x(); out[5] = b.y(); out[6] = b.z(); out[7] = b.w();
+    } else if constexpr (std::is_same_v<k_t, sycl::half>) {
+        const sycl::vec<sycl::half, 4> a = ((const sycl::vec<sycl::half, 4> *) row)[lane];
+        const sycl::vec<sycl::half, 4> b = ((const sycl::vec<sycl::half, 4> *) row)[lane + WARP_SIZE];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            out[j]     = static_cast<float>(a[j]);
+            out[j + 4] = static_cast<float>(b[j]);
+        }
+    } else {
+        static_assert(std::is_same_v<k_t, sycl::ext::oneapi::bfloat16>);
+        const sycl::ushort4 a = ((const sycl::ushort4 *) row)[lane];
+        const sycl::ushort4 b = ((const sycl::ushort4 *) row)[lane + WARP_SIZE];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            out[j]     = sycl::bit_cast<float>(static_cast<uint32_t>(a[j]) << 16);
+            out[j + 4] = sycl::bit_cast<float>(static_cast<uint32_t>(b[j]) << 16);
+        }
+    }
+}
+
+template <typename k_t>
+static inline void li_load4(const k_t * row, int v4, float * out) {
+    if constexpr (std::is_same_v<k_t, float>) {
+        const sycl::float4 v = ((const sycl::float4 *) row)[v4];
+        out[0] = v.x(); out[1] = v.y(); out[2] = v.z(); out[3] = v.w();
+    } else if constexpr (std::is_same_v<k_t, sycl::half>) {
+        const sycl::vec<sycl::half, 4> v = ((const sycl::vec<sycl::half, 4> *) row)[v4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            out[j] = static_cast<float>(v[j]);
+        }
+    } else {
+        static_assert(std::is_same_v<k_t, sycl::ext::oneapi::bfloat16>);
+        const sycl::ushort4 v = ((const sycl::ushort4 *) row)[v4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            out[j] = sycl::bit_cast<float>(static_cast<uint32_t>(v[j]) << 16);
+        }
+    }
+}
+
+// Stage 16 keys transposed in SLM so each lane owns one key and computes 16 tokens without sub-group shuffles.
+template <typename k_t>
+static bool lightning_indexer_slm_sycl(
+        const char * q, const char * k, const char * w, const char * m, char * dst,
+        int n_head, int n_batch, int n_stream, int n_kv, int nem3,
+        size_t nbq1, size_t nbq2, size_t nbq3,
+        size_t nbk2, size_t nbk3,
+        size_t nbw1, size_t nbw3,
+        size_t nbm1, size_t nbm3,
+        size_t nb1, size_t nb3,
+        queue_ptr stream) {
+
+    constexpr int NSG      = 8;
+    constexpr int BT       = 16;
+    constexpr int BK       = WARP_SIZE;
+    constexpr int BT_WG    = NSG * BT;
+    constexpr int WG_SIZE  = NSG * WARP_SIZE;
+    constexpr int K_STRIDE = BK + 1;
+    static_assert(LI_EMBD % WARP_SIZE == 0 && LI_EMBD % 4 == 0);
+
+    const int n_kv_groups = (n_kv + BK - 1) / BK;
+    const int max_tok_groups = INT32_MAX / WG_SIZE / n_kv_groups / n_stream;
+    if (max_tok_groups == 0) {
+        return false;
+    }
+
+    const int64_t step = std::min((int64_t) max_tok_groups * BT_WG, (int64_t) n_batch);
+    for (int b0 = 0; b0 < n_batch; ) {
+        const int count = (int) std::min(step, (int64_t) (n_batch - b0));
+        const int n_tok_groups = (count + BT_WG - 1) / BT_WG;
+        const char * q_cur   = q + (size_t) b0*nbq2;
+        const char * w_cur   = w + (size_t) b0*nbw1;
+        const char * m_cur   = m + (size_t) b0*nbm1;
+        char       * dst_cur = dst + (size_t) b0*nb1;
+
+        stream->submit([&](sycl::handler & cgh) {
+            sycl::local_accessor<float, 1> k_slm(LI_EMBD * K_STRIDE, cgh);
+            cgh.parallel_for(
+                sycl::nd_range<3>(
+                    sycl::range<3>(n_stream, n_tok_groups, (size_t) n_kv_groups * WG_SIZE),
+                    sycl::range<3>(1, 1, WG_SIZE)),
+                [=](sycl::nd_item<3> item) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                    const auto sg       = item.get_sub_group();
+                    const int  lane     = sg.get_local_linear_id();
+                    const int  sg_id    = sg.get_group_linear_id();
+                    const int  tid      = item.get_local_linear_id();
+                    const int  i_stream = item.get_group(0);
+                    const int  t_wg     = item.get_group(1) * BT_WG;
+                    const int  kv0      = item.get_group(2) * BK;
+
+                    for (int idx = tid; idx < BK * (LI_EMBD / 4); idx += WG_SIZE) {
+                        const int key = idx / (LI_EMBD / 4);
+                        const int v4  = idx % (LI_EMBD / 4);
+                        float vals[4] = {};
+                        if (kv0 + key < n_kv) {
+                            const k_t * k_row = (const k_t *) (k + (size_t) (kv0 + key)*nbk2 + (size_t) i_stream*nbk3);
+                            li_load4(k_row, v4, vals);
+                        }
+                        const int e0 = v4 * 4;
+                        k_slm[(e0 + 0) * K_STRIDE + key] = vals[0];
+                        k_slm[(e0 + 1) * K_STRIDE + key] = vals[1];
+                        k_slm[(e0 + 2) * K_STRIDE + key] = vals[2];
+                        k_slm[(e0 + 3) * K_STRIDE + key] = vals[3];
+                    }
+                    sycl::group_barrier(item.get_group());
+
+                    const int t_sg = t_wg + sg_id * BT;
+                    if (t_sg >= count) {
+                        return;
+                    }
+
+                    const int i_kv = kv0 + lane;
+                    const char * w_s = w_cur + (size_t) i_stream*nbw3;
+
+                    float score[BT];
+#pragma unroll
+                    for (int t = 0; t < BT; ++t) {
+                        score[t] = 0.0f;
+                    }
+
+                    for (int h = 0; h < n_head; ++h) {
+                        float dot[BT];
+#pragma unroll
+                        for (int t = 0; t < BT; ++t) {
+                            dot[t] = 0.0f;
+                        }
+
+                        const char * q_h = q_cur + (size_t) h*nbq1 + (size_t) i_stream*nbq3;
+#pragma nounroll
+                        for (int e0 = 0; e0 < LI_EMBD; e0 += WARP_SIZE) {
+                            float qv[BT];
+#pragma unroll
+                            for (int t = 0; t < BT; ++t) {
+                                const int i_tok = sycl::min(t_sg + t, count - 1);
+                                qv[t] = ((const float *) (q_h + (size_t) i_tok*nbq2))[e0 + lane];
+                            }
+#pragma unroll
+                            for (int l = 0; l < WARP_SIZE; ++l) {
+                                const float kv = k_slm[(e0 + l) * K_STRIDE + lane];
+#pragma unroll
+                                for (int t = 0; t < BT; ++t) {
+                                    const float qb = sycl::select_from_group(sg, qv[t], l);
+                                    dot[t] = sycl::fma(kv, qb, dot[t]);
+                                }
+                            }
+                        }
+
+#pragma unroll
+                        for (int t = 0; t < BT; ++t) {
+                            const int i_tok = sycl::min(t_sg + t, count - 1);
+                            const float w_val = ((const float *) (w_s + (size_t) i_tok*nbw1))[h];
+                            score[t] = sycl::fma(sycl::max(dot[t], 0.0f), w_val, score[t]);
+                        }
+                    }
+
+                    if (i_kv < n_kv) {
+                        const int n_t = sycl::min(BT, count - t_sg);
+                        for (int t = 0; t < BT; ++t) {
+                            if (t < n_t) {
+                                const size_t i_batch = t_sg + t;
+                                const sycl::half * m_row = (const sycl::half *) (m_cur + i_batch*nbm1 + (size_t) (i_stream % nem3)*nbm3);
+                                float * dst_row = (float *) (dst_cur + i_batch*nb1 + (size_t) i_stream*nb3);
+                                dst_row[i_kv] = score[t] + static_cast<float>(m_row[i_kv]);
+                            }
+                        }
+                    }
+                });
+        });
+        b0 += count;
+    }
+    return true;
+}
+
+template <typename k_t, bool PAIRED>
 static void lightning_indexer_vec_sycl(
         const char * q, const char * k, const char * w, const char * m, char * dst,
         int n_head, int n_batch, int n_stream, int n_kv, int nem3, int n_kv_groups,
+        int tok_tile, int n_tok_groups,
         size_t nbq1, size_t nbq2, size_t nbq3,
         size_t nbk2, size_t nbk3,
         size_t nbw1, size_t nbw3,
@@ -196,13 +381,14 @@ static void lightning_indexer_vec_sycl(
 
     stream->parallel_for(
         sycl::nd_range<3>(
-            sycl::range<3>(n_stream, n_batch, (size_t) n_kv_groups * LI_VEC_WG_SIZE),
+            sycl::range<3>(n_stream, n_tok_groups, (size_t) n_kv_groups * LI_VEC_WG_SIZE),
             sycl::range<3>(1, 1, LI_VEC_WG_SIZE)),
         [=](sycl::nd_item<3> item) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
             const auto sg       = item.get_sub_group();
             const int  lane     = sg.get_local_linear_id();
             const int  i_stream = item.get_group(0);
-            const int  i_batch  = item.get_group(1);
+            const int  t0       = item.get_group(1) * tok_tile;
+            const int  t_end    = sycl::min(t0 + tok_tile, n_batch);
             const int  kv0      = item.get_group(2) * LI_VEC_KEYS_PER_WG + sg.get_group_linear_id() * LI_VEC_KEYS;
 
             float k_reg[LI_VEC_KEYS][LI_VEC_LANE_E];
@@ -210,7 +396,7 @@ static void lightning_indexer_vec_sycl(
             for (int j = 0; j < LI_VEC_KEYS; ++j) {
                 if (kv0 + j < n_kv) {
                     const k_t * k_row = (const k_t *) (k + (size_t) (kv0 + j)*nbk2 + (size_t) i_stream*nbk3);
-                    li_load8(k_row + lane*LI_VEC_LANE_E, k_reg[j]);
+                    li_load8_coalesced(k_row, lane, k_reg[j]);
                 } else {
 #pragma unroll
                     for (int e = 0; e < LI_VEC_LANE_E; ++e) {
@@ -219,47 +405,111 @@ static void lightning_indexer_vec_sycl(
                 }
             }
 
-            const char  * q_base = q + (size_t) i_batch*nbq2 + (size_t) i_stream*nbq3;
-            const float * w_base = (const float *) (w + (size_t) i_batch*nbw1 + (size_t) i_stream*nbw3);
+            const int i_kv = kv0 + lane/2;
+            int i_batch = t0;
+            if constexpr (PAIRED) {
+                const bool hi1 = lane & 1;
+                for (; i_batch + 1 < t_end; i_batch += 2) {
+                    const char  * q_base0 = q + (size_t) i_batch*nbq2 + (size_t) i_stream*nbq3;
+                    const char  * q_base1 = q_base0 + nbq2;
+                    const float * w_base0 = (const float *) (w + (size_t) i_batch*nbw1 + (size_t) i_stream*nbw3);
+                    const float * w_base1 = (const float *) (w + (size_t) (i_batch + 1)*nbw1 + (size_t) i_stream*nbw3);
 
-            // after the reduction lanes 2j and 2j+1 hold the dot product of key j
-            float score = 0.0f;
-            for (int h = 0; h < n_head; ++h) {
-                float q_reg[LI_VEC_LANE_E];
-                li_load8((const float *) (q_base + (size_t) h*nbq1) + lane*LI_VEC_LANE_E, q_reg);
+                    float score = 0.0f;
+                    for (int h = 0; h < n_head; ++h) {
+                        float q0[LI_VEC_LANE_E];
+                        float q1[LI_VEC_LANE_E];
+                        li_load8_coalesced((const float *) (q_base0 + (size_t) h*nbq1), lane, q0);
+                        li_load8_coalesced((const float *) (q_base1 + (size_t) h*nbq1), lane, q1);
 
-                float dot[LI_VEC_KEYS];
+                        float dot0[LI_VEC_KEYS];
+                        float dot1[LI_VEC_KEYS];
 #pragma unroll
-                for (int j = 0; j < LI_VEC_KEYS; ++j) {
-                    dot[j] = 0.0f;
+                        for (int j = 0; j < LI_VEC_KEYS; ++j) {
+                            dot0[j] = q0[0] * k_reg[j][0];
+                            dot1[j] = q1[0] * k_reg[j][0];
+                        }
 #pragma unroll
-                    for (int e = 0; e < LI_VEC_LANE_E; ++e) {
-                        dot[j] += q_reg[e] * k_reg[j][e];
+                        for (int e = 1; e < LI_VEC_LANE_E; ++e) {
+#pragma unroll
+                            for (int j = 0; j < LI_VEC_KEYS; ++j) {
+                                dot0[j] = sycl::fma(q0[e], k_reg[j][e], dot0[j]);
+                                dot1[j] = sycl::fma(q1[e], k_reg[j][e], dot1[j]);
+                            }
+                        }
+#pragma unroll
+                        for (int n = LI_VEC_KEYS, o = WARP_SIZE / 2; n > 1; n /= 2, o /= 2) {
+                            const bool hi = lane & o;
+#pragma unroll
+                            for (int j = 0; j < n / 2; ++j) {
+                                const float keep0 = hi ? dot0[j + n/2] : dot0[j];
+                                const float send0 = hi ? dot0[j] : dot0[j + n/2];
+                                dot0[j] = keep0 + sycl::permute_group_by_xor(sg, send0, o);
+                                const float keep1 = hi ? dot1[j + n/2] : dot1[j];
+                                const float send1 = hi ? dot1[j] : dot1[j + n/2];
+                                dot1[j] = keep1 + sycl::permute_group_by_xor(sg, send1, o);
+                            }
+                        }
+                        const float keep = hi1 ? dot1[0] : dot0[0];
+                        const float send = hi1 ? dot0[0] : dot1[0];
+                        const float sum  = keep + sycl::permute_group_by_xor(sg, send, 1);
+                        score += sycl::max(sum, 0.0f) * (hi1 ? w_base1[h] : w_base0[h]);
+                    }
+
+                    if (i_kv < n_kv) {
+                        const int i_tok = i_batch + (lane & 1);
+                        const sycl::half * m_row = (const sycl::half *) (m + (size_t) i_tok*nbm1 + (size_t) (i_stream % nem3)*nbm3);
+                        const size_t dst_idx = (size_t) i_kv + (size_t) i_tok*(nb1/sizeof(float)) + (size_t) i_stream*(nb3/sizeof(float));
+                        ((float *) dst)[dst_idx] = score + static_cast<float>(m_row[i_kv]);
                     }
                 }
-
-                // each step halves the values per lane: the lower lane keeps the lower keys
-#pragma unroll
-                for (int n = LI_VEC_KEYS, o = WARP_SIZE / 2; n > 1; n /= 2, o /= 2) {
-                    const bool hi = lane & o;
-#pragma unroll
-                    for (int j = 0; j < n / 2; ++j) {
-                        const float keep = hi ? dot[j + n/2] : dot[j];
-                        const float send = hi ? dot[j] : dot[j + n/2];
-                        dot[j] = keep + sycl::permute_group_by_xor(sg, send, o);
-                    }
-                }
-                const float sum = dot[0] + sycl::permute_group_by_xor(sg, dot[0], 1);
-
-                score += sycl::max(sum, 0.0f) * w_base[h];
             }
 
-            const int i_kv = kv0 + lane/2;
-            if (lane % 2 == 0 && i_kv < n_kv) {
-                const sycl::half * m_row = (const sycl::half *) (m + (size_t) i_batch*nbm1 + (size_t) (i_stream % nem3)*nbm3);
-                // flat-index store, as in lightning_indexer_f32_sycl
-                const size_t dst_idx = i_kv + (size_t) i_batch*(nb1/sizeof(float)) + (size_t) i_stream*(nb3/sizeof(float));
-                ((float *) dst)[dst_idx] = score + static_cast<float>(m_row[i_kv]);
+            for (; i_batch < t_end; ++i_batch) {
+                const char  * q_base = q + (size_t) i_batch*nbq2 + (size_t) i_stream*nbq3;
+                const float * w_base = (const float *) (w + (size_t) i_batch*nbw1 + (size_t) i_stream*nbw3);
+
+                // after the reduction lanes 2j and 2j+1 hold the dot product of key j
+                float score = 0.0f;
+                for (int h = 0; h < n_head; ++h) {
+                    float q_reg[LI_VEC_LANE_E];
+                    li_load8_coalesced((const float *) (q_base + (size_t) h*nbq1), lane, q_reg);
+
+                    float dot[LI_VEC_KEYS];
+#pragma unroll
+                    for (int j = 0; j < LI_VEC_KEYS; ++j) {
+                        dot[j] = q_reg[0] * k_reg[j][0];
+                    }
+#pragma unroll
+                    for (int e = 1; e < LI_VEC_LANE_E; ++e) {
+#pragma unroll
+                        for (int j = 0; j < LI_VEC_KEYS; ++j) {
+                            dot[j] = sycl::fma(q_reg[e], k_reg[j][e], dot[j]);
+                        }
+                    }
+
+                    // each step halves the values per lane: the lower lane keeps the lower keys
+#pragma unroll
+                    for (int n = LI_VEC_KEYS, o = WARP_SIZE / 2; n > 1; n /= 2, o /= 2) {
+                        const bool hi = lane & o;
+#pragma unroll
+                        for (int j = 0; j < n / 2; ++j) {
+                            const float keep = hi ? dot[j + n/2] : dot[j];
+                            const float send = hi ? dot[j] : dot[j + n/2];
+                            dot[j] = keep + sycl::permute_group_by_xor(sg, send, o);
+                        }
+                    }
+                    const float sum = dot[0] + sycl::permute_group_by_xor(sg, dot[0], 1);
+
+                    score += sycl::max(sum, 0.0f) * w_base[h];
+                }
+
+                if (lane % 2 == 0 && i_kv < n_kv) {
+                    const sycl::half * m_row = (const sycl::half *) (m + (size_t) i_batch*nbm1 + (size_t) (i_stream % nem3)*nbm3);
+                    // flat-index store, as in lightning_indexer_f32_sycl
+                    const size_t dst_idx = (size_t) i_kv + (size_t) i_batch*(nb1/sizeof(float)) + (size_t) i_stream*(nb3/sizeof(float));
+                    ((float *) dst)[dst_idx] = score + static_cast<float>(m_row[i_kv]);
+                }
             }
         });
 }
@@ -496,20 +746,52 @@ static bool lightning_indexer_fast_sycl(ggml_backend_sycl_context & ctx, ggml_te
         return true;
     }
 
-    // Limit each launch to INT32_MAX work-items. Use the generic kernel if one token does not fit.
+    if (n_batch >= LI_SLM_MIN_BATCH &&
+        lightning_indexer_slm_sycl<k_t>(
+            (const char *) q->data, (const char *) k->data, (const char *) w->data, (const char *) m->data, (char *) dst->data,
+            n_head, n_batch, n_stream, n_kv, nem3,
+            q->nb[1], q->nb[2], q->nb[3], k->nb[2], k->nb[3], w->nb[1], w->nb[3], m->nb[1], m->nb[3], dst->nb[1], dst->nb[3],
+            ctx.stream())) {
+        return true;
+    }
+
     const int n_kv_groups = (n_kv + LI_VEC_KEYS_PER_WG - 1) / LI_VEC_KEYS_PER_WG;
-    const int step = INT32_MAX / LI_VEC_WG_SIZE / n_kv_groups / n_stream;
-    if (step == 0) {
+    const int max_tok_groups = INT32_MAX / LI_VEC_WG_SIZE / n_kv_groups / n_stream;
+    if (max_tok_groups == 0) {
         return false;
     }
+
+    int tok_tile = std::min(n_batch, LI_VEC_MAX_TOK);
+    if (n_batch > 1) {
+        const int64_t kv_stream_wgs = (int64_t) n_kv_groups * n_stream;
+        if (kv_stream_wgs < LI_VEC_TARGET_WGS) {
+            const int64_t need_tok_groups = (LI_VEC_TARGET_WGS + kv_stream_wgs - 1) / kv_stream_wgs;
+            const int dyn_tile = std::max(1, (int) (n_batch / need_tok_groups));
+            tok_tile = std::min(tok_tile, dyn_tile);
+        }
+    }
+
+    const int64_t step = std::min((int64_t) max_tok_groups * tok_tile, (int64_t) n_batch);
     for (int b0 = 0; b0 < n_batch; ) {
-        const int count = std::min(step, n_batch - b0);
-        lightning_indexer_vec_sycl<k_t>(
-            (const char *) q->data + b0*q->nb[2], (const char *) k->data, (const char *) w->data + b0*w->nb[1],
-            (const char *) m->data + b0*m->nb[1], (char *) dst->data + b0*dst->nb[1],
-            n_head, count, n_stream, n_kv, nem3, n_kv_groups,
-            q->nb[1], q->nb[2], q->nb[3], k->nb[2], k->nb[3], w->nb[1], w->nb[3], m->nb[1], m->nb[3], dst->nb[1], dst->nb[3],
-            ctx.stream());
+        const int count = (int) std::min(step, (int64_t) (n_batch - b0));
+        const int n_tok_groups = (count + tok_tile - 1) / tok_tile;
+        if (count == 1) {
+            lightning_indexer_vec_sycl<k_t, false>(
+                (const char *) q->data + (size_t) b0*q->nb[2], (const char *) k->data,
+                (const char *) w->data + (size_t) b0*w->nb[1],
+                (const char *) m->data + (size_t) b0*m->nb[1], (char *) dst->data + (size_t) b0*dst->nb[1],
+                n_head, count, n_stream, n_kv, nem3, n_kv_groups, tok_tile, n_tok_groups,
+                q->nb[1], q->nb[2], q->nb[3], k->nb[2], k->nb[3], w->nb[1], w->nb[3], m->nb[1], m->nb[3], dst->nb[1], dst->nb[3],
+                ctx.stream());
+        } else {
+            lightning_indexer_vec_sycl<k_t, true>(
+                (const char *) q->data + (size_t) b0*q->nb[2], (const char *) k->data,
+                (const char *) w->data + (size_t) b0*w->nb[1],
+                (const char *) m->data + (size_t) b0*m->nb[1], (char *) dst->data + (size_t) b0*dst->nb[1],
+                n_head, count, n_stream, n_kv, nem3, n_kv_groups, tok_tile, n_tok_groups,
+                q->nb[1], q->nb[2], q->nb[3], k->nb[2], k->nb[3], w->nb[1], w->nb[3], m->nb[1], m->nb[3], dst->nb[1], dst->nb[3],
+                ctx.stream());
+        }
         b0 += count;
     }
     return true;

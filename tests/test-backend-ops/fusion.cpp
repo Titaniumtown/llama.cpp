@@ -486,17 +486,23 @@ struct test_norm_scale : public test_case {
     const float eps;
     const bool rms;
     const float scale;
+    const float bias;
 
     std::string vars() override {
-        return VARS_TO_STR5(type, ne, eps, rms, scale);
+        std::string s = VARS_TO_STR5(type, ne, eps, rms, scale);
+        if (bias != 0.0f) {
+            s += "," + VAR_TO_STR(bias);
+        }
+        return s;
     }
 
     test_norm_scale(ggml_type type = GGML_TYPE_F32,
             std::array<int64_t, 4> ne = {64, 5, 4, 3},
             float eps = 1e-6f,
             bool rms = false,
-            float scale = 1.5f)
-        : type(type), ne(ne), eps(eps), rms(rms), scale(scale) {}
+            float scale = 1.5f,
+            float bias = 0.0f)
+        : type(type), ne(ne), eps(eps), rms(rms), scale(scale), bias(bias) {}
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -510,7 +516,7 @@ struct test_norm_scale : public test_case {
         ggml_set_name(a, "a");
 
         ggml_tensor * n = rms ? ggml_rms_norm(ctx, a, eps) : ggml_norm(ctx, a, eps);
-        ggml_tensor * out = ggml_scale(ctx, n, scale);
+        ggml_tensor * out = bias != 0.0f ? ggml_scale_bias(ctx, n, scale, bias) : ggml_scale(ctx, n, scale);
         ggml_set_name(out, "out");
 
         return out;
@@ -5015,8 +5021,11 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
 
     // qwen4exp's hyper-connection mix (q8_0 down_inject 8192x260, up 256x8192) at decode and verify
     // widths and a prompt ubatch
-    for (int64_t n : { 1, 2, 3, 6, 512 }) {
+    for (int64_t n : { 1, 2, 3, 6, 12, 512 }) {
         test_cases.emplace_back(new test_rms_norm_mul_mat_grouped(GGML_TYPE_Q8_0, 2048, 4, 256, n));
+    }
+    for (int64_t n : { 1, 3, 6, 64 }) {
+        test_cases.emplace_back(new test_rms_norm_mul_mat_grouped(GGML_TYPE_Q8_0, 128, 4, 64, n));
     }
     for (int64_t n_tokens : { 1, 7, 257 }) {
         test_cases.emplace_back(new test_dsv4_hc_weights(31,   n_tokens));
@@ -5084,6 +5093,14 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
             test_cases.emplace_back(new test_l2_norm_batch(GGML_TYPE_F32, { n, 5, 4, 3 }, 4, eps, false));
         }
     }
+    for (int64_t ncols : { 128, 256, 512, 2048, 4096, 130 }) {
+        for (int64_t nrows : { 1, 3, 6, 12 }) {
+            test_cases.emplace_back(new test_norm_scale(GGML_TYPE_F32, { ncols, nrows, 1, 1 }, 1e-6f, true, 0.0883883f));
+        }
+    }
+    test_cases.emplace_back(new test_norm_scale(GGML_TYPE_F32, { 128, 16, 32, 1 }, 1e-6f, true, 0.0883883f));
+    test_cases.emplace_back(new test_norm_scale(GGML_TYPE_F32, { 128, 16, 128, 1 }, 1e-6f, true, -0.5f, 0.25f));
+    test_cases.emplace_back(new test_norm_scale(GGML_TYPE_F32, { 2048, 4, 128, 1 }, 1e-6f, true, -0.5f, 0.25f));
     test_cases.emplace_back(new test_rms_norm_mul_add(GGML_TYPE_F32, {4, 1, 65536, 1}, 1e-6f, false, false));
 
     for (uint32_t n : {1, 127, 129, 511, 513, 2816, 4096, 16385}) {
@@ -5186,12 +5203,14 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     }
 
     // decode-shaped residual rows: below, at and above the fused path's limits, odd row counts, batches
-    for (int64_t n : { 1020, 1024, 4096, 5120, 8192, 8196, 16384 }) {
-        for (int64_t rows : { 1, 3, 4 }) {
+    for (int64_t n : { 128, 130, 256, 512, 1020, 1024, 2048, 4096, 5120, 8192, 8196, 16384 }) {
+        for (int64_t rows : { 1, 3, 6, 12 }) {
             test_cases.emplace_back(new test_add_rms_norm_mul({ n, rows, 1, 1 }, 1e-6f));
         }
         test_cases.emplace_back(new test_add_rms_norm_mul({ n, 2, 3, 1 }, 1e-6f));
     }
+    test_cases.emplace_back(new test_add_rms_norm_mul({ 128, 512, 1, 1 }, 1e-6f));
+    test_cases.emplace_back(new test_add_rms_norm_mul({ 2048, 512, 1, 1 }, 1e-6f));
     for (uint32_t n : {64, 1025}) {
         test_cases.emplace_back(new test_add_add(GGML_TYPE_F32, GGML_TYPE_F32, { n, 5, 4, 3 }, false, false));
         test_cases.emplace_back(new test_add_add(GGML_TYPE_F32, GGML_TYPE_F32, { n, 5, 4, 3 }, true, false));
@@ -5211,6 +5230,16 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_rms_norm_mul_add(GGML_TYPE_BF16, { 1536, 1, 1, 1 }, 1e-6f, false, false, true, false, 0, GGML_TYPE_F32, GGML_TYPE_BF16));
     // the ADD operand is the BF16 input itself, added in place
     test_cases.emplace_back(new test_rms_norm_mul_add(GGML_TYPE_BF16, { 1536, 1, 1, 1 }, 1e-6f, false, false, false, true, 0, GGML_TYPE_F32));
+    // Qwen4-shaped RMS_NORM+MUL (broadcast [ncols, 1] and [ncols, 4]) and misaligned fallback
+    for (int64_t ncols : { 128, 256, 512, 2048, 4096, 130 }) {
+        for (int64_t nrows : { 1, 3, 6, 12 }) {
+            test_cases.emplace_back(new test_rms_norm_mul_add(GGML_TYPE_F32, { ncols, nrows, 1, 1 }, 1e-6f, false, false, false, false, 1, GGML_TYPE_COUNT, GGML_TYPE_COUNT, false, false));
+        }
+        test_cases.emplace_back(new test_rms_norm_mul_rope({ ncols, 4, 3, 1 }, 1e-6f, false, false, true, GGML_ROPE_TYPE_NORMAL, true, false, GGML_TYPE_F16, false, true, GGML_TYPE_F32, 0, "unaligned"));
+    }
+    test_cases.emplace_back(new test_rms_norm_mul_add(GGML_TYPE_F32, { 128, 32, 64, 1 }, 1e-6f, false, false, false, false, 1, GGML_TYPE_COUNT, GGML_TYPE_COUNT, false, false));
+    test_cases.emplace_back(new test_rms_norm_mul_add(GGML_TYPE_F32, { 256, 16, 32, 1 }, 1e-6f, false, false, false, false, 1, GGML_TYPE_COUNT, GGML_TYPE_COUNT, false, false));
+    test_cases.emplace_back(new test_rms_norm_mul_add(GGML_TYPE_F32, { 2048, 4, 512, 1 }, 1e-6f, false, false, false, false, 4, GGML_TYPE_COUNT, GGML_TYPE_COUNT, false, false));
     // dim-1 broadcast weights [ne0, ne1, 1, 1] across [ne0, ne1, ne2, ne3]
     for (bool has_add : { false, true }) {
         for (bool post_mul : { false, true }) {
@@ -5697,6 +5726,9 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_ffn_residual_fusion(GGML_TYPE_Q4_0, 128, 256, n_tok));
         test_cases.emplace_back(new test_ffn_residual_fusion(GGML_TYPE_Q8_0, 128, 256, n_tok));
     }
+    test_cases.emplace_back(new test_ffn_residual_fusion(GGML_TYPE_Q4_0, 128, 256, 64));
+    test_cases.emplace_back(new test_ffn_residual_fusion(GGML_TYPE_Q4_0, 2048, 256, 4));
+    test_cases.emplace_back(new test_ffn_residual_fusion(GGML_TYPE_Q4_0, 2048, 256, 64));
 
     for (auto gate : {GATING_FUNC_SOFTMAX, GATING_FUNC_SIGMOID, GATING_FUNC_SOFTMAX_WEIGHT, GATING_FUNC_SQRT_SOFTPLUS}) {
         for (bool with_norm : {false, true}) {

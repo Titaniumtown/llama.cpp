@@ -1908,26 +1908,51 @@ struct test_rms_norm : public test_case {
     const bool v; // whether a is a non-contiguous view
     const float eps;
     const bool inplace; // whether to do the operation inplace
+    const int64_t pad_cols;    // extra columns in backing tensor to misalign row stride
+    const int64_t view_offset; // element offset in backing tensor to misalign base pointer
 
     std::string vars() override {
-        return VARS_TO_STR5(type, ne, v, eps, inplace);
+        std::string s = VARS_TO_STR5(type, ne, v, eps, inplace);
+        if (pad_cols > 0) {
+            s += "," + VAR_TO_STR(pad_cols);
+        }
+        if (view_offset > 0) {
+            s += "," + VAR_TO_STR(view_offset);
+        }
+        return s;
     }
 
     test_rms_norm(ggml_type type = GGML_TYPE_F32,
             std::array<int64_t, 4> ne = {64, 5, 4, 3},
             bool v = false,
             float eps = 1e-6f,
-            bool inplace = false)
-        : type(type), ne(ne), v(v), eps(eps), inplace(inplace) {}
+            bool inplace = false,
+            int64_t pad_cols = 0,
+            int64_t view_offset = 0)
+        : type(type), ne(ne), v(v), eps(eps), inplace(inplace), pad_cols(pad_cols), view_offset(view_offset) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * a = ggml_new_tensor(ctx, type, 4, ne.data());
-        ggml_set_param(a);
-        ggml_set_name(a, "a");
+        ggml_tensor * a;
+        if (pad_cols > 0 || view_offset > 0) {
+            const int64_t stride0 = ne[0] + pad_cols;
+            const int64_t total   = stride0 * ne[1] * ne[2] * ne[3] + view_offset;
+            ggml_tensor * base = ggml_new_tensor_1d(ctx, type, total);
+            ggml_set_param(base);
+            ggml_set_name(base, "base");
+            const size_t ts = ggml_type_size(type);
+            a = ggml_view_4d(ctx, base, ne[0], ne[1], ne[2], ne[3],
+                             stride0 * ts, stride0 * ne[1] * ts, stride0 * ne[1] * ne[2] * ts,
+                             view_offset * ts);
+            ggml_set_name(a, "a");
+        } else {
+            a = ggml_new_tensor(ctx, type, 4, ne.data());
+            ggml_set_param(a);
+            ggml_set_name(a, "a");
 
-        if (v) {
-            a = ggml_view_4d(ctx, a, a->ne[0]/2, a->ne[1]/2, a->ne[2]/2, a->ne[3]/2, a->nb[1], a->nb[2], a->nb[3], 0);
-            ggml_set_name(a, "view of a");
+            if (v) {
+                a = ggml_view_4d(ctx, a, a->ne[0]/2, a->ne[1]/2, a->ne[2]/2, a->ne[3]/2, a->nb[1], a->nb[2], a->nb[3], 0);
+                ggml_set_name(a, "view of a");
+            }
         }
 
         ggml_tensor * out;
@@ -5030,8 +5055,24 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     test_cases.emplace_back(new test_rms_norm    (GGML_TYPE_F32, {4, 1, 1, 65536}, false, 1e-6f, false));
     test_cases.emplace_back(new test_l2_norm     (GGML_TYPE_F32, {4, 1, 65536, 1}, 1e-12f, false, false));
 
-    for (uint32_t n : {1, 127, 129, 511, 513, 2816, 4096, 16385}) {
+    for (uint32_t n : {1, 127, 129, 130, 511, 513, 2816, 4096, 16385}) {
         test_cases.emplace_back(new test_rms_norm(GGML_TYPE_F32, {n, 3, 2, 1}));
+    }
+    // float4 vec fast paths (small multi-row SG and large 256-WG) and misaligned/strided fallbacks
+    for (int64_t ncols : { 128, 256, 512, 2048, 4096, 130 }) {
+        for (int64_t nrows : { 1, 3, 6, 12 }) {
+            test_cases.emplace_back(new test_rms_norm(GGML_TYPE_F32, { ncols, nrows, 1, 1 }));
+        }
+    }
+    test_cases.emplace_back(new test_rms_norm(GGML_TYPE_F32, { 128, 32, 64, 1 }));
+    test_cases.emplace_back(new test_rms_norm(GGML_TYPE_F32, { 256, 16, 32, 1 }));
+    test_cases.emplace_back(new test_rms_norm(GGML_TYPE_F32, { 2048, 4, 128, 1 }));
+    test_cases.emplace_back(new test_rms_norm(GGML_TYPE_F32, { 2048, 4, 512, 1 }));
+    test_cases.emplace_back(new test_rms_norm(GGML_TYPE_F32, { 4096, 512, 1, 1 }));
+    // ncols % 4 == 0 but row stride or base pointer is not 16-byte aligned
+    for (int64_t ncols : { 128, 2048 }) {
+        test_cases.emplace_back(new test_rms_norm(GGML_TYPE_F32, { ncols, 6, 1, 1 }, false, 1e-6f, false, 2, 0));
+        test_cases.emplace_back(new test_rms_norm(GGML_TYPE_F32, { ncols, 6, 1, 1 }, false, 1e-6f, false, 0, 1));
     }
 
     // BF16 x with F32 weights, n > 1 because the NMSE of a single BF16 output is too noisy

@@ -1242,6 +1242,7 @@ template <bool SR> struct xmx_traits_q8_0 : xmx_traits_base<SR, 16, xmx_scale_ki
         const uint8_t *    qs;
         const sycl::half * dh;
         unsigned           pq;
+        unsigned           pd;
     };
 
     static ESIMD_INLINE ctx make(const void * vx, int nrows, int bpr, int row0) {
@@ -1250,6 +1251,7 @@ template <bool SR> struct xmx_traits_q8_0 : xmx_traits_base<SR, 16, xmx_scale_ki
         c.qs = (const uint8_t *) vx;
         c.dh = (const sycl::half *) (c.qs + (size_t) nrows * bpr * QK_K);
         c.pq = xmx_pitch(bpr, QK_K);
+        c.pd = xmx_pitch(bpr, (QK_K / QK8_0) * sizeof(sycl::half));
         return c;
     }
 
@@ -1260,11 +1262,27 @@ template <bool SR> struct xmx_traits_q8_0 : xmx_traits_base<SR, 16, xmx_scale_ki
     template <typename HW>
     static ESIMD_INLINE scales_t load_scales(const ctx & c, int sb, const simd<uint32_t, 16> & rows) {
         using namespace sycl::ext::intel::esimd;
-        scales_t           s;
-        simd<uint32_t, 16> blk = (rows * c.bpr + sb) * (QK_K / QK8_0);
+        scales_t s;
+        if constexpr (!SR) {
+            // dh row width is bpr * 16 B (>= 64 B for ncols >= 1024), 64 B aligned
+            simd<uint32_t, 64>    raw  = xmx_load_t<HW, 4, false>(c.dh, c.pd, c.h, sb * 4, c.row0);
+            simd<sycl::half, 128> rawh = raw.template bit_cast_view<sycl::half>();
 #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            s.d.v[j] = convert<float>(gather<sycl::half, 16>(c.dh, (blk + j) * (uint32_t) sizeof(sycl::half)));
+            for (int kd = 0; kd < 4; ++kd) {
+                s.d.v[2 * kd]     = convert<float>(simd<sycl::half, 16>(rawh.template select<16, 2>(32 * kd)));
+                s.d.v[2 * kd + 1] = convert<float>(simd<sycl::half, 16>(rawh.template select<16, 2>(32 * kd + 1)));
+            }
+        } else {
+            // each super-block starts on a 16-byte boundary; gather pairs of half scales as dwords
+            simd<uint32_t, 16> blk = (rows * c.bpr + sb) * 4u;
+#pragma unroll
+            for (int kd = 0; kd < 4; ++kd) {
+                simd<uint32_t, 16>   pair =
+                    gather<uint32_t, 16>((const uint32_t *) c.dh, (blk + kd) * (uint32_t) sizeof(uint32_t));
+                simd<sycl::half, 32> h    = pair.template bit_cast_view<sycl::half>();
+                s.d.v[2 * kd]             = convert<float>(simd<sycl::half, 16>(h.template select<16, 2>(0)));
+                s.d.v[2 * kd + 1]         = convert<float>(simd<sycl::half, 16>(h.template select<16, 2>(1)));
+            }
         }
         return s;
     }
@@ -1275,9 +1293,10 @@ template <bool SR> struct xmx_traits_q8_0 : xmx_traits_base<SR, 16, xmx_scale_ki
 
     template <typename HW> static ESIMD_INLINE part_t load_part(const ctx & c, int sb, int part) {
         part_t p;
+        // qs row width is ncols bytes (>= 256 B >= 64 B Xe2 2D pitch minimum) even when SR is true
 #pragma unroll
         for (int g = 0; g < 4; ++g) {
-            p.q[g] = xmx_load_t<HW, 8, SR>(c.qs, c.pq, c.h, sb * 64 + 8 * (4 * part + g), c.row0);
+            p.q[g] = xmx_load_t<HW, 8, false>(c.qs, c.pq, c.h, sb * 64 + 8 * (4 * part + g), c.row0);
         }
         return p;
     }
@@ -1554,7 +1573,9 @@ ESIMD_INLINE void xmx_mul_mat(const void *     vx,
         if (lid == 0) {
             T::store_lut();
         }
-        barrier();
+        if constexpr (KS > 1) {
+            barrier();
+        }
     }
 
     simd<uint32_t, NT> rows;
@@ -1591,8 +1612,8 @@ ESIMD_INLINE void xmx_mul_mat(const void *     vx,
 #pragma unroll
         for (int b = 0; b < NB; ++b) {
             simd<uint32_t, 8 * RC> ds;
-            if constexpr (T::short_rows) {
-                // 2D block loads require rows of at least 64 bytes; at ncols=256 (ydw+1=32B) read row by row
+            if constexpr (T::short_rows && KS == 1) {
+                // 2D block loads require rows of at least 64 bytes; at ncols=256 (KS==1, ydw+1=32B) read row by row
 #pragma unroll
                 for (int r = 0; r < RC; ++r) {
                     const unsigned row = b * RC + r < (int) yh ? b * RC + r : yh;
@@ -1704,6 +1725,7 @@ static void xmx_mul_mat_launch_ks(const void *       vx,
                                   const xmx_repair & rp,
                                   dpct::queue_ptr    stream) {
     GGML_ASSERT(ncols % QK_K == 0);
+    GGML_ASSERT(KS_MAX == 1 ? ncols == QK_K : ncols >= 2 * QK_K);
     const size_t n_tiles = (nrows + XMX_ROWS - 1) / XMX_ROWS;
     const int    bpr     = ncols / QK_K;
     const int    rounds  = (bpr + KS_MAX - 1) / KS_MAX;
@@ -1717,9 +1739,9 @@ static void xmx_mul_mat_launch_ks(const void *       vx,
             sycl::ext::oneapi::experimental::properties{
                 sycl::ext::intel::experimental::grf_size<xmx_grf<T, NC, FUSED>()> },
             [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
-                if constexpr (KS_MAX > 1 || T::slm_lut > 0) {
-                    sycl::ext::intel::esimd::slm_init<T::slm_lut +
-                                                      (FUSED ? 2 : 1) * KS_MAX * NC * XMX_ROWS * sizeof(float)>();
+                constexpr size_t slm_red = KS_MAX > 1 ? (FUSED ? 2 : 1) * KS_MAX * NC * XMX_ROWS * sizeof(float) : 0;
+                if constexpr (T::slm_lut + slm_red > 0) {
+                    sycl::ext::intel::esimd::slm_init<T::slm_lut + slm_red>();
                 }
                 const int tile = it.get_group(0);
                 const int lid  = it.get_local_id(0);
@@ -1749,10 +1771,23 @@ static void xmx_mul_mat_launch(const void *       vx,
                                const int          glu_op,
                                const xmx_repair & rp,
                                dpct::queue_ptr    stream) {
-    // the fused kernel keeps two sets of accumulators in shared memory, half the threads for the same size
+    // the fused kernel keeps two sets of accumulators in shared memory, half the threads for the same size;
+    // short rows (bpr 1..3) use KS_MAX 1 or 2 so SLM stays tiny and XVE occupancy stays high
     constexpr int ks_max = xmx_n_split<NC>() / (FUSED ? 2 : 1);
-    xmx_mul_mat_launch_ks<HW, T, NC, ks_max, FUSED>(vx, vg, vy, dst, ncols, nrows, ncv, stride_y_bytes, ldd, glu_op,
-                                                    rp, stream);
+    if constexpr (T::short_rows) {
+        const int bpr = ncols / QK_K;
+        GGML_ASSERT(bpr >= 1 && bpr < 4);
+        if (bpr == 1) {
+            xmx_mul_mat_launch_ks<HW, T, NC, 1, FUSED>(vx, vg, vy, dst, ncols, nrows, ncv, stride_y_bytes, ldd,
+                                                       glu_op, rp, stream);
+        } else {
+            xmx_mul_mat_launch_ks<HW, T, NC, 2, FUSED>(vx, vg, vy, dst, ncols, nrows, ncv, stride_y_bytes, ldd,
+                                                       glu_op, rp, stream);
+        }
+    } else {
+        xmx_mul_mat_launch_ks<HW, T, NC, ks_max, FUSED>(vx, vg, vy, dst, ncols, nrows, ncv, stride_y_bytes, ldd,
+                                                        glu_op, rp, stream);
+    }
 }
 
 // FUSED: vx and vg are the up and gate weights, dst gets up * act(gate) with glu_op a ggml_glu_op. HW: the

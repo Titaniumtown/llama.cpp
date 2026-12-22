@@ -30,19 +30,21 @@ struct ggml_sycl_fattn_extra {
     uintptr_t scale_buffer_ptr = 0;   // the softmax scale as an F16 scalar, oneDNN only
     uintptr_t out_buffer_ptr   = 0;   // F16 SDPA output before conversion to F32, oneDNN only
     uintptr_t end              = 0;   // one past the last reserved byte; sizes the allocation
+    size_t    K_buffer_halves  = 0;   // reserved sycl::half capacity of K_buffer_ptr
+    size_t    V_buffer_halves  = 0;   // reserved sycl::half capacity of V_buffer_ptr
 };
 
 // ggml_sycl_fattn_get_extra() is the single source of truth for the layout: it both sizes
 // the reservation and hands out the pointers, so the two cannot disagree.
 // Each field is the address of one reserved block, or 0 if that block was not reserved,
 // in which case the caller allocates from the scratch pool instead.
-ggml_sycl_fattn_extra ggml_sycl_fattn_get_extra(const ggml_tensor * dst);
+ggml_sycl_fattn_extra ggml_sycl_fattn_get_extra(int device, const ggml_tensor * dst);
 
-size_t ggml_sycl_flash_attn_ext_get_alloc_size(const ggml_tensor * dst);
+size_t ggml_sycl_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * dst);
 
 void ggml_sycl_flash_attn_ext_mkl(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
 
 // True when the oneMKL GEMM flash-attention kernel can run this node.
-bool ggml_sycl_flash_attn_ext_mkl_supported(const ggml_tensor * dst);
+bool ggml_sycl_flash_attn_ext_mkl_supported(const ggml_tensor * dst, bool check_reorder_registered = true);
 
 #endif // GGML_SYCL_FATTN_HPP

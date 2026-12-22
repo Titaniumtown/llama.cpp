@@ -1171,6 +1171,269 @@ void ggml_sycl_reordered_to_fp16_nc(ggml_type type, const void * vx, sycl::half 
             GGML_ABORT("reordered_to_fp16_nc: type %d has no row-split reader", (int) type);
     }
 }
+
+bool ggml_sycl_kv_rows_to_fp16_supported(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_F16:
+        case GGML_TYPE_F32:
+#ifdef GGML_SYCL_HAS_BF16
+        case GGML_TYPE_BF16:
+#endif
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q5_1:
+        case GGML_TYPE_Q8_0:
+            return true;
+        default:
+            return false;
+    }
+}
+
+template <typename src_t>
+static void kv_rows_dense_to_fp16_kernel(const char * __restrict__ src, const int32_t * __restrict__ rows,
+                                         sycl::half * __restrict__ dst,
+                                         int64_t d, int64_t src_ne1, int64_t Hkv, size_t nb1, size_t nb2,
+                                         int64_t n_kv_rows, int64_t s0, int64_t mb, dpct::queue_ptr stream) {
+    const int64_t total = mb * Hkv * n_kv_rows * d;
+    if (total == 0) {
+        return;
+    }
+    constexpr int WGS = 256;
+    const int64_t ng = (total + WGS - 1) / WGS;
+    stream->parallel_for(sycl::nd_range<1>((size_t) (ng * WGS), WGS), [=](sycl::nd_item<1> it) {
+        const int64_t gid = (int64_t) it.get_global_linear_id();
+        if (gid >= total) {
+            return;
+        }
+        const int64_t row_slot = gid / d;
+        const int64_t e        = gid % d;
+        const int64_t slot     = row_slot % n_kv_rows;
+        const int64_t bh       = row_slot / n_kv_rows;
+        const int64_t h        = bh % Hkv;
+        const int64_t b_loc    = bh / Hkv;
+        const int32_t row      = rows[(s0 + b_loc) * n_kv_rows + slot];
+        if (row < 0 || row >= src_ne1) {
+            dst[gid] = sycl::half(0.0f);
+            return;
+        }
+        const src_t * p = (const src_t *) (src + (size_t) row * nb1 + (size_t) h * nb2);
+        if constexpr (std::is_same_v<src_t, sycl::half>) {
+            dst[gid] = p[e];
+        } else {
+            dst[gid] = (sycl::half) (float) p[e];
+        }
+    });
+}
+
+template <int qk, int qr, dequantize_kernel_t dequantize_kernel>
+static void kv_rows_aos_to_fp16_kernel(const char * __restrict__ src, const int32_t * __restrict__ rows,
+                                       sycl::half * __restrict__ dst,
+                                       int64_t d, int64_t src_ne1, int64_t Hkv, size_t nb1, size_t nb2,
+                                       int64_t n_kv_rows, int64_t s0, int64_t mb, dpct::queue_ptr stream) {
+    GGML_ASSERT(d % qk == 0);
+    const int64_t half_d      = d / 2;
+    const int64_t total_pairs = mb * Hkv * n_kv_rows * half_d;
+    if (total_pairs == 0) {
+        return;
+    }
+    constexpr int WGS = 256;
+    const int64_t ng = (total_pairs + WGS - 1) / WGS;
+    stream->parallel_for(sycl::nd_range<1>((size_t) (ng * WGS), WGS), [=](sycl::nd_item<1> it) {
+        const int64_t gid = (int64_t) it.get_global_linear_id();
+        if (gid >= total_pairs) {
+            return;
+        }
+        const int64_t row_slot = gid / half_d;
+        const int64_t i        = 2 * (gid % half_d);
+        const int64_t slot     = row_slot % n_kv_rows;
+        const int64_t bh       = row_slot / n_kv_rows;
+        const int64_t h        = bh % Hkv;
+        const int64_t b_loc    = bh / Hkv;
+        const int32_t row      = rows[(s0 + b_loc) * n_kv_rows + slot];
+
+        const int64_t ib       = i / qk;
+        const int64_t iqs      = (i % qk) / qr;
+        const int64_t iybs     = i - (i % qk);
+        const int64_t y_offset = (qr == 1) ? 1 : (qk / 2);
+        sycl::half *  y        = dst + (size_t) row_slot * d;
+
+        if (row < 0 || row >= src_ne1) {
+            y[iybs + iqs]            = sycl::half(0.0f);
+            y[iybs + iqs + y_offset] = sycl::half(0.0f);
+            return;
+        }
+        const void *  vx = src + (size_t) row * nb1 + (size_t) h * nb2;
+        sycl::float2  v;
+        dequantize_kernel(vx, ib, (int) iqs, v);
+        y[iybs + iqs]            = (sycl::half) v.x();
+        y[iybs + iqs + y_offset] = (sycl::half) v.y();
+    });
+}
+
+template <ggml_type type>
+static void kv_rows_reordered_to_fp16_kernel(const char * __restrict__ src, const int32_t * __restrict__ rows,
+                                             sycl::half * __restrict__ dst,
+                                             int64_t d, int64_t src_ne1, int64_t Hkv, size_t nb1, size_t nb2,
+                                             int64_t n_kv_rows, int64_t s0, int64_t mb, int seg,
+                                             dpct::queue_ptr stream) {
+    GGML_ASSERT(seg > 0 && seg % 32 == 0 && d % seg == 0 && (seg & (seg - 1)) == 0 && d % 8 == 0);
+    const uint32_t noct_row   = (uint32_t) (d / 8);
+    const int64_t  total_octs = mb * Hkv * n_kv_rows * noct_row;
+    if (total_octs == 0) {
+        return;
+    }
+    const uint32_t seg_u     = (uint32_t) seg;
+    const uint32_t seg_shift = (uint32_t) __builtin_ctz(seg_u);
+    const uint32_t segblk    = seg_u / 32;
+    const uint32_t segbytes  = type == GGML_TYPE_Q8_0 ? (seg_u + segblk * (uint32_t) sizeof(sycl::half))
+                             : type == GGML_TYPE_Q4_0 ? (seg_u / 2 + segblk * (uint32_t) sizeof(sycl::half))
+                                                      : (seg_u / 2 + segblk * 4 + segblk * 4);
+    const bool q8_align8 = seg_u >= 128 && (((uintptr_t) src | nb1 | nb2) & 7u) == 0;
+    const bool q4_align4 = seg_u >= 64  && (((uintptr_t) src | nb1 | nb2) & 3u) == 0;
+    const bool q5_align4 = (((uintptr_t) src | nb1 | nb2) & 3u) == 0;
+    constexpr int WGS = 256;
+    const int64_t ng = (total_octs + WGS - 1) / WGS;
+    stream->parallel_for(sycl::nd_range<1>((size_t) (ng * WGS), WGS), [=](sycl::nd_item<1> it) {
+        const int64_t gid = (int64_t) it.get_global_linear_id();
+        if (gid >= total_octs) {
+            return;
+        }
+        const int64_t  row_slot = gid / noct_row;
+        const uint32_t e0       = (uint32_t) (gid % noct_row) * 8;
+        const int64_t  slot     = row_slot % n_kv_rows;
+        const int64_t  bh       = row_slot / n_kv_rows;
+        const int64_t  h        = bh % Hkv;
+        const int64_t  b_loc    = bh / Hkv;
+        const int32_t  row      = rows[(s0 + b_loc) * n_kv_rows + slot];
+        sycl::half *   out_p    = dst + (size_t) row_slot * d + e0;
+
+        if (row < 0 || row >= src_ne1) {
+            *(sycl::vec<sycl::half, 8> *) out_p = sycl::vec<sycl::half, 8>(sycl::half(0.0f));
+            return;
+        }
+        const uint32_t g    = e0 >> seg_shift;
+        const uint32_t o    = e0 & (seg_u - 1);
+        const char *   segp = src + (size_t) row * nb1 + (size_t) h * nb2 + (size_t) g * segbytes;
+        sycl::vec<sycl::half, 8> out;
+        if constexpr (type == GGML_TYPE_Q8_0) {
+            int8_t qv[8];
+            if (q8_align8) {
+                *(sycl::vec<int32_t, 2> *) qv = *(const sycl::vec<int32_t, 2> *) ((const int8_t *) segp + o);
+            } else {
+#pragma unroll
+                for (int l = 0; l < 8; ++l) {
+                    qv[l] = ((const int8_t *) segp)[o + l];
+                }
+            }
+            const float d_s = (float) ((const sycl::half *) (segp + seg_u))[o >> 5];
+#pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                out[l] = (sycl::half) (d_s * (float) qv[l]);
+            }
+        } else if constexpr (type == GGML_TYPE_Q4_0) {
+            uint8_t qv[4];
+            if (q4_align4) {
+                *(uint32_t *) qv = *(const uint32_t *) ((const uint8_t *) segp + (o >> 1));
+            } else {
+#pragma unroll
+                for (int l = 0; l < 4; ++l) {
+                    qv[l] = ((const uint8_t *) segp)[(o >> 1) + l];
+                }
+            }
+            const float d_s = (float) ((const sycl::half *) (segp + seg_u / 2))[o >> 5];
+#pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                const int q = (l & 1) ? ((int) (qv[l >> 1] >> 4) & 0x0F) : ((int) qv[l >> 1] & 0x0F);
+                out[l] = (sycl::half) (d_s * (float) (q - 8));
+            }
+        } else {
+            uint8_t qv[4];
+            if (q5_align4) {
+                *(uint32_t *) qv = *(const uint32_t *) ((const uint8_t *) segp + (o >> 1));
+            } else {
+#pragma unroll
+                for (int l = 0; l < 4; ++l) {
+                    qv[l] = ((const uint8_t *) segp)[(o >> 1) + l];
+                }
+            }
+            const uint8_t     qh  = ((const uint8_t *) segp)[seg_u / 2 + (o >> 3)];
+            const sycl::half * dm_p = (const sycl::half *) (segp + seg_u / 2 + segblk * 4) + (size_t) (o >> 5) * 2;
+            const float       d_s = (float) dm_p[0];
+            const float       m_s = (float) dm_p[1];
+#pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                const uint32_t e = o + (uint32_t) l;
+                const int q = (l & 1)
+                    ? (((int) (qv[l >> 1] >> 4) & 0x0F) | (int) (((qh >> (e & 7u)) & 1u) << 4))
+                    : (((int)  qv[l >> 1]       & 0x0F) | (int) (((qh >> (e & 7u)) & 1u) << 4));
+                out[l] = (sycl::half) ((float) q * d_s + m_s);
+            }
+        }
+        *(sycl::vec<sycl::half, 8> *) out_p = out;
+    });
+}
+
+void ggml_sycl_kv_rows_to_fp16(const ggml_tensor * src, const int32_t * rows, sycl::half * dst,
+                                int64_t n_kv_rows, int64_t n_slices, int64_t s0, int64_t mb,
+                                int seg, dpct::queue_ptr stream) {
+    GGML_ASSERT(src != nullptr && rows != nullptr && dst != nullptr);
+    GGML_ASSERT(src->ne[3] == 1 && src->nb[0] == ggml_type_size(src->type));
+    GGML_ASSERT(s0 >= 0 && mb >= 0 && s0 + mb <= n_slices);
+    const char *  src_data = (const char *) src->data;
+    const int64_t d        = src->ne[0];
+    const int64_t src_ne1  = src->ne[1];
+    const int64_t Hkv      = src->ne[2];
+    const size_t  nb1      = src->nb[1];
+    const size_t  nb2      = src->nb[2];
+
+    if (seg > 0) {
+        switch (src->type) {
+            case GGML_TYPE_Q4_0:
+                kv_rows_reordered_to_fp16_kernel<GGML_TYPE_Q4_0>(src_data, rows, dst, d, src_ne1, Hkv, nb1, nb2, n_kv_rows, s0, mb, seg, stream);
+                return;
+            case GGML_TYPE_Q5_1:
+                kv_rows_reordered_to_fp16_kernel<GGML_TYPE_Q5_1>(src_data, rows, dst, d, src_ne1, Hkv, nb1, nb2, n_kv_rows, s0, mb, seg, stream);
+                return;
+            case GGML_TYPE_Q8_0:
+                kv_rows_reordered_to_fp16_kernel<GGML_TYPE_Q8_0>(src_data, rows, dst, d, src_ne1, Hkv, nb1, nb2, n_kv_rows, s0, mb, seg, stream);
+                return;
+            default:
+                break;
+        }
+    }
+
+    switch (src->type) {
+        case GGML_TYPE_F16:
+            kv_rows_dense_to_fp16_kernel<sycl::half>(src_data, rows, dst, d, src_ne1, Hkv, nb1, nb2, n_kv_rows, s0, mb, stream);
+            break;
+        case GGML_TYPE_F32:
+            kv_rows_dense_to_fp16_kernel<float>(src_data, rows, dst, d, src_ne1, Hkv, nb1, nb2, n_kv_rows, s0, mb, stream);
+            break;
+#ifdef GGML_SYCL_HAS_BF16
+        case GGML_TYPE_BF16:
+            kv_rows_dense_to_fp16_kernel<sycl::ext::oneapi::bfloat16>(src_data, rows, dst, d, src_ne1, Hkv, nb1, nb2, n_kv_rows, s0, mb, stream);
+            break;
+#endif
+        case GGML_TYPE_Q4_0:
+            kv_rows_aos_to_fp16_kernel<QK4_0, QR4_0, dequantize_q4_0>(src_data, rows, dst, d, src_ne1, Hkv, nb1, nb2, n_kv_rows, s0, mb, stream);
+            break;
+        case GGML_TYPE_Q4_1:
+            kv_rows_aos_to_fp16_kernel<QK4_1, QR4_1, dequantize_q4_1>(src_data, rows, dst, d, src_ne1, Hkv, nb1, nb2, n_kv_rows, s0, mb, stream);
+            break;
+        case GGML_TYPE_Q5_0:
+            kv_rows_aos_to_fp16_kernel<QK5_0, QR5_0, dequantize_q5_0>(src_data, rows, dst, d, src_ne1, Hkv, nb1, nb2, n_kv_rows, s0, mb, stream);
+            break;
+        case GGML_TYPE_Q5_1:
+            kv_rows_aos_to_fp16_kernel<QK5_1, QR5_1, dequantize_q5_1>(src_data, rows, dst, d, src_ne1, Hkv, nb1, nb2, n_kv_rows, s0, mb, stream);
+            break;
+        case GGML_TYPE_Q8_0:
+            kv_rows_aos_to_fp16_kernel<QK8_0, QR8_0, dequantize_q8_0>(src_data, rows, dst, d, src_ne1, Hkv, nb1, nb2, n_kv_rows, s0, mb, stream);
+            break;
+        default:
+            GGML_ABORT("kv_rows_to_fp16: unsupported type %d", (int) src->type);
+    }
+}
 static bool is_reordered_src0(const ggml_tensor * dst) {
     return ggml_sycl_tensor_is_reordered(dst->src[0]);
 }

@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <optional>
@@ -30,7 +31,8 @@
 // and MKL also lacks -- 40, 72, 80, 96 -- were already unreachable before this change
 // and are not made worse by it; that is a separate gap in the chooser, not this one.
 static inline bool ggml_sycl_fattn_tile_handles_head_size(const int64_t h) {
-    return h == 112 || h == 128 || h == 256 || h == 512 || h == 576;
+    return h == 40 || h == 64 || h == 72 || h == 80 || h == 96 ||
+           h == 112 || h == 128 || h == 256 || h == 512 || h == 576;
 }
 
 // Minimum query length treated as prefill. 32 is the historical default and is kept, and
@@ -49,8 +51,13 @@ static inline bool ggml_sycl_fattn_tile_handles_head_size(const int64_t h) {
 // (ggml/src/CMakeLists.txt:37-39) and the campaign sets no warning options, so the
 // suppression is not in effect under the campaign's own build. The attribute is what
 // makes this clean under any warning configuration, not just the one that sets the flag.
-[[maybe_unused]] static int ggml_sycl_fa_onednn_min_q() {
-    static const int min_q = [] () {
+[[maybe_unused]] static int ggml_sycl_fa_onednn_min_q(bool is_kv_rows) {
+    struct min_q_cfg {
+        int  val;
+        bool explicit_env;
+    };
+    static const min_q_cfg cfg = [] () {
+        const bool has_env = std::getenv("GGML_SYCL_FA_ONEDNN_MIN_Q") != nullptr;
         const int v = ggml_sycl_get_env("GGML_SYCL_FA_ONEDNN_MIN_Q",
                                         GGML_SYCL_FA_ONEDNN_MIN_Q_DEFAULT);
         // ggml_sycl_get_env parses " %u" into an unsigned and returns (int) n, so
@@ -67,9 +74,11 @@ static inline bool ggml_sycl_fattn_tile_handles_head_size(const int64_t h) {
         // (the adjacent FA_ONEDNN_MAX_KV one, in ggml_check_sycl() at ggml-sycl.cpp:495).
         GGML_LOG_INFO("  GGML_SYCL_FA_ONEDNN_MIN_Q: %d%s\n", resolved,
                       resolved != v ? " (rejected: outside [0, INT_MAX), using the default)" : "");
-        return resolved;
+        return min_q_cfg{ resolved, has_env && v >= 0 };
     } ();
-    return min_q;
+    // Qwen4 QSA prefill groups 8 queries per row-list slice (Q->ne[1] == 8): allow chunked oneDNN SDPA
+    // at width >= 8 when kv_rows is present unless GGML_SYCL_FA_ONEDNN_MIN_Q is explicitly overridden.
+    return (is_kv_rows && !cfg.explicit_env) ? std::min(cfg.val, 8) : cfg.val;
 }
 
 bool ggml_sycl_fattn_onednn_binds_kv(const ggml_tensor * K, const ggml_tensor * V) {
@@ -81,6 +90,22 @@ bool ggml_sycl_fattn_onednn_binds_kv(const ggml_tensor * K, const ggml_tensor * 
                t->nb[2] % sizeof(sycl::half) == 0 && t->nb[3] % sizeof(sycl::half) == 0;
     };
     return bindable(K) && bindable(V);
+}
+
+int64_t ggml_sycl_fattn_onednn_chunk_slices(const ggml_tensor * dst) {
+    const ggml_tensor * kv_rows = dst->src[5];
+    if (!kv_rows) {
+        return std::max<int64_t>(1, dst->src[0]->ne[3]);
+    }
+    const int64_t n_slices = kv_rows->ne[1];
+    const int64_t n_kv     = kv_rows->ne[0];
+    const ggml_tensor * K  = dst->src[1];
+    const ggml_tensor * V  = dst->src[2];
+    const int64_t Hkv      = std::max(K->ne[2], V->ne[2]);
+    const int64_t d        = K->ne[0];
+    const size_t  per_slice = (size_t) std::max<int64_t>(1, d * n_kv * Hkv);
+    constexpr size_t max_halves_per_kv = (80ULL * 1024ULL * 1024ULL) / sizeof(sycl::half);
+    return std::max<int64_t>(1, std::min<int64_t>(n_slices, (int64_t) (max_halves_per_kv / per_slice)));
 }
 
 #if GGML_SYCL_DNNL
@@ -97,17 +122,19 @@ bool ggml_sycl_flash_attn_ext_onednn_failed(int device) {
 #endif
 }
 
-bool ggml_sycl_flash_attn_ext_onednn_supported(const ggml_tensor * dst, bool use_shape_limit) {
+bool ggml_sycl_flash_attn_ext_onednn_supported(const ggml_tensor * dst, bool use_shape_limit, int device) {
 #if !GGML_SYCL_DNNL
     GGML_UNUSED(dst);
     GGML_UNUSED(use_shape_limit);
+    GGML_UNUSED(device);
     return false;
 #else
     if (!g_ggml_sycl_fa_onednn) {
         return false;
     }
+    const int dev = device < 0 ? ggml_sycl_get_device() : device;
     // without a fused SDPA kernel oneDNN falls back to the same matmul, so reuse the check
-    if (!ggml_sycl_dnnl_has_optimized_gemm(ggml_sycl_get_device())) {
+    if (!ggml_sycl_dnnl_has_optimized_gemm(dev)) {
         return false;
     }
     if (ggml_flash_attn_ext_has_bias(dst)) {
@@ -123,7 +150,7 @@ bool ggml_sycl_flash_attn_ext_onednn_supported(const ggml_tensor * dst, bool use
     const int64_t n_kv = kv_rows ? kv_rows->ne[0] : K->ne[1];
 
     // One resolution of the query-width floor, read once, ahead of every width gate.
-    const int min_q = ggml_sycl_fa_onednn_min_q();
+    const int min_q = ggml_sycl_fa_onednn_min_q(kv_rows != nullptr);
 
     // F16 KV: native SDPA at any KV length.
     // Non-F16 (or mixed F16 + non-F16): dequant/convert each tensor independently
@@ -166,11 +193,20 @@ bool ggml_sycl_flash_attn_ext_onednn_supported(const ggml_tensor * dst, bool use
                 // would truncate and the kernel would read the tensor with strides it
                 // does not have. Decline rather than divide it away.
                 const size_t ts = ggml_type_size(t->type);
-                if (t->nb[1] % ts || t->nb[2] % ts || t->nb[3] % ts) {
+                if (t->nb[0] != ts || t->nb[1] % ts || t->nb[2] % ts || t->nb[3] % ts) {
                     return false;
                 }
             }
         }
+    }
+    if (kv_rows) {
+        if (kv_rows->type != GGML_TYPE_I32 || !ggml_is_contiguous(kv_rows) ||
+            kv_rows->ne[1] != Q->ne[3] || K->ne[3] != 1 || V->ne[3] != 1 || n_kv < 1 ||
+            !ggml_sycl_kv_rows_to_fp16_supported(K->type) || !ggml_sycl_kv_rows_to_fp16_supported(V->type)) {
+            return false;
+        }
+    } else if (Q->ne[3] < 1 || K->ne[3] != Q->ne[3] || V->ne[3] != Q->ne[3]) {
+        return false;
     }
     // Optional KV-length ceiling (GGML_SYCL_FA_ONEDNN_MAX_KV, 0 = unlimited). Escape hatch:
     // very long sequences make the fused SDPA slow enough to risk the xe driver watchdog on
@@ -181,31 +217,21 @@ bool ggml_sycl_flash_attn_ext_onednn_supported(const ggml_tensor * dst, bool use
     // gate for the following cases
     // 1. the mask is optional: without one the SDPA graph has no Add node (e.g. vision encoders)
     // 2. types other than f16 need different logical_tensor declaration
-    // 3. the mask must be a full explicit [1, 1, q, seq] f16 matrix, or the implicit-causal
-    //    sentinel ([1, n_past+1], ne[0] == 1) emitted by the graph under the
-    //    GGML_SYCL_FA_IMPLICIT_CAUSAL env variable.
-    //    The sentinel routes to the bottom-right aligned causal SDPA graph (no mask tensor
-    //    flows through the kernel); GGML_SYCL_FA_ONEDNN_IMPLICIT_CAUSAL=0 falls back to the
-    //    MKL kernel, which also understands the sentinel.
+    // 3. the mask must be an explicit [n_kv, q, 1, 1|mb] f16 matrix, or the implicit-causal
+    //    sentinel ([1, n_past+1], ne[0] == 1) when kv_rows is absent.
     // 4. sinks: excludes attention sink (Xiao et al., 2024) that can't be modeled by oneDNN graph
     const bool causal = mask && mask->ne[0] == 1;
     static int implicit_enable = ggml_sycl_get_env("GGML_SYCL_FA_ONEDNN_IMPLICIT_CAUSAL", 1);
-    if (causal && !implicit_enable) {
+    if (causal && (!implicit_enable || kv_rows != nullptr)) {
         return false;
     }
-    // ne[3] is the stream count, so a batch of concurrent sequences declines here and the
-    // fused SDPA graph is skipped without a trace, which reads as a mystery kernel swap.
-    // The gate is a real limitation of the graph; report it once so it is not invisible.
-    if (Q->ne[3] != 1) {
-        static bool logged = false;
-        if (!logged) {
-            logged = true;
-            GGML_LOG_INFO("%s: ne[3]=%d, the fused SDPA graph is single-sequence; "
-                          "falling back to the unfused kernel\n", __func__, (int) Q->ne[3]);
-        }
+    if (mask && (mask->type != GGML_TYPE_F16 || mask->ne[2] != 1 ||
+                 (mask->ne[3] != 1 && mask->ne[3] != Q->ne[3]) ||
+                 mask->nb[0] != sizeof(sycl::half) || mask->nb[1] % sizeof(sycl::half) != 0 ||
+                 mask->nb[3] % sizeof(sycl::half) != 0)) {
         return false;
     }
-    if (mask && (mask->type != GGML_TYPE_F16 || mask->ne[2] != 1 || mask->ne[3] != 1)) {
+    if (mask && !causal && (mask->ne[0] < n_kv || mask->ne[1] < Q->ne[1])) {
         return false;
     }
     if (sinks) {
@@ -217,13 +243,9 @@ bool ggml_sycl_flash_attn_ext_onednn_supported(const ggml_tensor * dst, bool use
     if (max_bias != 0.0f || logit_softcap != 0.0f) {
         return false;
     }
-    // K and V must share head_dim: the SDPA graph uses a single `d` for both.
+    // K and V must share head_dim and Hkv: the SDPA graph uses a single `d` and `Hkv` for both.
     const int64_t d = K->ne[0];
-    if (V->ne[0] != d || Q->ne[3] != 1) {
-        return false;
-    }
-    // GQA must divide evenly.
-    if (K->ne[2] == 0 || Q->ne[2] % K->ne[2] != 0) {
+    if (V->ne[0] != d || K->ne[2] == 0 || V->ne[2] != K->ne[2] || Q->ne[2] % K->ne[2] != 0) {
         return false;
     }
     // Prefill only -- the ONE place the query-width floor is applied, for the dequant
@@ -355,8 +377,9 @@ __attribute__((noinline)) static void ggml_sycl_dnnl_clear_stack() {
 // chooses that blocking itself and the public graph API does not expose it, so this is
 // not actionable from here today. If a future oneDNN exposes SDPA blocking, the number
 // to beat is 59 TFLOP/s and the target is ~105.
-static sdpa_partition build_sdpa(const engine & eng, int H, int Hkv, int q, int seq, int d, bool has_mask,
-                                 const std::array<int64_t, 5> & k_str, const std::array<int64_t, 5> & v_str,
+static sdpa_partition build_sdpa(const engine & eng, int mb, int H, int Hkv, int q, int seq, int d, bool has_mask,
+                                 bool mask_has_batch, const std::array<int64_t, 5> & k_str,
+                                 const std::array<int64_t, 5> & v_str, const std::array<int64_t, 5> & m_str,
                                  bool implicit_causal) try {
     using ltype = logical_tensor::layout_type;
     using ptype = logical_tensor::property_type;
@@ -364,9 +387,10 @@ static sdpa_partition build_sdpa(const engine & eng, int H, int Hkv, int q, int 
     using ldims = logical_tensor::dims;
     const dt    fi = dt::f32, t = dt::f16;
     const int   rep = H / Hkv;
-    const ldims q_sz = {1, Hkv, rep, q, d}, kv_sz = {1, Hkv, 1, seq, d}, s_sz = {1, Hkv, rep, q, seq},
-                sc = {1, 1, 1, 1, 1}, msk = {1, 1, 1, q, seq}, o_sz = {1, Hkv, rep, q, d};
-    const ldims k_st(k_str.begin(), k_str.end()), v_st(v_str.begin(), v_str.end());
+    const int   m_mb = mask_has_batch ? mb : 1;
+    const ldims q_sz = {mb, Hkv, rep, q, d}, kv_sz = {mb, Hkv, 1, seq, d}, s_sz = {mb, Hkv, rep, q, seq},
+                sc = {1, 1, 1, 1, 1}, msk = {m_mb, 1, 1, q, seq}, o_sz = {mb, Hkv, rep, q, d};
+    const ldims k_st(k_str.begin(), k_str.end()), v_st(v_str.begin(), v_str.end()), m_st(m_str.begin(), m_str.end());
     int64_t        id = 0;
     sdpa_partition E;
 
@@ -455,7 +479,7 @@ static sdpa_partition build_sdpa(const engine & eng, int H, int Hkv, int q, int 
         E.lt_kvlen = kv_len; E.lt_qlen = q_len; E.lt_ninf = ninf;
         E.kvlen_val = (int32_t) seq; E.qlen_val = (int32_t) q; E.ninf_val = -INFINITY;
     } else if (has_mask) {
-        auto mask = logical_tensor(id++, t,  msk,  ltype::strided);
+        auto mask = logical_tensor(id++, t,  msk,  m_st);
         smax_in   = logical_tensor(id++, fi, s_sz, ltype::strided);
         madd.emplace(id++, op::kind::Add, "mask_add");
         madd->add_inputs({scaled, mask}); madd->add_outputs({smax_in});
@@ -524,19 +548,95 @@ catch (const std::exception & e) {
     return {};
 }
 
-// false: the node belongs to MKL, which runs outside the try so its failures are not taken for oneDNN's
-static bool ggml_sycl_flash_attn_ext_onednn_run(ggml_backend_sycl_context & ctx, ggml_tensor * dst) try {
-    const ggml_tensor * Q    = dst->src[0];
-    const ggml_tensor * K    = dst->src[1];
-    const ggml_tensor * V    = dst->src[2];
-    const ggml_tensor * mask = dst->src[3];
+struct onednn_kv_rows_chunk {
+    ggml_tensor K_g;
+    ggml_tensor V_g;
+    ggml_tensor Q_g;
+    ggml_tensor mask_g;
+    ggml_tensor dst_g;
 
-    const int64_t d   = K->ne[0];   // head_dim
-    const int64_t seq = K->ne[1];   // n_kv
-    const int64_t Hkv = K->ne[2];   // n_head_kv
-    const int64_t H   = Q->ne[2];   // n_head
-    const int64_t q   = Q->ne[1];   // n_tok
-    const int64_t mb  = Q->ne[3];   // batch (== 1, gated)
+    onednn_kv_rows_chunk(const ggml_tensor * dst, sycl::half * K_ptr, sycl::half * V_ptr,
+                         int64_t s0, int64_t mb_chunk, int64_t seq, int64_t Hkv, int64_t d) {
+        const ggml_tensor * Q    = dst->src[0];
+        const ggml_tensor * mask = dst->src[3];
+        const size_t        row_bytes = (size_t) d * sizeof(sycl::half);
+
+        K_g = *dst->src[1];
+        K_g.type      = GGML_TYPE_F16;
+        K_g.data      = K_ptr;
+        K_g.ne[1]     = seq;
+        K_g.ne[3]     = mb_chunk;
+        K_g.nb[0]     = sizeof(sycl::half);
+        K_g.nb[1]     = row_bytes;
+        K_g.nb[2]     = (size_t) seq * row_bytes;
+        K_g.nb[3]     = (size_t) Hkv * seq * row_bytes;
+        K_g.view_src  = nullptr;
+        K_g.view_offs = 0;
+
+        V_g = *dst->src[2];
+        V_g.type      = GGML_TYPE_F16;
+        V_g.data      = V_ptr;
+        V_g.ne[1]     = seq;
+        V_g.ne[3]     = mb_chunk;
+        V_g.nb[0]     = sizeof(sycl::half);
+        V_g.nb[1]     = row_bytes;
+        V_g.nb[2]     = (size_t) seq * row_bytes;
+        V_g.nb[3]     = (size_t) Hkv * seq * row_bytes;
+        V_g.view_src  = nullptr;
+        V_g.view_offs = 0;
+
+        Q_g = *Q;
+        Q_g.data      = (char *) Q->data + (size_t) s0 * Q->nb[3];
+        Q_g.ne[3]     = mb_chunk;
+        Q_g.view_src  = nullptr;
+        Q_g.view_offs = 0;
+
+        if (mask) {
+            mask_g = *mask;
+            if (mask->ne[3] > 1) {
+                mask_g.data  = (char *) mask->data + (size_t) s0 * mask->nb[3];
+                mask_g.ne[3] = mb_chunk;
+            }
+            mask_g.view_src  = nullptr;
+            mask_g.view_offs = 0;
+        }
+
+        dst_g = *dst;
+        dst_g.data      = (char *) dst->data + (size_t) s0 * dst->nb[3];
+        dst_g.ne[3]     = mb_chunk;
+        dst_g.view_src  = nullptr;
+        dst_g.view_offs = 0;
+        dst_g.src[0]    = &Q_g;
+        dst_g.src[1]    = &K_g;
+        dst_g.src[2]    = &V_g;
+        dst_g.src[3]    = mask ? &mask_g : nullptr;
+        dst_g.src[5]    = nullptr;
+    }
+};
+
+static void onednn_kv_rows_dispatch_fallback(ggml_backend_sycl_context & ctx, onednn_kv_rows_chunk & chunk, bool use_mkl) {
+    if (use_mkl) {
+        ggml_sycl_flash_attn_ext_mkl(ctx, &chunk.dst_g);
+    } else {
+        ggml_sycl_flash_attn_ext_tile(ctx, &chunk.dst_g);
+    }
+}
+
+// false: the node belongs to MKL without kv_rows, which runs outside the try
+static bool ggml_sycl_flash_attn_ext_onednn_run(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * Q       = dst->src[0];
+    const ggml_tensor * K       = dst->src[1];
+    const ggml_tensor * V       = dst->src[2];
+    const ggml_tensor * mask    = dst->src[3];
+    const ggml_tensor * kv_rows = dst->src[5];
+
+    const int64_t d            = K->ne[0];   // head_dim
+    const int64_t seq          = kv_rows ? kv_rows->ne[0] : K->ne[1];   // n_kv
+    const int64_t Hkv          = K->ne[2];   // n_head_kv
+    const int64_t H            = Q->ne[2];   // n_head
+    const int64_t q            = Q->ne[1];   // n_tok
+    const int64_t total_slices = Q->ne[3];
+    const int64_t chunk_slices = ggml_sycl_fattn_onednn_chunk_slices(dst);
 
     // implicit causal: the [1, n_past+1] sentinel mask (ne[0] == 1) selects the bottom-right
     // aligned causal graph; n_past rides in ne[1]-1 because K->ne[1] is FATTN_KQ_STRIDE-padded.
@@ -555,147 +655,42 @@ static bool ggml_sycl_flash_attn_ext_onednn_run(ggml_backend_sycl_context & ctx,
     dnnl::engine    eng    = dnnl_ctx.engine_dnnl(stream);
     dnnl::stream    strm   = dnnl_ctx.stream_dnnl(stream);
 
-    // Unfused, oneDNN keeps the scores (H*q*seq floats) in device memory, where the MKL kernel needs none.
-    // MKL GEMM calls cannot be recorded into a SYCL graph, so a recording queue keeps the oneDNN partition.
-    // Fusion depends on the head size, not on q or seq, so a head size seen unfused skips the compile.
-    auto mkl_instead = [&]() {
-        return ggml_sycl_flash_attn_ext_mkl_supported(dst) &&
+    auto mkl_instead = [&](const ggml_tensor * chk) {
+        return ggml_sycl_flash_attn_ext_mkl_supported(chk) &&
                stream->ext_oneapi_get_state() != sycl::ext::oneapi::experimental::queue_state::recording;
     };
-    if (sdpa_cache.unfused.count(d) && mkl_instead()) {
+    if (!kv_rows && sdpa_cache.unfused.count(d) && mkl_instead(dst)) {
         return false;
     }
 
-    const ggml_sycl_fattn_extra extra = ggml_sycl_fattn_get_extra(dst);
+    const bool V_is_K_view = V->view_src &&
+        (V->view_src == K || (V->view_src == K->view_src && V->view_offs == K->view_offs));
+    const bool same_kv_view = V_is_K_view && V->type == K->type &&
+        V->ne[0] == K->ne[0] && V->ne[1] == K->ne[1] && V->ne[2] == K->ne[2] &&
+        V->nb[1] == K->nb[1] && V->nb[2] == K->nb[2] && V->nb[3] == K->nb[3];
 
-    // Q: always f32 -- copy to dense f16.
+    const ggml_sycl_fattn_extra extra = ggml_sycl_fattn_get_extra(ctx.device, dst);
+
     std::optional<ggml_sycl_pool_alloc<sycl::half>> Qf_pool;
     sycl::half * Qf_ptr = (sycl::half *) extra.Q_buffer_ptr;
     if (!Qf_ptr) {
-        Qf_pool.emplace(ctx.pool(), (size_t) H * q * d);
+        Qf_pool.emplace(ctx.pool(), (size_t) chunk_slices * H * q * d);
         Qf_ptr = Qf_pool->get();
     }
-    cont_to_f16_sycl<float>((const char *) Q->data, Qf_ptr, d, q, H, mb, Q->nb[1], Q->nb[2], Q->nb[3], stream);
 
-    // K/V: bind the f16 cache in place. llama.cpp permutes it to [token][head][dim], so its head
-    // plane is strided rather than dense, which is what an explicit stride vector expresses.
-    // Quantized and f32 KV still stage a dense copy -- the layout the k_str/v_str defaults describe.
-    sycl::half * K_ptr = nullptr;
-    sycl::half * V_ptr = nullptr;
-    std::array<int64_t, 5> k_str{ Hkv * seq * d, seq * d, seq * d, d, 1 };
-    std::array<int64_t, 5> v_str = k_str;
     std::optional<ggml_sycl_pool_alloc<sycl::half>> Kf_pool;
     std::optional<ggml_sycl_pool_alloc<sycl::half>> Vf_pool;
-    // Helper: hand out reserved space, or fall back to the pool.
-    auto stage_k = [&](size_t n) { if (extra.K_buffer_ptr) { return (sycl::half *) extra.K_buffer_ptr; }
-                                  Kf_pool.emplace(ctx.pool(), n); return Kf_pool->get(); };
-    auto stage_v = [&](size_t n) { if (extra.V_buffer_ptr) { return (sycl::half *) extra.V_buffer_ptr; }
-                                  Vf_pool.emplace(ctx.pool(), n); return Vf_pool->get(); };
-
-    auto elem_strides = [](const ggml_tensor * t) {
-        const int64_t s1 = (int64_t) (t->nb[1] / t->nb[0]);
-        const int64_t s2 = (int64_t) (t->nb[2] / t->nb[0]);
-        const int64_t s3 = (int64_t) (t->nb[3] / t->nb[0]);
-        // dims are {mb=1, Hkv, rep=1, seq, d}; the size-1 dims at 0 and 2 never advance an address.
-        return std::array<int64_t, 5>{ s3, s2, s2, s1, 1 };
+    auto stage_k = [&](size_t n) {
+        if (extra.K_buffer_ptr && extra.K_buffer_halves >= n) { return (sycl::half *) extra.K_buffer_ptr; }
+        if (!Kf_pool) { Kf_pool.emplace(ctx.pool(), n); }
+        return Kf_pool->get();
     };
-    // Binding in place hands the SDPA each head's K plane as 512 B rows on a 2048 B pitch
-    // (the cache is interleaved: nb[1] == Hkv*d*ts), i.e. 1/Hkv density with no prefetch
-    // across rows. Packing it into dense per-head planes was built, measured, and reverted.
-    // The three numbers are worth keeping, because the idea is an obvious one to have again.
-    //
-    // 1. The win is real, and it is K-only. bmm1 reads K transposed and bmm2 reads V
-    //    naturally, so the two tensors do not behave alike. Standalone at the production
-    //    shape (H24 Hkv4 rep6 q2048 d256), entropy-filled operands, two rounds:
-    //
-    //      seq     K packed        V packed        K net after a 500 GB/s staging estimate
-    //      6144    -3.3 / -3.9%    --              -163 / -182 us
-    //      8192    +0.6 / -0.0%    --               -40 /  -69 us
-    //      12288   +2.1 / +1.3%    -2.1 / -2.0%     +60 /   -6 us
-    //      16384   +4.7 / +4.6%    +1.6 / +1.7%    +388 / +380 us
-    //      32768   +4.2 / +3.5%    +1.3 / +0.8%    +675 / +505 us
-    //      65536   +4.2 / +4.2%    +0.9 / +1.4%   +1333 / +1321 us
-    //
-    //    V's gain never clears its own copy at any depth. K's kernel win is negative below
-    //    ~12288 and positive above -- the pitch only hurts once a head plane stops fitting
-    //    the caches -- so the crossover is bracketed, not assumed.
-    //
-    // 2. It does not survive integration. Gated at seq >= 16384, same binary, env-toggled:
-    //    pp32768 1310.05/1311.50/1310.71 off vs 1312.81/1312.29/1311.07/1312.64 on;
-    //    pp65536 1135.28/1130.67/1132.91/1127.91 off vs 1131.84/1130.01/1129.63/1129.02 on.
-    //    That is +0.11% and -0.14%, both inside a +-0.6% spread. The profiled FA row moved
-    //    -1.0% (14232 -> 14090 us/call) against the -4.2% the kernel alone promised.
-    //
-    // 3. The reason the estimate was 3x optimistic: a strided gather is penalised by exactly
-    //    the pitch it is removing. The CONT row in this same profile is such a copy and runs
-    //    at 254 GB/s, not the 500 assumed above. Redone at 254: ~144 staged calls x ~100 MB
-    //    = 57 ms of copy against ~120 ms of kernel gain = +0.25% of prefill, which is what
-    //    was measured. Read-time packing also re-copies the whole prefix every ubatch, so its
-    //    cost is O(N^2) at copy bandwidth against O(N^2) at compute bandwidth -- the ratio
-    //    never improves with depth.
-    //
-    // What would win is packing at WRITE time, when each token is stored: O(N) total instead
-    // of O(N^2), and no staging buffer. That is llama.cpp's cache layout, shared with every
-    // other backend, so it is not reachable from here.
-
-    auto stage_kv_to_f16 = [&](const ggml_tensor * T, auto && stage_fn) -> sycl::half * {
-        if (T->type == GGML_TYPE_F16) {
-            sycl::half * ptr = stage_fn((size_t) Hkv * seq * d);
-            cont_to_f16_sycl<sycl::half>((const char *) T->data, ptr, d, seq, Hkv, mb,
-                                         T->nb[1], T->nb[2], T->nb[3], stream);
-            return ptr;
-        }
-        sycl::half * ptr = stage_fn((size_t) ggml_nelements(T));
-        if (ggml_is_quantized(T->type)) {
-            const char * data      = (const char *) T->data;
-            const bool   non_dense = ((int64_t) T->ne[1] * T->nb[1] != T->nb[2]) && T->ne[2] > 1;
-            // D35: the Q8_0-only test sent Q5_1/Q4_0 to the AoS walk below over a
-            // row-split cache. Reorder awareness is per-consumer, and this is the only
-            // consumer that actually executes in this configuration.
-            const int    seg = (T->type == GGML_TYPE_Q8_0 || T->type == GGML_TYPE_Q4_0 ||
-                                T->type == GGML_TYPE_Q5_1) ? ggml_sycl_kv_reorder_seg(T) : 0;
-            if (seg > 0 && ggml_is_contiguously_allocated(T) && !non_dense) {
-                ggml_sycl_reordered_to_fp16(T->type, data, ptr, ggml_nelements(T), seg, stream);
-            } else if (seg > 0) {
-                ggml_sycl_reordered_to_fp16_nc(T->type, data, ptr, T->ne[0], T->ne[1], T->ne[2],
-                                               T->ne[3], T->nb[1], T->nb[2], T->nb[3], seg, stream);
-            } else if (ggml_is_contiguously_allocated(T) && !non_dense) {
-                to_fp16_sycl_t to_fp16 = ggml_get_to_fp16_sycl(T->type, dst);
-                to_fp16(data, ptr, ggml_nelements(T), stream);
-            } else {
-                const size_t      ts      = ggml_type_size(T->type);
-                to_fp16_nc_sycl_t to_fp16 = ggml_get_to_fp16_nc_sycl(T->type);
-                to_fp16(data, ptr,
-                        T->ne[0], T->ne[1], T->ne[2], T->ne[3],
-                        (int64_t) T->nb[1] / ts, (int64_t) T->nb[2] / ts, (int64_t) T->nb[3] / ts, stream);
-            }
-        } else {
-            cont_to_f16_sycl<float>((const char *) T->data, ptr, T->ne[0], T->ne[1], T->ne[2], T->ne[3],
-                                    T->nb[1], T->nb[2], T->nb[3], stream);
-        }
-        return ptr;
+    auto stage_v = [&](size_t n) {
+        if (extra.V_buffer_ptr && extra.V_buffer_halves >= n) { return (sycl::half *) extra.V_buffer_ptr; }
+        if (!Vf_pool) { Vf_pool.emplace(ctx.pool(), n); }
+        return Vf_pool->get();
     };
 
-    if (ggml_sycl_fattn_onednn_binds_kv(K, V)) {
-        K_ptr = (sycl::half *) K->data;
-        V_ptr = (sycl::half *) V->data;
-        k_str = elem_strides(K);
-        v_str = elem_strides(V);
-    } else {
-        // Stage K and V independently by their own types (even when V aliases K, their logical
-        // element positions differ, so V is still staged into its own buffer).
-        K_ptr = stage_kv_to_f16(K, stage_k);
-        V_ptr = stage_kv_to_f16(V, stage_v);
-    }
-
-    // divide-by-(1/scale) reproduces ggml's score *= kq_scale on the proven probe graph.
-    //
-    // The scale must not be uploaded with an async memcpy from a stack local: on the in-order
-    // queue that copy waits behind the K/V staging kernels, and once those take long enough
-    // (n_kv >= ~26k on B70) the host frame is recycled before the copy runs, feeding the SDPA a
-    // garbage scale (output collapses to a repeated token). Write the scalar from a kernel
-    // instead -- the value is captured into the command, so no host memory has to outlive the
-    // call, and the enqueue stays async.
     const sycl::half scale_h = (sycl::half) (1.0f / kq_scale);
     std::optional<ggml_sycl_pool_alloc<sycl::half>> scbuf;
     sycl::half * scale_dev = (sycl::half *) extra.scale_buffer_ptr;
@@ -705,104 +700,218 @@ static bool ggml_sycl_flash_attn_ext_onednn_run(ggml_backend_sycl_context & ctx,
     }
     stream->single_task([=]() { *scale_dev = scale_h; });
 
-    // f16 contiguous SDPA out [mb,H,q,d]
     std::optional<ggml_sycl_pool_alloc<sycl::half>> outf_pool;
     sycl::half * outf_ptr = (sycl::half *) extra.out_buffer_ptr;
     if (!outf_ptr) {
-        outf_pool.emplace(ctx.pool(), (size_t) H * q * d);
+        outf_pool.emplace(ctx.pool(), (size_t) chunk_slices * H * q * d);
         outf_ptr = outf_pool->get();
     }
 
-    // compile once per (shape, mask presence, KV strides) in this device's context, reuse across layers/calls.
-    // Stride 2 always repeats stride 1 and stride 4 is always 1, so the key covers every entry that can differ.
-    const bool has_mask = mask != nullptr;
-    char keyb[256];
-    snprintf(keyb, sizeof(keyb), "%lld:%lld:%lld:%lld:%lld:%d:%lld:%lld:%lld:%lld:%lld:%lld:%d:%lld",
-             (long long) H, (long long) Hkv, (long long) q, (long long) seq, (long long) d, (int) has_mask,
-             (long long) k_str[0], (long long) k_str[1], (long long) k_str[3],
-             (long long) v_str[0], (long long) v_str[1], (long long) v_str[3],
-             (int) causal, (long long) n_past);
-    auto it = sdpa_cache.partitions.find(keyb);
-    if (it == sdpa_cache.partitions.end()) {
-        it = sdpa_cache.partitions.emplace(keyb, build_sdpa(eng, (int) H, (int) Hkv, (int) q, (int) seq, (int) d,
-                                                             has_mask && !causal, k_str, v_str, causal)).first;
-    }
-    sdpa_partition & E = it->second;
-    if (!E.ok) {
-        // oneDNN can decline a shape or a stride set that _supported() never sees; build_sdpa warns per key.
-        // The sentinel only lands here when the causal partition refused to build; TILE does not
-        // understand it, so fall back to the MKL kernel, which computes the boundary in-kernel.
-        if (causal || !ggml_sycl_fattn_tile_handles_head_size(dst->src[0]->ne[0])) {
-            ggml_sycl_flash_attn_ext_mkl(ctx, dst);
-        } else {
-            ggml_sycl_flash_attn_ext_tile(ctx, dst);
-        }
-        return true;
-    }
-    if (E.unfused) {
-        // a thin q (<= 16) has its own oneDNN configs, so only a prefill-width verdict speaks for the head size
-        if (q > 16) {
-            sdpa_cache.unfused.insert(d);
-        }
-        if (mkl_instead()) {
-            return false;
-        }
-    }
-
-    // The causal offset scalars are per-cache-entry fixed, but keep them fresh here: the
-    // partition struct is the only host storage that outlives the in-flight execute (stack
-    // scalars would be a use-after-return on the async stream).
-    if (causal) {
-        E.kvlen_val = (int32_t) (n_past + q);
-        E.qlen_val  = (int32_t) q;
-        E.ninf_val  = -INFINITY;
-    }
-
-    auto id2ptr = [&](size_t r) -> void * {
-        if (r == E.id_q)     return Qf_ptr;
-        if (r == E.id_k)     return K_ptr;
-        if (r == E.id_v)     return V_ptr;
-        if (r == E.id_scale) return scale_dev;
-        if (E.has_mask && r == E.id_mask) return (void *) mask->data;
-        return nullptr;
+    auto elem_strides = [](const ggml_tensor * t) {
+        const int64_t s1 = (int64_t) (t->nb[1] / t->nb[0]);
+        const int64_t s2 = (int64_t) (t->nb[2] / t->nb[0]);
+        const int64_t s3 = (int64_t) (t->nb[3] / t->nb[0]);
+        return std::array<int64_t, 5>{ s3, s2, s2, s1, 1 };
     };
-    std::vector<tensor> ti;
-    ti.reserve(E.ins.size());
-    for (auto & lt : E.ins) {
-        const size_t lrid = lt.get_id();
-        // The scalar tensors must be built over the ORIGINAL logical tensors: the partition's
-        // input ports lose the host_scalar property and make_scalar_tensor rejects them.
-        if (causal && lrid == E.id_kvlen) { ti.emplace_back(tensor::make_scalar_tensor(E.lt_kvlen, &E.kvlen_val)); continue; }
-        if (causal && lrid == E.id_qlen)  { ti.emplace_back(tensor::make_scalar_tensor(E.lt_qlen, &E.qlen_val));   continue; }
-        if (causal && lrid == E.id_ninf)  { ti.emplace_back(tensor::make_scalar_tensor(E.lt_ninf, &E.ninf_val));   continue; }
-        ti.emplace_back(lt, eng, id2ptr(lrid));
-    }
-    tensor to(E.out, eng, outf_ptr);
-    E.cp.execute(strm, ti, {to});
 
-    permute_sdpa_out_sycl(outf_ptr, (float *) dst->data, mb, H, q, d, stream);
-    // Single device needs no sync: the dnnl stream wraps this same in-order queue, so the SDPA
-    // serializes with the staging kernels before it and the permute/pool reuse after it. The
-    // garbage output formerly blamed on the missing sync here was the scale use-after-return
-    // fixed above. Keep the conservative wait for multi-GPU, where other devices' streams can
-    // race the pool:
+    const int kseg = kv_rows && (K->type == GGML_TYPE_Q8_0 || K->type == GGML_TYPE_Q4_0 || K->type == GGML_TYPE_Q5_1)
+                   ? ggml_sycl_kv_reorder_seg(K) : 0;
+    const int vseg = kv_rows && (V->type == GGML_TYPE_Q8_0 || V->type == GGML_TYPE_Q4_0 || V->type == GGML_TYPE_Q5_1)
+                   ? ggml_sycl_kv_reorder_seg(V) : 0;
+    const bool binds_kv = !kv_rows && ggml_sycl_fattn_onednn_binds_kv(K, V);
+    const bool has_mask = mask != nullptr;
+    const bool mask_has_batch = has_mask && !causal && mask->ne[3] > 1;
+    const int64_t m_s1 = (has_mask && !causal) ? (int64_t) (mask->nb[1] / sizeof(sycl::half)) : seq;
+    const int64_t m_s3 = mask_has_batch ? (int64_t) (mask->nb[3] / sizeof(sycl::half)) : (q * m_s1);
+    const std::array<int64_t, 5> m_str{ m_s3, m_s3, m_s3, m_s1, 1 };
+
+    const size_t max_kv_chunk = (size_t) chunk_slices * Hkv * seq * d;
+
+    for (int64_t s0 = 0; s0 < total_slices; s0 += chunk_slices) {
+        const int64_t mb = std::min<int64_t>(chunk_slices, total_slices - s0);
+
+        sycl::half * K_ptr = nullptr;
+        sycl::half * V_ptr = nullptr;
+        std::array<int64_t, 5> k_str{ Hkv * seq * d, seq * d, seq * d, d, 1 };
+        std::array<int64_t, 5> v_str = k_str;
+
+        if (kv_rows) {
+            K_ptr = stage_k(max_kv_chunk);
+            ggml_sycl_kv_rows_to_fp16(K, (const int32_t *) kv_rows->data, K_ptr, seq, total_slices, s0, mb, kseg, stream);
+            if (same_kv_view) {
+                V_ptr = K_ptr;
+            } else {
+                V_ptr = stage_v(max_kv_chunk);
+                ggml_sycl_kv_rows_to_fp16(V, (const int32_t *) kv_rows->data, V_ptr, seq, total_slices, s0, mb, vseg, stream);
+            }
+        } else if (binds_kv) {
+            K_ptr = (sycl::half *) ((const char *) K->data + (size_t) s0 * K->nb[3]);
+            V_ptr = (sycl::half *) ((const char *) V->data + (size_t) s0 * V->nb[3]);
+            k_str = elem_strides(K);
+            v_str = elem_strides(V);
+        } else {
+            auto stage_kv_to_f16 = [&](const ggml_tensor * T, auto && stage_fn) -> sycl::half * {
+                if (T->type == GGML_TYPE_F16) {
+                    sycl::half * ptr = stage_fn((size_t) mb * Hkv * seq * d);
+                    cont_to_f16_sycl<sycl::half>((const char *) T->data + (size_t) s0 * T->nb[3], ptr, d, seq, Hkv, mb,
+                                                 T->nb[1], T->nb[2], T->nb[3], stream);
+                    return ptr;
+                }
+                sycl::half * ptr = stage_fn((size_t) ggml_nelements(T));
+                if (ggml_is_quantized(T->type)) {
+                    const char * data      = (const char *) T->data;
+                    const bool   non_dense = ((int64_t) T->ne[1] * T->nb[1] != T->nb[2]) && T->ne[2] > 1;
+                    const int    seg = (T->type == GGML_TYPE_Q8_0 || T->type == GGML_TYPE_Q4_0 ||
+                                        T->type == GGML_TYPE_Q5_1) ? ggml_sycl_kv_reorder_seg(T) : 0;
+                    if (seg > 0 && ggml_is_contiguously_allocated(T) && !non_dense) {
+                        ggml_sycl_reordered_to_fp16(T->type, data, ptr, ggml_nelements(T), seg, stream);
+                    } else if (seg > 0) {
+                        ggml_sycl_reordered_to_fp16_nc(T->type, data, ptr, T->ne[0], T->ne[1], T->ne[2],
+                                                       T->ne[3], T->nb[1], T->nb[2], T->nb[3], seg, stream);
+                    } else if (ggml_is_contiguously_allocated(T) && !non_dense) {
+                        to_fp16_sycl_t to_fp16 = ggml_get_to_fp16_sycl(T->type, dst);
+                        to_fp16(data, ptr, ggml_nelements(T), stream);
+                    } else {
+                        const size_t      ts      = ggml_type_size(T->type);
+                        to_fp16_nc_sycl_t to_fp16 = ggml_get_to_fp16_nc_sycl(T->type);
+                        to_fp16(data, ptr,
+                                T->ne[0], T->ne[1], T->ne[2], T->ne[3],
+                                (int64_t) T->nb[1] / ts, (int64_t) T->nb[2] / ts, (int64_t) T->nb[3] / ts, stream);
+                    }
+                } else {
+                    cont_to_f16_sycl<float>((const char *) T->data + (size_t) s0 * T->nb[3], ptr,
+                                            T->ne[0], T->ne[1], T->ne[2], mb,
+                                            T->nb[1], T->nb[2], T->nb[3], stream);
+                }
+                return ptr;
+            };
+            K_ptr = stage_kv_to_f16(K, stage_k);
+            V_ptr = same_kv_view ? K_ptr : stage_kv_to_f16(V, stage_v);
+        }
+
+        const bool recording = stream->ext_oneapi_get_state() == sycl::ext::oneapi::experimental::queue_state::recording;
+        const bool mkl_shape_ok = (d >= 64 && d <= 512 && d % 64 == 0 && V->ne[0] == d) ||
+                                  (d == 576 && V->ne[0] == 512);
+        auto pick_fallback_mkl = [&](const ggml_tensor * chk) {
+            return !recording && ((causal && mkl_shape_ok) || !ggml_sycl_fattn_tile_handles_head_size(d) || mkl_instead(chk));
+        };
+
+        if (kv_rows && ggml_sycl_flash_attn_ext_onednn_failed(ctx.device)) {
+            onednn_kv_rows_chunk chunk(dst, K_ptr, V_ptr, s0, mb, seq, Hkv, d);
+            onednn_kv_rows_dispatch_fallback(ctx, chunk, pick_fallback_mkl(&chunk.dst_g));
+            continue;
+        }
+
+        if (kv_rows && sdpa_cache.unfused.count(d)) {
+            onednn_kv_rows_chunk chunk(dst, K_ptr, V_ptr, s0, mb, seq, Hkv, d);
+            if (mkl_instead(&chunk.dst_g)) {
+                onednn_kv_rows_dispatch_fallback(ctx, chunk, true);
+                continue;
+            }
+        }
+
+        cont_to_f16_sycl<float>((const char *) Q->data + (size_t) s0 * Q->nb[3], Qf_ptr, d, q, H, mb,
+                                Q->nb[1], Q->nb[2], Q->nb[3], stream);
+
+        char keyb[320];
+        snprintf(keyb, sizeof(keyb), "%lld:%lld:%lld:%lld:%lld:%lld:%d:%d:%lld:%lld:%lld:%lld:%lld:%lld:%lld:%lld:%d:%lld",
+                 (long long) mb, (long long) H, (long long) Hkv, (long long) q, (long long) seq, (long long) d,
+                 (int) has_mask, (int) mask_has_batch, (long long) m_str[0], (long long) m_str[3],
+                 (long long) k_str[0], (long long) k_str[1], (long long) k_str[3],
+                 (long long) v_str[0], (long long) v_str[1], (long long) v_str[3],
+                 (int) causal, (long long) n_past);
+        auto it = sdpa_cache.partitions.find(keyb);
+        if (it == sdpa_cache.partitions.end()) {
+            it = sdpa_cache.partitions.emplace(keyb, build_sdpa(eng, (int) mb, (int) H, (int) Hkv, (int) q, (int) seq, (int) d,
+                                                                 has_mask && !causal, mask_has_batch, k_str, v_str, m_str, causal)).first;
+        }
+        sdpa_partition & E = it->second;
+        if (!E.ok) {
+            if (kv_rows) {
+                onednn_kv_rows_chunk chunk(dst, K_ptr, V_ptr, s0, mb, seq, Hkv, d);
+                onednn_kv_rows_dispatch_fallback(ctx, chunk, pick_fallback_mkl(&chunk.dst_g));
+                continue;
+            }
+            if (pick_fallback_mkl(dst)) {
+                ggml_sycl_flash_attn_ext_mkl(ctx, dst);
+            } else {
+                ggml_sycl_flash_attn_ext_tile(ctx, dst);
+            }
+            return true;
+        }
+        if (E.unfused) {
+            if (q > 16) {
+                sdpa_cache.unfused.insert(d);
+            }
+            if (kv_rows) {
+                onednn_kv_rows_chunk chunk(dst, K_ptr, V_ptr, s0, mb, seq, Hkv, d);
+                if (mkl_instead(&chunk.dst_g)) {
+                    onednn_kv_rows_dispatch_fallback(ctx, chunk, true);
+                    continue;
+                }
+            } else if (mkl_instead(dst)) {
+                return false;
+            }
+        }
+
+        try {
+            if (causal) {
+                E.kvlen_val = (int32_t) (n_past + q);
+                E.qlen_val  = (int32_t) q;
+                E.ninf_val  = -INFINITY;
+            }
+
+            const void * mask_ptr = (E.has_mask && mask)
+                ? (const void *) ((const char *) mask->data + (mask->ne[3] > 1 ? (size_t) s0 * mask->nb[3] : 0))
+                : nullptr;
+            auto id2ptr = [&](size_t r) -> void * {
+                if (r == E.id_q)     return Qf_ptr;
+                if (r == E.id_k)     return K_ptr;
+                if (r == E.id_v)     return V_ptr;
+                if (r == E.id_scale) return scale_dev;
+                if (E.has_mask && r == E.id_mask) return const_cast<void *>(mask_ptr);
+                return nullptr;
+            };
+            std::vector<tensor> ti;
+            ti.reserve(E.ins.size());
+            for (auto & lt : E.ins) {
+                const size_t lrid = lt.get_id();
+                if (causal && lrid == E.id_kvlen) { ti.emplace_back(tensor::make_scalar_tensor(E.lt_kvlen, &E.kvlen_val)); continue; }
+                if (causal && lrid == E.id_qlen)  { ti.emplace_back(tensor::make_scalar_tensor(E.lt_qlen, &E.qlen_val));   continue; }
+                if (causal && lrid == E.id_ninf)  { ti.emplace_back(tensor::make_scalar_tensor(E.lt_ninf, &E.ninf_val));   continue; }
+                ti.emplace_back(lt, eng, id2ptr(lrid));
+            }
+            tensor to(E.out, eng, outf_ptr);
+            E.cp.execute(strm, ti, {to});
+        } catch (const std::exception & e) {
+            if (kv_rows) {
+                onednn_kv_rows_chunk chunk(dst, K_ptr, V_ptr, s0, mb, seq, Hkv, d);
+                const bool use_mkl = pick_fallback_mkl(&chunk.dst_g);
+                if (!g_ggml_sycl_fa_onednn_failed[ctx.device].exchange(true)) {
+                    GGML_LOG_WARN("%s: oneDNN SDPA failed (%s); falling back to %s kernel\n", __func__, e.what(),
+                                  use_mkl ? "MKL" : "TILE");
+                }
+                onednn_kv_rows_dispatch_fallback(ctx, chunk, use_mkl);
+                continue;
+            }
+            const bool use_mkl = pick_fallback_mkl(dst);
+            if (!g_ggml_sycl_fa_onednn_failed[ctx.device].exchange(true)) {
+                GGML_LOG_WARN("%s: oneDNN SDPA failed (%s); falling back to %s kernel\n", __func__, e.what(),
+                              use_mkl ? "MKL" : "TILE");
+            }
+            if (use_mkl) {
+                ggml_sycl_flash_attn_ext_mkl(ctx, dst);
+            } else {
+                ggml_sycl_flash_attn_ext_tile(ctx, dst);
+            }
+            return true;
+        }
+
+        permute_sdpa_out_sycl(outf_ptr, (float *) ((char *) dst->data + (size_t) s0 * dst->nb[3]), mb, H, q, d, stream);
+    }
+
     if (ggml_sycl_info().device_count > 1) {
         stream->wait_and_throw();
-    }
-    return true;
-}
-catch (const std::exception & e) {
-    const ggml_tensor * mfall = dst->src[3];
-    if (!g_ggml_sycl_fa_onednn_failed[ctx.device].exchange(true)) {
-        GGML_LOG_WARN("%s: oneDNN SDPA failed (%s); falling back to %s kernel\n", __func__, e.what(),
-                ((mfall && mfall->ne[0] == 1) ||
-                 !ggml_sycl_fattn_tile_handles_head_size(dst->src[0]->ne[0])) ? "MKL" : "TILE");
-    }
-    if ((mfall && mfall->ne[0] == 1) ||
-        !ggml_sycl_fattn_tile_handles_head_size(dst->src[0]->ne[0])) {
-        ggml_sycl_flash_attn_ext_mkl(ctx, dst);
-    } else {
-        ggml_sycl_flash_attn_ext_tile(ctx, dst);
     }
     return true;
 }

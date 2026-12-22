@@ -157,7 +157,7 @@ static bool ggml_sycl_fattn_kv_reorder_foreign(const ggml_tensor * K, const ggml
 // Set GGML_SYCL_ENABLE_MKL_FA=0 to force TILE/VEC path for A/B testing.
 // Example: GGML_SYCL_ENABLE_MKL_FA=0 llama-cli -m model.gguf -fa -ngl 99 ...
 // Note: MKL GEMM calls are incompatible with SYCL graph capture replay.
-bool ggml_sycl_flash_attn_ext_mkl_supported(const ggml_tensor * dst) {
+bool ggml_sycl_flash_attn_ext_mkl_supported(const ggml_tensor * dst, bool check_reorder_registered) {
     const ggml_tensor * Q     = dst->src[0];
     const ggml_tensor * K     = dst->src[1];
     const ggml_tensor * V     = dst->src[2];
@@ -182,7 +182,7 @@ bool ggml_sycl_flash_attn_ext_mkl_supported(const ggml_tensor * dst) {
         K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16;
 
     if (!(g_ggml_sycl_enable_mkl_fa == 1 && !ggml_flash_attn_ext_bias_is_indexed(dst) && mask && !sinks && gqa_ratio >= 2 &&
-          !ggml_sycl_fattn_kv_reorder_foreign(K, V) &&
+          (!check_reorder_registered || !ggml_sycl_fattn_kv_reorder_foreign(K, V)) &&
           (standard_shape || glm_mla_shape) &&
           Q->ne[1] >= 32 && K->ne[1] >= 1024 &&
           max_bias == 0.0f && logit_softcap == 0.0f &&
@@ -235,6 +235,9 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
         V->nb[0] == ggml_type_size(V->type) &&
         ggml_row_size(K->type, K->ne[0]) % sizeof(uint32_t) == 0 &&
         ggml_row_size(V->type, V->ne[0]) % sizeof(uint32_t) == 0);
+    const bool kv_rows_onednn_ok = !kv_rows || (
+        K->nb[0] == ggml_type_size(K->type) &&
+        V->nb[0] == ggml_type_size(V->type));
 
     const int gqa_ratio = Q->ne[2] / K->ne[2];
     GGML_ASSERT(Q->ne[2] % K->ne[2] == 0);
@@ -261,8 +264,8 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
     // two copies came to disagree. The only cost is one extra pure-host predicate
     // evaluation for shapes that return NONE before the second call below (unsupported
     // head_dim, mixed K/V type, mask->ne[2] != 1, and the implicit-causal abort).
-    if (kv_rows_gather_ok && !ggml_sycl_flash_attn_ext_onednn_failed(device)
-        && ggml_sycl_flash_attn_ext_onednn_supported(dst)) {
+    if (kv_rows_onednn_ok && !ggml_sycl_flash_attn_ext_onednn_failed(device)
+        && ggml_sycl_flash_attn_ext_onednn_supported(dst, /* use_shape_limit */ true, device)) {
         return BEST_FATTN_KERNEL_ONEDNN;
     }
 
@@ -274,7 +277,7 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
         return BEST_FATTN_KERNEL_NONE;
     }
 
-    if (ggml_sycl_flash_attn_ext_mkl_supported(dst)) {
+    if (kv_rows_gather_ok && ggml_sycl_flash_attn_ext_mkl_supported(dst)) {
         return BEST_FATTN_KERNEL_MKL;
     }
 
@@ -392,11 +395,6 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
     const bool can_use_vector_kernel = K->ne[1] % FATTN_KQ_STRIDE == 0 &&
         ggml_sycl_get_fattn_vec_case(Q->ne[0], K->type, V->type) != nullptr;
 
-    // Fused-XMX path: oneDNN Graph SDPA (flash attention). Strictly
-    // additive -- taken only when statically supported, otherwise falls through to VEC/TILE below.
-    if (kv_rows_gather_ok && !ggml_sycl_flash_attn_ext_onednn_failed(device) && ggml_sycl_flash_attn_ext_onednn_supported(dst)) {
-        return BEST_FATTN_KERNEL_ONEDNN;
-    }
 
     // If there are no tensor cores available, use the generic tile kernel:
     if (can_use_vector_kernel) {
@@ -537,12 +535,12 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst
     GGML_SYCL_DEBUG(
         "[SYCL][FATTN] kernel=%s sparse=%d gather=%d Q=[%lld,%lld,%lld,%lld] K=%s[%lld,%lld,%lld] V=%s[%lld]\n",
         fattn_kernel_name(fk), dst->src[5] != nullptr ? 1 : 0,
-        (dst->src[5] != nullptr && (fk == BEST_FATTN_KERNEL_ONEDNN || fk == BEST_FATTN_KERNEL_MKL)) ? 1 : 0,
+        (dst->src[5] != nullptr && fk == BEST_FATTN_KERNEL_MKL) ? 1 : 0,
         (long long) dst->src[0]->ne[0], (long long) dst->src[0]->ne[1],
         (long long) dst->src[0]->ne[2], (long long) dst->src[0]->ne[3],
         ggml_type_name(K->type), (long long) K->ne[0], (long long) K->ne[1], (long long) K->ne[2],
         ggml_type_name(V->type), (long long) V->ne[0]);
-    if (dst->src[5] != nullptr && (fk == BEST_FATTN_KERNEL_ONEDNN || fk == BEST_FATTN_KERNEL_MKL)) {
+    if (dst->src[5] != nullptr && fk == BEST_FATTN_KERNEL_MKL) {
         const ggml_tensor * kv_rows  = dst->src[5];
         const int64_t       n_kv     = kv_rows->ne[0];
         const int64_t       n_slices = kv_rows->ne[1];
@@ -593,13 +591,7 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst
         dst_g.src[2] = &V_g;
         dst_g.src[5] = nullptr;
 
-        if (fk == BEST_FATTN_KERNEL_ONEDNN) {
-#if GGML_SYCL_DNNL
-            ggml_sycl_flash_attn_ext_onednn(ctx, &dst_g);
-#endif
-        } else {
-            ggml_sycl_flash_attn_ext_mkl(ctx, &dst_g);
-        }
+        ggml_sycl_flash_attn_ext_mkl(ctx, &dst_g);
         ggml_sycl_kv_reorder_set(k_alloc.get(), 0);
         ggml_sycl_kv_reorder_set(v_alloc.get(), 0);
     } else {
@@ -651,7 +643,7 @@ static uintptr_t ggml_sycl_fattn_reserve_halves(ggml_sycl_fattn_extra & extra, s
     return block;
 }
 
-ggml_sycl_fattn_extra ggml_sycl_fattn_get_extra(const ggml_tensor * dst) {
+ggml_sycl_fattn_extra ggml_sycl_fattn_get_extra(int device, const ggml_tensor * dst) {
     ggml_sycl_fattn_extra extra;
 
     extra.end = (uintptr_t) dst->data + ggml_nbytes(dst);
@@ -671,51 +663,85 @@ ggml_sycl_fattn_extra ggml_sycl_fattn_get_extra(const ggml_tensor * dst) {
     const int64_t H = Q->ne[2];
     const int64_t q = Q->ne[1];
 
-    // calculate the worst-case memory consumption across all kernels
-    const bool onednn_supported = ggml_sycl_flash_attn_ext_onednn_supported(dst, /* use_shape_limit */ false);
-
-    const bool tile_needs_K = K->type != GGML_TYPE_F16;
-    const bool tile_needs_V = V->type != GGML_TYPE_F16;
-
+    const ggml_tensor * kv_rows = dst->src[5];
     const bool V_is_K_view = V->view_src &&
         (V->view_src == K || (V->view_src == K->view_src && V->view_offs == K->view_offs));
+    const bool same_kv_view = V_is_K_view && V->type == K->type &&
+        V->ne[0] == K->ne[0] && V->ne[1] == K->ne[1] && V->ne[2] == K->ne[2] &&
+        V->nb[1] == K->nb[1] && V->nb[2] == K->nb[2] && V->nb[3] == K->nb[3];
 
-    const ggml_tensor * kv_rows = dst->src[5];
-    const size_t k_nelem = std::max((size_t) ggml_nelements(K),
-        kv_rows ? (size_t) K->ne[0] * kv_rows->ne[0] * K->ne[2] * kv_rows->ne[1] : 0);
-    const size_t v_nelem = std::max((size_t) ggml_nelements(V),
-        kv_rows ? (size_t) V->ne[0] * kv_rows->ne[0] * V->ne[2] * kv_rows->ne[1] : 0);
+    const bool onednn_supported = ggml_sycl_flash_attn_ext_onednn_supported(dst, /* use_shape_limit */ true, device);
+    const bool kv_rows_gather_ok = !kv_rows || (
+        K->nb[0] == ggml_type_size(K->type) &&
+        V->nb[0] == ggml_type_size(V->type) &&
+        ggml_row_size(K->type, K->ne[0]) % sizeof(uint32_t) == 0 &&
+        ggml_row_size(V->type, V->ne[0]) % sizeof(uint32_t) == 0);
+    const bool mkl_supported = kv_rows_gather_ok &&
+        ggml_sycl_flash_attn_ext_mkl_supported(dst, /* check_reorder_registered */ false);
+    const int  k_exp_seg = ggml_sycl_kv_reorder_expected_seg(K);
+    const int  v_exp_seg = ggml_sycl_kv_reorder_expected_seg(V);
+    const bool will_reorder     = k_exp_seg > 0 || v_exp_seg > 0;
+    const bool will_reorder_256 = K->ne[0] == 256 && V->ne[0] == 256 && k_exp_seg == 256 && v_exp_seg == 256;
+    static const int tile_q8r_env = ggml_sycl_get_env("GGML_SYCL_FA_TILE_Q8R", 1);
+    const bool tile_direct_r = !kv_rows && will_reorder_256 && K->nb[1] % 16 == 0 && V->nb[1] % 16 == 0 &&
+        ((K->type == GGML_TYPE_Q5_1 && V->type == GGML_TYPE_Q4_0) ||
+         (K->type == GGML_TYPE_Q4_0 && V->type == GGML_TYPE_Q4_0) ||
+         (tile_q8r_env && K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0));
+    const bool direct_quant = !onednn_supported && !mkl_supported && (
+        (!will_reorder && ggml_sycl_flash_attn_ext_dpas_supported(device, dst, /* check_reorder_registered */ false)) ||
+        tile_direct_r);
+
+    const size_t k_rows_nelem = kv_rows ? (size_t) K->ne[0] * kv_rows->ne[0] * K->ne[2] * kv_rows->ne[1] : 0;
+    const size_t v_rows_nelem = kv_rows ? (size_t) V->ne[0] * kv_rows->ne[0] * V->ne[2] * kv_rows->ne[1] : 0;
+    const bool kv_rows_stage_both = kv_rows &&
+        ggml_sycl_kv_rows_to_fp16_supported(K->type) && ggml_sycl_kv_rows_to_fp16_supported(V->type);
+    const bool kv_rows_mixed_f32_quant = kv_rows &&
+        ((K->type == GGML_TYPE_F32 && V->type != GGML_TYPE_F16 && V->type != GGML_TYPE_F32) ||
+         (V->type == GGML_TYPE_F32 && K->type != GGML_TYPE_F16 && K->type != GGML_TYPE_F32));
+    const size_t k_nelem = (kv_rows_stage_both && !kv_rows_mixed_f32_quant)
+        ? k_rows_nelem
+        : std::max((size_t) ggml_nelements(K), k_rows_nelem);
+    const size_t v_nelem = (kv_rows_stage_both && !kv_rows_mixed_f32_quant)
+        ? v_rows_nelem
+        : std::max((size_t) ggml_nelements(V), v_rows_nelem);
 
     size_t need_K = 0, need_V = 0, need_Q = 0, need_out = 0, need_scale = 0;
     if (onednn_supported) {
-        need_Q     = (size_t) H * q * d;
-        need_out   = (size_t) H * q * d;
+        const int64_t chunk = ggml_sycl_fattn_onednn_chunk_slices(dst);
+        need_Q     = (size_t) chunk * H * q * d;
+        need_out   = (size_t) chunk * H * q * d;
         need_scale = 1;
-        // an f16 cache is bound in place, so it needs no staging copy
-        if (!ggml_sycl_fattn_onednn_binds_kv(K, V)) {
+        if (kv_rows) {
+            need_K = (size_t) chunk * K->ne[0] * kv_rows->ne[0] * K->ne[2];
+            need_V = (size_t) chunk * V->ne[0] * kv_rows->ne[0] * V->ne[2];
+        } else if (!ggml_sycl_fattn_onednn_binds_kv(K, V)) {
             need_K = k_nelem;
             need_V = v_nelem;
         }
-    }
-    if (tile_needs_K) {
-        need_K = std::max(need_K, k_nelem);
-    }
-    if (tile_needs_V) {
-        need_V = std::max(need_V, v_nelem);
+    } else if (!mkl_supported && !direct_quant) {
+        const bool tile_kv_rows_stage = kv_rows && (K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16) &&
+            ggml_sycl_kv_rows_to_fp16_supported(K->type) && ggml_sycl_kv_rows_to_fp16_supported(V->type);
+        if (tile_kv_rows_stage || K->type != GGML_TYPE_F16) {
+            need_K = k_nelem;
+        }
+        if (tile_kv_rows_stage || V->type != GGML_TYPE_F16) {
+            need_V = v_nelem;
+        }
     }
 
-    extra.Q_buffer_ptr = ggml_sycl_fattn_reserve_halves(extra, need_Q);
-    extra.K_buffer_ptr = ggml_sycl_fattn_reserve_halves(extra, need_K);
-    extra.V_buffer_ptr = (V_is_K_view && !onednn_supported && need_V)
-                       ? extra.K_buffer_ptr
-                       : ggml_sycl_fattn_reserve_halves(extra, need_V);
+    const bool alias_v_to_k = same_kv_view && need_K && need_V;
+    extra.Q_buffer_ptr     = ggml_sycl_fattn_reserve_halves(extra, need_Q);
+    extra.K_buffer_ptr     = ggml_sycl_fattn_reserve_halves(extra, need_K);
+    extra.V_buffer_ptr     = alias_v_to_k ? extra.K_buffer_ptr : ggml_sycl_fattn_reserve_halves(extra, need_V);
     extra.scale_buffer_ptr = ggml_sycl_fattn_reserve_halves(extra, need_scale);
     extra.out_buffer_ptr   = ggml_sycl_fattn_reserve_halves(extra, need_out);
+    extra.K_buffer_halves  = extra.K_buffer_ptr ? need_K : 0;
+    extra.V_buffer_halves  = extra.V_buffer_ptr ? (alias_v_to_k ? need_K : need_V) : 0;
 
     return extra;
 }
 
-size_t ggml_sycl_flash_attn_ext_get_alloc_size(const ggml_tensor * dst) {
-    const ggml_sycl_fattn_extra extra = ggml_sycl_fattn_get_extra(dst);
+size_t ggml_sycl_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * dst) {
+    const ggml_sycl_fattn_extra extra = ggml_sycl_fattn_get_extra(device, dst);
     return (size_t) (extra.end - (uintptr_t) dst->data);
 }

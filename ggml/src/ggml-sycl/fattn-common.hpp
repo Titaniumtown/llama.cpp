@@ -1047,9 +1047,11 @@ void launch_fattn(
     const int id  = ggml_sycl_get_device();
     const int nsm = ggml_sycl_info().devices[id].nsm;
 
-    const ggml_sycl_fattn_extra  extra = ggml_sycl_fattn_get_extra(dst);
-    ggml_sycl_pool_alloc<int>    KV_max(pool);
-    ggml_sycl_pool_alloc<float>  dst_tmp(pool);
+    const ggml_sycl_fattn_extra      extra = ggml_sycl_fattn_get_extra(ctx.device, dst);
+    ggml_sycl_pool_alloc<sycl::half> K_f16(pool);
+    ggml_sycl_pool_alloc<sycl::half> V_f16(pool);
+    ggml_sycl_pool_alloc<int>        KV_max(pool);
+    ggml_sycl_pool_alloc<float>      dst_tmp(pool);
     ggml_sycl_pool_alloc<sycl::float2> dst_tmp_meta(pool);
 
     const char * K_data = (const char *) K->data;
@@ -1062,107 +1064,138 @@ void launch_fattn(
     size_t nb22 = V->nb[2];
     size_t nb23 = V->nb[3];
 
-    if (need_f16_K && K->type != GGML_TYPE_F16) {
-        const size_t bs = ggml_blck_size(K->type);
-        const size_t ts = ggml_type_size(K->type);
-        const int    kseg = ggml_sycl_kv_reorder_seg(K);
+    bool kv_rows_staged = false;
+    if (kv_rows && need_f16_K && need_f16_V &&
+        (K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16) &&
+        ggml_sycl_kv_rows_to_fp16_supported(K->type) && ggml_sycl_kv_rows_to_fp16_supported(V->type)) {
+        const int64_t n_slices = kv_rows->ne[1];
+        const size_t  k_nelem  = (size_t) K->ne[0] * n_kv * K->ne[2] * n_slices;
+        const size_t  v_nelem  = (size_t) V->ne[0] * n_kv * V->ne[2] * n_slices;
+        const int     kseg     = ggml_sycl_kv_reorder_seg(K);
+        const int     vseg     = ggml_sycl_kv_reorder_seg(V);
 
-        GGML_ASSERT(extra.K_buffer_ptr);
-        sycl::half * K_f16_ptr = (sycl::half *) extra.K_buffer_ptr;
-        if (kseg > 0 && ggml_is_contiguously_allocated(K)) {
-            // flat walk, elementwise in place: same layout mapping as the AoS branch below
-            ggml_sycl_reordered_to_fp16(K->type, K_data, K_f16_ptr, ggml_nelements(K), kseg, main_stream);
-            nb11 = nb11 * bs * sizeof(sycl::half) / ts;
-            nb12 = nb12 * bs * sizeof(sycl::half) / ts;
-            nb13 = nb13 * bs * sizeof(sycl::half) / ts;
-        } else if (kseg > 0) {
-            ggml_sycl_reordered_to_fp16_nc(K->type, K_data, K_f16_ptr, K->ne[0], K->ne[1], K->ne[2],
-                                           K->ne[3], nb11, nb12, nb13, kseg, main_stream);
-            nb11 = K->ne[0] * sizeof(sycl::half);
-            nb12 = K->ne[1] * nb11;
-            nb13 = K->ne[2] * nb12;
-        } else if (ggml_is_contiguously_allocated(K)) {
-            to_fp16_sycl_t to_fp16 = ggml_get_to_fp16_sycl(K->type, dst);
-            to_fp16(K_data, K_f16_ptr, ggml_nelements(K), main_stream);
+        sycl::half * K_f16_ptr = (extra.K_buffer_ptr && extra.K_buffer_halves >= k_nelem)
+            ? (sycl::half *) extra.K_buffer_ptr : K_f16.alloc(k_nelem);
+        ggml_sycl_kv_rows_to_fp16(K, (const int32_t *) kv_rows->data, K_f16_ptr, n_kv, n_slices, 0, n_slices, kseg, main_stream);
+        nb11   = (size_t) K->ne[0] * sizeof(sycl::half);
+        nb12   = (size_t) n_kv * nb11;
+        nb13   = (size_t) K->ne[2] * nb12;
+        K_data = (const char *) K_f16_ptr;
 
-            nb11 = nb11 * bs * sizeof(sycl::half) / ts;
-            nb12 = nb12 * bs * sizeof(sycl::half) / ts;
-            nb13 = nb13 * bs * sizeof(sycl::half) / ts;
-        } else {
-            GGML_ASSERT(K->nb[0] == ts);
-            to_fp16_nc_sycl_t to_fp16 = ggml_get_to_fp16_nc_sycl(K->type);
-            const int64_t s01 = nb11 / ts;
-            const int64_t s02 = nb12 / ts;
-            const int64_t s03 = nb13 / ts;
-            to_fp16(K_data, K_f16_ptr, K->ne[0], K->ne[1], K->ne[2], K->ne[3], s01, s02, s03, main_stream);
-
-            nb11 = K->ne[0] * sizeof(sycl::half);
-            nb12 = K->ne[1] * nb11;
-            nb13 = K->ne[2] * nb12;
-        }
-        // This pass re-converts the ENTIRE K history on every FA call, and it is not a graph
-        // node, so before this mark existed its cost appeared in no profiler row -- the FA
-        // row showed only the attention kernel. Bytes are what it streams: quantized in,
-        // f16 out. The f16 is then re-read by the FA kernel, so carrying a quantized KV
-        // cache through an f16-only kernel costs this row plus that extra read.
-        if (ggml_sycl_prof_active()) {
-            ggml_sycl_prof_mark_sub((std::string("FA-KV-DEQUANT/K/") + ggml_type_name(K->type) + "->f16").c_str(),
-                                    ggml_nbytes(K) + ggml_nelements(K) * sizeof(sycl::half));
-        }
-        K_data = (char *) K_f16_ptr;
-    }
-
-    if (need_f16_V && V->type != GGML_TYPE_F16) {
-        if (V_is_K_view) {
+        if (V_is_K_view && V->type == K->type && V->ne[0] == K->ne[0] && V->ne[2] == K->ne[2] && V->nb[1] == K->nb[1] && V->nb[2] == K->nb[2] && V->nb[3] == K->nb[3]) {
             V_data = K_data;
             nb21   = nb11;
             nb22   = nb12;
             nb23   = nb13;
         } else {
-            const size_t bs = ggml_blck_size(V->type);
-            const size_t ts = ggml_type_size(V->type);
-            const int    vseg = ggml_sycl_kv_reorder_seg(V);
+            sycl::half * V_f16_ptr = (extra.V_buffer_ptr && extra.V_buffer_halves >= v_nelem)
+                ? (sycl::half *) extra.V_buffer_ptr : V_f16.alloc(v_nelem);
+            ggml_sycl_kv_rows_to_fp16(V, (const int32_t *) kv_rows->data, V_f16_ptr, n_kv, n_slices, 0, n_slices, vseg, main_stream);
+            nb21   = (size_t) V->ne[0] * sizeof(sycl::half);
+            nb22   = (size_t) n_kv * nb21;
+            nb23   = (size_t) V->ne[2] * nb22;
+            V_data = (const char *) V_f16_ptr;
+        }
+        kv_rows_staged = true;
+    } else {
+        if (need_f16_K && K->type != GGML_TYPE_F16) {
+            const size_t bs = ggml_blck_size(K->type);
+            const size_t ts = ggml_type_size(K->type);
+            const int    kseg = ggml_sycl_kv_reorder_seg(K);
+            const size_t k_nelem = (size_t) ggml_nelements(K);
 
-            GGML_ASSERT(extra.V_buffer_ptr);
-            sycl::half * V_f16_ptr = (sycl::half *) extra.V_buffer_ptr;
-            if (vseg > 0 && ggml_is_contiguously_allocated(V)) {
-                ggml_sycl_reordered_to_fp16(V->type, V_data, V_f16_ptr, ggml_nelements(V), vseg, main_stream);
-                V_data = (char *) V_f16_ptr;
-                nb21 = nb21 * bs * sizeof(sycl::half) / ts;
-                nb22 = nb22 * bs * sizeof(sycl::half) / ts;
-                nb23 = nb23 * bs * sizeof(sycl::half) / ts;
-            } else if (vseg > 0) {
-                ggml_sycl_reordered_to_fp16_nc(V->type, V_data, V_f16_ptr, V->ne[0], V->ne[1], V->ne[2],
-                                               V->ne[3], nb21, nb22, nb23, vseg, main_stream);
-                V_data = (char *) V_f16_ptr;
-                nb21 = V->ne[0] * sizeof(sycl::half);
-                nb22 = V->ne[1] * nb21;
-                nb23 = V->ne[2] * nb22;
-            } else if (ggml_is_contiguously_allocated(V)) {
-                to_fp16_sycl_t to_fp16 = ggml_get_to_fp16_sycl(V->type, dst);
-                to_fp16(V_data, V_f16_ptr, ggml_nelements(V), main_stream);
-                V_data = (char *) V_f16_ptr;
+            sycl::half * K_f16_ptr = (extra.K_buffer_ptr && extra.K_buffer_halves >= k_nelem)
+                ? (sycl::half *) extra.K_buffer_ptr : K_f16.alloc(k_nelem);
+            if (kseg > 0 && ggml_is_contiguously_allocated(K)) {
+                ggml_sycl_reordered_to_fp16(K->type, K_data, K_f16_ptr, ggml_nelements(K), kseg, main_stream);
+                nb11 = nb11 * bs * sizeof(sycl::half) / ts;
+                nb12 = nb12 * bs * sizeof(sycl::half) / ts;
+                nb13 = nb13 * bs * sizeof(sycl::half) / ts;
+            } else if (kseg > 0) {
+                ggml_sycl_reordered_to_fp16_nc(K->type, K_data, K_f16_ptr, K->ne[0], K->ne[1], K->ne[2],
+                                               K->ne[3], nb11, nb12, nb13, kseg, main_stream);
+                nb11 = K->ne[0] * sizeof(sycl::half);
+                nb12 = K->ne[1] * nb11;
+                nb13 = K->ne[2] * nb12;
+            } else if (ggml_is_contiguously_allocated(K)) {
+                to_fp16_sycl_t to_fp16 = ggml_get_to_fp16_sycl(K->type, dst);
+                to_fp16(K_data, K_f16_ptr, ggml_nelements(K), main_stream);
 
-                nb21 = nb21 * bs * sizeof(sycl::half) / ts;
-                nb22 = nb22 * bs * sizeof(sycl::half) / ts;
-                nb23 = nb23 * bs * sizeof(sycl::half) / ts;
+                nb11 = nb11 * bs * sizeof(sycl::half) / ts;
+                nb12 = nb12 * bs * sizeof(sycl::half) / ts;
+                nb13 = nb13 * bs * sizeof(sycl::half) / ts;
             } else {
-                GGML_ASSERT(V->nb[0] == ts);
-                to_fp16_nc_sycl_t to_fp16 = ggml_get_to_fp16_nc_sycl(V->type);
-                const int64_t s01 = nb21 / ts;
-                const int64_t s02 = nb22 / ts;
-                const int64_t s03 = nb23 / ts;
-                to_fp16(V_data, V_f16_ptr, V->ne[0], V->ne[1], V->ne[2], V->ne[3], s01, s02, s03, main_stream);
+                GGML_ASSERT(K->nb[0] == ts);
+                to_fp16_nc_sycl_t to_fp16 = ggml_get_to_fp16_nc_sycl(K->type);
+                const int64_t s01 = nb11 / ts;
+                const int64_t s02 = nb12 / ts;
+                const int64_t s03 = nb13 / ts;
+                to_fp16(K_data, K_f16_ptr, K->ne[0], K->ne[1], K->ne[2], K->ne[3], s01, s02, s03, main_stream);
 
-                nb21 = V->ne[0] * sizeof(sycl::half);
-                nb22 = V->ne[1] * nb21;
-                nb23 = V->ne[2] * nb22;
+                nb11 = K->ne[0] * sizeof(sycl::half);
+                nb12 = K->ne[1] * nb11;
+                nb13 = K->ne[2] * nb12;
             }
             if (ggml_sycl_prof_active()) {
-                ggml_sycl_prof_mark_sub((std::string("FA-KV-DEQUANT/V/") + ggml_type_name(V->type) + "->f16").c_str(),
-                                        ggml_nbytes(V) + ggml_nelements(V) * sizeof(sycl::half));
+                ggml_sycl_prof_mark_sub((std::string("FA-KV-DEQUANT/K/") + ggml_type_name(K->type) + "->f16").c_str(),
+                                        ggml_nbytes(K) + ggml_nelements(K) * sizeof(sycl::half));
             }
-            V_data = (char *) V_f16_ptr;
+            K_data = (char *) K_f16_ptr;
+        }
+
+        if (need_f16_V && V->type != GGML_TYPE_F16) {
+            if (V_is_K_view && V->type == K->type && V->ne[0] == K->ne[0] && V->ne[2] == K->ne[2] && V->nb[1] == K->nb[1] && V->nb[2] == K->nb[2] && V->nb[3] == K->nb[3]) {
+                V_data = K_data;
+                nb21   = nb11;
+                nb22   = nb12;
+                nb23   = nb13;
+            } else {
+                const size_t bs = ggml_blck_size(V->type);
+                const size_t ts = ggml_type_size(V->type);
+                const int    vseg = ggml_sycl_kv_reorder_seg(V);
+                const size_t v_nelem = (size_t) ggml_nelements(V);
+
+                sycl::half * V_f16_ptr = (extra.V_buffer_ptr && extra.V_buffer_halves >= v_nelem)
+                    ? (sycl::half *) extra.V_buffer_ptr : V_f16.alloc(v_nelem);
+                if (vseg > 0 && ggml_is_contiguously_allocated(V)) {
+                    ggml_sycl_reordered_to_fp16(V->type, V_data, V_f16_ptr, ggml_nelements(V), vseg, main_stream);
+                    V_data = (char *) V_f16_ptr;
+                    nb21 = nb21 * bs * sizeof(sycl::half) / ts;
+                    nb22 = nb22 * bs * sizeof(sycl::half) / ts;
+                    nb23 = nb23 * bs * sizeof(sycl::half) / ts;
+                } else if (vseg > 0) {
+                    ggml_sycl_reordered_to_fp16_nc(V->type, V_data, V_f16_ptr, V->ne[0], V->ne[1], V->ne[2],
+                                                   V->ne[3], nb21, nb22, nb23, vseg, main_stream);
+                    V_data = (char *) V_f16_ptr;
+                    nb21 = V->ne[0] * sizeof(sycl::half);
+                    nb22 = V->ne[1] * nb21;
+                    nb23 = V->ne[2] * nb22;
+                } else if (ggml_is_contiguously_allocated(V)) {
+                    to_fp16_sycl_t to_fp16 = ggml_get_to_fp16_sycl(V->type, dst);
+                    to_fp16(V_data, V_f16_ptr, ggml_nelements(V), main_stream);
+                    V_data = (char *) V_f16_ptr;
+
+                    nb21 = nb21 * bs * sizeof(sycl::half) / ts;
+                    nb22 = nb22 * bs * sizeof(sycl::half) / ts;
+                    nb23 = nb23 * bs * sizeof(sycl::half) / ts;
+                } else {
+                    GGML_ASSERT(V->nb[0] == ts);
+                    to_fp16_nc_sycl_t to_fp16 = ggml_get_to_fp16_nc_sycl(V->type);
+                    const int64_t s01 = nb21 / ts;
+                    const int64_t s02 = nb22 / ts;
+                    const int64_t s03 = nb23 / ts;
+                    to_fp16(V_data, V_f16_ptr, V->ne[0], V->ne[1], V->ne[2], V->ne[3], s01, s02, s03, main_stream);
+
+                    nb21 = V->ne[0] * sizeof(sycl::half);
+                    nb22 = V->ne[1] * nb21;
+                    nb23 = V->ne[2] * nb22;
+                }
+                if (ggml_sycl_prof_active()) {
+                    ggml_sycl_prof_mark_sub((std::string("FA-KV-DEQUANT/V/") + ggml_type_name(V->type) + "->f16").c_str(),
+                                            ggml_nbytes(V) + ggml_nelements(V) * sizeof(sycl::half));
+                }
+                V_data = (char *) V_f16_ptr;
+            }
         }
     }
 
@@ -1211,8 +1244,8 @@ void launch_fattn(
         SYCL_CHECK(0);
     }
 
-    // K/V are shared by all slices when read through kv_rows
-    if (kv_rows) {
+    // K/V are shared by all slices when read through un-staged kv_rows
+    if (kv_rows && !kv_rows_staged) {
         nb13 = 0;
         nb23 = 0;
     }
@@ -1397,7 +1430,7 @@ void launch_fattn(
         // the sentinel is not a mask: the kernel takes n_past and computes the
         // boundary itself, so it must not be handed the tensor to read.
         (mask && !implicit_causal) ? ((const char *) mask->data) : nullptr, sinks ? ((const char *) sinks->data) : nullptr, KV_max.ptr,
-        kv_rows ? (const int32_t *) kv_rows->data : nullptr,
+        (kv_rows && !kv_rows_staged) ? (const int32_t *) kv_rows->data : nullptr,
         parallel_blocks > 1 ? dst_tmp.ptr : (float *) KQV->data, (sycl::float2 *)dst_tmp_meta.ptr, scale, max_bias, m0, m1,
         n_head_log2, logit_softcap, Q->ne[0], ne01, Q->ne[2], Q->ne[3], Q->nb[1], Q->nb[2], Q->nb[3], K->ne[0],
         n_kv, K->ne[2], K->ne[3], nb11, nb12, nb13, nb21, nb22, nb23, mask ? mask->ne[1] : 0,

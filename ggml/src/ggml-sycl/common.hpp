@@ -1492,6 +1492,7 @@ static inline size_t segbytes_q5(const int seg, const int segblk) {
 }
 
 int  ggml_sycl_kv_reorder_seg(const ggml_tensor * t);
+int  ggml_sycl_kv_reorder_expected_seg(const ggml_tensor * t);
 // Aligned memory transfers of 8/16 bytes can be faster than 2 transfers with 4 bytes.
 template <int nbytes, int alignment = 0>
 static __dpct_inline__ void ggml_sycl_memcpy_1(void * dst, const void * src) {

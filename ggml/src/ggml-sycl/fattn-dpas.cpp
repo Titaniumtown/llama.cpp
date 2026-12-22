@@ -33,10 +33,11 @@ static bool fattn_dpas_head_ok(int64_t d) {
 }
 #endif // GGML_SYCL_FA_DPAS_BUILD
 
-bool ggml_sycl_flash_attn_ext_dpas_supported(int device, const ggml_tensor * dst) {
+bool ggml_sycl_flash_attn_ext_dpas_supported(int device, const ggml_tensor * dst, bool check_reorder_registered) {
 #if !GGML_SYCL_FA_DPAS_BUILD
     GGML_UNUSED(device);
     GGML_UNUSED(dst);
+    GGML_UNUSED(check_reorder_registered);
     return false;
 #else
     if (!g_ggml_sycl_fa_dpas || ggml_flash_attn_ext_has_bias(dst) || !fattn_dpas_support_arch(ggml_sycl_info().devices[device].hw_info.arch) ||
@@ -68,7 +69,7 @@ bool ggml_sycl_flash_attn_ext_dpas_supported(int device, const ggml_tensor * dst
     if (Q->type != GGML_TYPE_F32 || (sinks && sinks->type != GGML_TYPE_F32)) {
         return false;
     }
-    if (ggml_sycl_kv_reorder_seg(K) > 0 || ggml_sycl_kv_reorder_seg(V) > 0) {
+    if (check_reorder_registered && (ggml_sycl_kv_reorder_seg(K) > 0 || ggml_sycl_kv_reorder_seg(V) > 0)) {
         return false;
     }
     if (!fattn_dpas_head_ok(K->ne[0]) || V->ne[0] != K->ne[0] || Q->ne[0] != K->ne[0]) {
@@ -119,8 +120,10 @@ bool ggml_sycl_flash_attn_ext_dpas_supported(int device, const ggml_tensor * dst
     // F16 rows are read as 16-byte vectors (the unstaged arms load fa_dpas_int4), so they must be 16-byte aligned
     const int row_align = f16kv ? 16 : 2;
     for (const ggml_tensor * t : { K, V }) {
+        const uintptr_t addr = t->data ? (uintptr_t) t->data
+            : (t->view_src && t->view_src->data ? (uintptr_t) t->view_src->data + t->view_offs : (uintptr_t) t->view_offs);
         if (t->nb[0] != ggml_type_size(t->type) || t->nb[1] % row_align != 0 || t->nb[2] % row_align != 0 ||
-            t->nb[3] % row_align != 0 || (uintptr_t) t->data % row_align != 0) {
+            t->nb[3] % row_align != 0 || addr % row_align != 0) {
             return false;
         }
     }

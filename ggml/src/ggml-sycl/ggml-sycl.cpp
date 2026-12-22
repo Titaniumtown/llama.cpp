@@ -1670,9 +1670,10 @@ static size_t ggml_backend_sycl_buffer_type_get_max_size(ggml_backend_buffer_typ
 }
 
 static size_t ggml_backend_sycl_buffer_type_get_alloc_size(ggml_backend_buffer_type_t buft, const ggml_tensor * tensor) {
+    ggml_backend_sycl_buffer_type_context * ctx = (ggml_backend_sycl_buffer_type_context *) buft->context;
     // Reserve the additional scratch so it's visible to the graph allocator
     size_t size = tensor->op == GGML_OP_FLASH_ATTN_EXT
-        ? ggml_sycl_flash_attn_ext_get_alloc_size(tensor)
+        ? ggml_sycl_flash_attn_ext_get_alloc_size(ctx->device, tensor)
         : ggml_nbytes(tensor);
     int64_t ne0 = tensor->ne[0];
 
@@ -1683,8 +1684,6 @@ static size_t ggml_backend_sycl_buffer_type_get_alloc_size(ggml_backend_buffer_t
     }
 
     return size;
-
-    GGML_UNUSED(buft);
 }
 
 static const ggml_backend_buffer_type_i ggml_backend_sycl_buffer_type_interface = {
@@ -4081,6 +4080,26 @@ int ggml_sycl_kv_reorder_seg(const ggml_tensor * t) {
     std::lock_guard<std::mutex> lock(g_kv_reorder_mutex);
     auto it = g_kv_reorder_segs.find(base);
     return it == g_kv_reorder_segs.end() ? 0 : it->second;
+}
+
+int ggml_sycl_kv_reorder_expected_seg(const ggml_tensor * t) {
+    static const int q51 = ggml_sycl_get_env("GGML_SYCL_KV_REORDER_Q5_1", 0);
+    if (!ggml_sycl_kv_reorder_enabled() || t == nullptr || t->view_src == nullptr ||
+        (t->type != GGML_TYPE_Q8_0 &&
+         (q51 == 0 || (t->type != GGML_TYPE_Q4_0 && t->type != GGML_TYPE_Q5_1)))) {
+        return 0;
+    }
+    const int64_t seg = t->ne[0];
+    if (seg <= 0 || seg % QK8_0 != 0 || (seg & (seg - 1)) != 0) {
+        return 0;
+    }
+    const size_t segbytes = t->type == GGML_TYPE_Q8_0 ? segbytes_q8(seg, seg / QK8_0)
+                          : t->type == GGML_TYPE_Q4_0 ? segbytes_q4(seg, seg / QK4_0)
+                                                      : segbytes_q5(seg, seg / QK5_1);
+    if ((size_t) t->nb[2] != segbytes || t->nb[1] % segbytes != 0) {
+        return 0;
+    }
+    return (int) seg;
 }
 
 char * ggml_sycl_src1_q8_store_ext(ggml_backend_sycl_context & ctx, const void * key, const void * strm,

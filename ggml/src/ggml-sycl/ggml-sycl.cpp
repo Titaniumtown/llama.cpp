@@ -3803,6 +3803,7 @@ static const char * const ggml_sycl_fusion_site_names[GGML_SYCL_FUSE_COUNT] = {
     "add_add",       "unary_mul",        "add_unary_mul",    "rope_set_rows",    "ssm_conv_silu",
     "conv_writeback", "conv_window",     "conv_gather",      "conv_collapse",    "conv_prefill_fold",
     "conv_replay_fold", "gdn_cache",     "cpy_batch",        "glu",              "glu_epi",
+    "mmid_glu",
     "mul_mat_pair",  "mul_mat_dsa",      "ne2_fold",         "f16_mirror",       "elide_f32",
     "q8_emit",       "src1_f16_hit",     "src1_q8_hit",
 };
@@ -8145,6 +8146,76 @@ static bool ggml_sycl_mul_mat_id_mmvq_fused(
         /*ids_token_stride=*/ ids->nb[1], stream);
 }
 
+// Fused decode MoE {mul_mat_id(gate), mul_mat_id(up), GLU} for reordered expert weights.
+// Quantizes src1 once and computes gate, up, and GLU in one launch with no intermediate stores.
+static bool ggml_sycl_mul_mat_id_glu_fused(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int node_idx) {
+    if (!ggml_sycl_can_fuse(cgraph, node_idx, { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU }, {})) {
+        return false;
+    }
+
+    ggml_tensor *       glu  = cgraph->nodes[node_idx + 2];
+    const ggml_tensor * gate = glu->src[0];
+    const ggml_tensor * up   = glu->src[1];
+    const ggml_tensor * wg   = gate->src[0];
+    const ggml_tensor * wu   = up->src[0];
+    const ggml_tensor * act  = up->src[1];
+    const ggml_tensor * ids  = up->src[2];
+
+    if (ggml_backend_buffer_is_sycl_split(wg->buffer) || ggml_backend_buffer_is_sycl_split(wu->buffer)) {
+        return false;
+    }
+    if (!ggml_sycl_src1_prec_allows(gate, GGML_PREC_Q8) || !ggml_sycl_src1_prec_allows(up, GGML_PREC_Q8)) {
+        return false;
+    }
+
+    // ids dies after up in the unfused graph, so the graph allocator may alias glu->data over ids->data.
+    const char * ids_begin = (const char *) ids->data;
+    const char * glu_begin = (const char *) glu->data;
+    const size_t ids_bytes = (size_t) (ids->ne[1] - 1) * ids->nb[1] + (size_t) ids->ne[0] * sizeof(int32_t);
+    if (ids_begin < glu_begin + ggml_nbytes(glu) && glu_begin < ids_begin + ids_bytes) {
+        return false;
+    }
+
+    opt_for_reorder_id(&ctx, wg);
+    opt_for_reorder_id(&ctx, wu);
+    if (!ggml_sycl_tensor_is_reordered(wg) || !ggml_sycl_tensor_is_reordered(wu)) {
+        return false;
+    }
+
+    scope_op_debug_print scope_dbg_print(__func__, up, /*num_src=*/3, " : fused with gate + GLU (MoE)");
+
+    const int64_t   ne10             = act->ne[0];
+    const int64_t   ne11             = act->ne[1];
+    const int64_t   ne12             = act->ne[2];
+    const queue_ptr stream           = ctx.stream();
+    const int       src1_padded_cols = GGML_PAD((int) ne10, MATRIX_ROW_PADDING);
+
+    ggml_sycl_pool_alloc<char> src1_q8_alloc(ctx.pool(),
+        (size_t) ne11 * ne12 * src1_padded_cols * sizeof(block_q8_1) / QK8_1);
+    char * src1_ddq = src1_q8_alloc.get();
+    quantize_row_q8_1_sycl<quantize_and_reorder_q8_1_soa>(
+        (const float *) act->data, src1_ddq, (int) ne10, (int) (ne11 * ne12),
+        src1_padded_cols, stream);
+
+    const size_t bytes_per_qrow    = (size_t) src1_padded_cols * sizeof(block_q8_1) / QK8_1;
+    const size_t src1_row_stride   = (ne11 == 1) ? 0 : bytes_per_qrow;
+    const size_t src1_token_stride = (size_t) ne11 * bytes_per_qrow;
+
+    const ggml_glu_op glu_op = ggml_get_glu_op(glu);
+    const float       alpha  = ggml_get_op_params_f32(glu, 2);
+    const float       limit  = ggml_get_op_params_f32(glu, 3);
+
+    return ggml_sycl_mul_mat_vec_q_id_reorder_glu(
+        wg->type, glu_op, alpha, limit, wg->data, wu->data, src1_ddq,
+        (const int32_t *) ids->data, (float *) glu->data,
+        (int) ne10, (int) wg->ne[1], (int) wg->ne[2], (int) ids->ne[0], (int) ne12,
+        /*expert_weight_stride=*/ wg->nb[2],
+        /*dst_row_stride=*/ glu->nb[1],
+        /*dst_token_stride=*/ glu->nb[2],
+        src1_row_stride, src1_token_stride,
+        /*ids_token_stride=*/ ids->nb[1], stream);
+}
+
 // counting sort of the routed rows by expert id (row_id_i, as chosen by the router):
 // builds a projection of a memory layout where each expert's slice is contiguous
 static void mmid_counting_sort_rows(
@@ -11725,6 +11796,15 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             cgraph->nodes[i + 2]->ne[1] <= ggml_sycl_fuse_glu_max_ncols_for(sycl_ctx->device, node) &&
             ggml_sycl_mul_mat_glu_fused(*sycl_ctx, cgraph, i)) {
             ggml_sycl_fusion_fired(GGML_SYCL_FUSE_GLU);
+            prof.mark(node, cgraph, i, 3);
+            i += 2;
+            continue;
+        }
+
+        if (node->op == GGML_OP_MUL_MAT_ID && g_ggml_sycl_enable_fusion && i + 2 < cgraph->n_nodes &&
+            cgraph->nodes[i + 1]->op == GGML_OP_MUL_MAT_ID && cgraph->nodes[i + 2]->op == GGML_OP_GLU &&
+            ggml_sycl_mul_mat_id_glu_fused(*sycl_ctx, cgraph, i)) {
+            ggml_sycl_fusion_fired(GGML_SYCL_FUSE_MMID_GLU);
             prof.mark(node, cgraph, i, 3);
             i += 2;
             continue;

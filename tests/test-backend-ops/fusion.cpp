@@ -4507,10 +4507,16 @@ struct test_mul_mat_fusion : public test_case {
     int scale = 0;
     gate_up_variant variant = NORMAL;
     bool warm_reorder = false;
+    bool swapped_glu  = false;
     std::vector<ggml_tensor *> verify;
 
     test_mul_mat_fusion * with_warm_reorder() {
         warm_reorder = true;
+        return this;
+    }
+
+    test_mul_mat_fusion * with_swapped_glu() {
+        swapped_glu = true;
         return this;
     }
 
@@ -4547,6 +4553,9 @@ struct test_mul_mat_fusion : public test_case {
         if (warm_reorder) {
             s += ",warm=1";
         }
+        if (swapped_glu) {
+            s += ",swapped=1";
+        }
         return s;
     }
 
@@ -4572,6 +4581,9 @@ struct test_mul_mat_fusion : public test_case {
                 out                   = ggml_swiglu_clamp(ctx, ffn_gate, ffn_up, limit);
             } else {
                 out = ggml_glu_split(ctx, ffn_gate, ffn_up, glu_op);
+            }
+            if (swapped_glu && out != nullptr) {
+                out->op_params[1] = 1;
             }
         }
         return out;
@@ -5599,6 +5611,28 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_mul_mat_fusion(type, GGML_GLU_OP_SWIGLU, 128, 128, 2048,
             true, 64, 8, true, false, true, false));
     }
+
+    // Decode MoE MUL_MAT_ID(gate) + MUL_MAT_ID(up) + GLU fusion across IQ/K/Q8_0 types,
+    // token batches, skipped slots, non-multiple row tails, swapped flag, and extra gate consumers.
+    for (ggml_type type : {GGML_TYPE_IQ3_S, GGML_TYPE_IQ2_S, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_XXS,
+                           GGML_TYPE_IQ3_XXS, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0}) {
+        for (int64_t n_tok : {1, 3, 6, 8}) {
+            test_cases.emplace_back(new test_mul_mat_fusion(type, GGML_GLU_OP_SWIGLU, n_tok, 64, 512,
+                true, 16, 8, true, false, true, false, {1, 1}, false));
+        }
+        test_cases.emplace_back(new test_mul_mat_fusion(type, GGML_GLU_OP_SWIGLU, 3, 64, 512,
+            true, 16, 8, true, false, true, false, {1, 1}, true));
+        test_cases.emplace_back(new test_mul_mat_fusion(type, GGML_GLU_OP_SWIGLU, 3, 50, 512,
+            true, 16, 8, false, false, true, false, {1, 1}, true));
+    }
+    for (ggml_glu_op glu_op : {GGML_GLU_OP_GEGLU, GGML_GLU_OP_SWIGLU_CLAMP, GGML_GLU_OP_SWIGLU_OAI}) {
+        test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_IQ3_S, glu_op, 3, 64, 512,
+            true, 16, 8, true, false, true, false, {1, 1}, true));
+    }
+    test_cases.emplace_back((new test_mul_mat_fusion(GGML_TYPE_IQ3_S, GGML_GLU_OP_SWIGLU, 3, 64, 512,
+        true, 16, 8, true, false, true, false, {1, 1}, false))->with_swapped_glu());
+    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_IQ3_S, GGML_GLU_OP_SWIGLU, 3, 64, 512,
+        {16, 8, false, 0, test_mul_mat_fusion::GATE_OUTPUT}));
 
     // Gate and up on the SYCL XMX kernels: rows long enough for 2D block loads, a last tile of 8 rows, and
     // columns on both sides of the 8 and 16 column tiles

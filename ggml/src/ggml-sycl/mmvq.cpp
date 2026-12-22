@@ -5556,7 +5556,7 @@ static void mul_mat_vec_q_moe_reorder(
     using block_type   = ggml_sycl_reordered::block_q_t<reorder_vec_dot_q_sycl::gtype>;
     using block_traits = typename block_type::traits;
 
-    const int token_idx  = item_ct1.get_local_id(0);
+    const int token_idx  = item_ct1.get_group(0);
     const int expert_idx = item_ct1.get_group(1);
     const int32_t * ids_tok = (const int32_t *) ((const char *) ids_dev + (size_t) token_idx * ids_token_stride);
     const int i02        = ids_tok[expert_idx];
@@ -5633,9 +5633,10 @@ static void launch_mul_mat_vec_q_moe_reorder(
     const size_t expert_weight_stride, const size_t dst_row_stride, const size_t dst_token_stride,
     const size_t src1_row_stride, const size_t src1_token_stride, const size_t ids_token_stride,
     dpct::queue_ptr stream) {
-    const int            block_num_y = (nrows + GGML_SYCL_MMV_Y - 1) / GGML_SYCL_MMV_Y;
-    const sycl::range<3> block_nums(1, (unsigned) n_experts_used, (unsigned) block_num_y);
-    const sycl::range<3> block_dims((unsigned) n_tokens, GGML_SYCL_MMV_Y, WARP_SIZE);
+    constexpr int        rows_per_wg = 4;
+    const int            block_num_y = ceil_div(nrows, rows_per_wg);
+    const sycl::range<3> block_nums((unsigned) n_tokens, (unsigned) n_experts_used, (unsigned) block_num_y);
+    const sycl::range<3> block_dims(1, rows_per_wg, WARP_SIZE);
     stream->submit([&](sycl::handler & cgh) {
         cgh.parallel_for(
             sycl::nd_range<3>(block_nums * block_dims, block_dims),

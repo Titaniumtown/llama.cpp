@@ -249,10 +249,12 @@ void gated_delta_net_sycl(const float *     q,
     // q/k of the next token are loaded one iteration ahead to hide the load latency.
     float q_next[rows_per_lane];
     float k_next[rows_per_lane];
+    if (n_tokens > 0) {
 #pragma unroll
-    for (int r = 0; r < rows_per_lane; r++) {
-        q_next[r] = qp[r * warp_size];
-        k_next[r] = kp[r * warp_size];
+        for (int r = 0; r < rows_per_lane; r++) {
+            q_next[r] = qp[r * warp_size];
+            k_next[r] = kp[r * warp_size];
+        }
     }
 
     for (int t = 0; t < n_tokens; t++) {
@@ -1136,37 +1138,54 @@ static void gdn_prepare(dpct::queue_ptr stream, gdn_chunk_args<T> a, int64_t n_s
     });
 }
 
-// tile: the XMX combination of the operand type T
-template <int S_v, typename T>
-static bool gdn_chunked_run(ggml_backend_sycl_context & ctx, const gdn_chunk_in & in, int64_t n_seqs, const float * s_d,
-                            float * dst_d, float * state_d, float scale, int tile_combo) {
-    gdn_chunk_args<T> a;
-    static_cast<gdn_chunk_in &>(a) = in;
+template <int S_v>
+static bool gdn_chunked_shape_ok(const ggml_backend_sycl_context & ctx, int64_t n_seqs, int64_t H, int64_t n_tokens) {
     constexpr int C   = gdn_chunk<S_v>;
-    const int64_t bh  = n_seqs * a.H;
+    const int64_t bh  = n_seqs * H;
 
     // Both kernels distribute work over value heads and sequences. Short prompts favor the recurrent kernel.
     // On B60 the recurrent kernel stays competitive longest at 6-11 independent heads.
     const int min_tokens = bh <= 5 || bh >= 24 ? 320 : bh >= 12 ? 448 : 1024;
-    if (a.n_tokens < min_tokens) {
+    if (n_tokens < min_tokens) {
         return false;
     }
 
-    const auto stream = ctx.stream();
     const auto & info = ggml_sycl_info();
     if (info.devices[ctx.device].smpbo < (C * C + C * S_v + 2 * C) * sizeof(float) ||
         info.max_work_group_sizes[ctx.device] < S_v * GDN_PARTS) {
         return false;
     }
 
+    const int64_t NC = (n_tokens + C - 1) / C;
+    const int64_t TP = NC * C;
+    return 131072 / (n_seqs * TP) >= 1;
+}
+
+template <int S_v>
+static bool gdn_chunked_supported(ggml_backend_sycl_context & ctx, int64_t n_seqs, int64_t H, int64_t n_tokens) {
+    return gdn_chunked_shape_ok<S_v>(ctx, n_seqs, H, n_tokens) &&
+           (gdn_combos(ctx.stream()->get_device()) & ((1 << 0) | (1 << 4) | (1 << 6) | (1 << 7))) != 0;
+}
+
+// tile: the XMX combination of the operand type T
+template <int S_v, typename T>
+static bool gdn_chunked_run(ggml_backend_sycl_context & ctx, const gdn_chunk_in & in, int64_t n_seqs, const float * s_d,
+                            float * dst_d, float * state_d, float scale, int tile_combo) {
+    if (!gdn_chunked_shape_ok<S_v>(ctx, n_seqs, in.H, in.n_tokens)) {
+        return false;
+    }
+
+    gdn_chunk_args<T> a;
+    static_cast<gdn_chunk_in &>(a) = in;
+    constexpr int C   = gdn_chunk<S_v>;
+    const auto stream = ctx.stream();
+    const auto & info = ggml_sycl_info();
+
     a.NC = (a.n_tokens + C - 1) / C;
     a.TP = a.NC * C;
 
     // Limit pool scratch to 176 MiB plus one float per chunk. Process the heads in equal slices that fit.
     const int64_t max_heads = 131072 / (n_seqs * a.TP);
-    if (max_heads < 1) {
-        return false;
-    }
     const int64_t n_slices = (a.H + max_heads - 1) / max_heads;
     const int64_t HS       = (a.H + n_slices - 1) / n_slices;
 
@@ -1341,12 +1360,32 @@ static void ggml_sycl_op_gated_delta_net_impl(ggml_backend_sycl_context & ctx, g
     }
 
 #ifdef GGML_SYCL_SUPPORT_XMX
-    if (src_pk == nullptr && !keep_rs && !kda && (S_v == 128 || S_v == 64) && n_tokens > 1) {
+    // The F16 operands stay in range only for L2-normalized q and k, beta in [0, 1] and g <= 0, as Qwen-style graphs
+    // build them; the op does not check this. A replay-only pass folds the pending tokens into the state first, and
+    // the chunked kernel advances that state in place.
+    if (!keep_rs && !kda && (S_v == 128 || S_v == 64) && n_tokens > 1) {
         gdn_chunk_in a = { q_d, k_d, v_d, g_d, b_d, sq1, sq2, sq3, sk1, sk2, sk3, sv1, sv2, sv3,
                              sb1, sb2, sb3, neqk1, rq3, H, n_tokens };
-        if (S_v == 128 ? gdn_chunked<128>(ctx, a, n_seqs, s_d, dst_d, state_d, scale) :
-                         gdn_chunked<64>(ctx, a, n_seqs, s_d, dst_d, state_d, scale)) {
-            return;
+        if (src_pk == nullptr) {
+            if (S_v == 128 ? gdn_chunked<128>(ctx, a, n_seqs, s_d, dst_d, state_d, scale) :
+                             gdn_chunked<64>(ctx, a, n_seqs, s_d, dst_d, state_d, scale)) {
+                return;
+            }
+        } else if (!rep.keep && rep.st[0] == nullptr) {
+            const bool supported = S_v == 128 ? gdn_chunked_supported<128>(ctx, n_seqs, H, n_tokens) :
+                                                gdn_chunked_supported<64>(ctx, n_seqs, H, n_tokens);
+            if (supported) {
+                gdn_replay_args rep_only = rep;
+                rep_only.keep            = true;
+                launch_gated_delta_net<false, false, true>(
+                    q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, S_v, H, 0, n_seqs,
+                    sq1, sq2, sq3, sk1, sk2, sk3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1, rq3,
+                    scale, state_slot_stride, K, rep_only, stream);
+                const bool ran = S_v == 128 ? gdn_chunked<128>(ctx, a, n_seqs, state_d, dst_d, state_d, scale) :
+                                              gdn_chunked<64>(ctx, a, n_seqs, state_d, dst_d, state_d, scale);
+                GGML_ASSERT(ran);
+                return;
+            }
         }
     }
 #endif

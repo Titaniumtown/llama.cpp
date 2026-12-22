@@ -296,7 +296,8 @@ public:
 
     // reserve a graph with a dummy ubatch of the specified size
     ggml_cgraph * graph_reserve(
-        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr);
+        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr,
+        ggml_backend_sched_t sched_res = nullptr); // nullptr: the main scheduler
 
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
 
@@ -501,10 +502,14 @@ private:
     struct gf_res_arena {
         llm_graph_result_ptr   res;
         ggml_backend_sched_ptr sched;             // created on first use, kept when the arena takes a new topology
-        bool                   on_main   = false; // the last graph of res was allocated in the main scheduler
-        bool                   allocated = false; // res is allocated in that scheduler
-        uint64_t               last_used = 0;
+        ggml_backend_sched_t   sched_last = nullptr; // the scheduler that allocated the last graph of res
+        bool                   allocated  = false;   // res is allocated in that scheduler
+        uint64_t               last_used  = 0;
     };
+
+    // a scheduler with the backends of this context that allocates its graphs in the compute buffers of the main one
+    ggml_backend_sched_t sched_new_arena();
+
     std::vector<gf_res_arena> gf_res_prev;
     llm_graph_result_ptr gf_res_reserve;
 
@@ -518,6 +523,12 @@ private:
 
     // the graph allocated in the main scheduler
     llm_graph_result * gf_res_prev_active = nullptr;
+
+    // the full ubatches of the small memory contexts (llama_memory_context_i::is_small), null if there are none:
+    // their graphs have another topology, on the main scheduler they would replace its worst-case plan with one for
+    // their own size, and every larger graph after them would wait for the device to plan again
+    ggml_backend_sched_ptr sched_small;
+    llm_graph_result *     gf_res_small_active = nullptr;
 
     // forget which graphs are allocated, after the graph results were reset
     void gf_res_invalidate();

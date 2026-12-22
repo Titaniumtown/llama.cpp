@@ -58,6 +58,7 @@ public:
             bool embd_all) override;
 
     llama_memory_context_ptr init_full() override;
+    llama_memory_context_ptr init_full_small() override;
 
     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
 
@@ -82,6 +83,10 @@ public:
 
     llama_kv_cache * get_mem_idx() const;   // nullptr when the model carries no indexer
 
+    // qwen4exp prompts attend through a dense mask up to this many cells per stream and through row lists above it:
+    // on a B70 the lists cost more than the cells they skip below a break-even between 40k and 56k
+    static constexpr uint32_t N_KV_SMALL = 49152;
+
     // The model's indexer pool size.
     uint32_t get_kpool() const { return hparams_idx.indexer_kpool; }
 
@@ -100,7 +105,8 @@ public:
     // Most pools the layout can hold, the graph reserve is made for it.
     // A stream of N cells gives N / kpool pools while each cell has one sequence. Sequences that share cells
     // (seq_cp in a unified cache, tokens of several sequences) each list the shared pools: then it is per sequence.
-    uint32_t kpool_n_max() const;
+    // n_kv_max: count only this many cells of each stream
+    uint32_t kpool_n_max(uint32_t n_kv_max = UINT32_MAX) const;
 
     // Set when kpool_n_max() grew: the context must reserve its worst-case graph again.
     bool kpool_reserve_stale() const { return kpool_stale; }
@@ -173,8 +179,8 @@ public:
     // used for errors
     explicit llama_memory_hybrid_idx_context(llama_memory_status status);
 
-    // used to create a full-cache context
-    explicit llama_memory_hybrid_idx_context(llama_memory_hybrid_idx * mem);
+    // used to create a full-cache context, of at most n_kv_max cells per stream
+    explicit llama_memory_hybrid_idx_context(llama_memory_hybrid_idx * mem, uint32_t n_kv_max = UINT32_MAX);
 
     // used to create an update context
     llama_memory_hybrid_idx_context(
@@ -200,6 +206,8 @@ public:
 
     llama_memory_status get_status() const override;
 
+    bool is_small() const override;
+
     //
     // llama_memory_hybrid_idx_context specific API
     //
@@ -216,9 +224,10 @@ public:
     kpool_access get_kpool_access(ggml_context * ctx, int32_t il, int64_t n_embd) const;
     // sel_mask (F32 [n_sel, 1, 1, n_tokens], can be null): 0 for the live selection slots, -inf for the dead ones
     // new_pool_pos (I32 [4*n_new]): M-RoPE position of each new pool's first member, for pooled keys rotated at pooling time
+    // flat_rows: offset pool_idxs and tail_idxs by (stream - s0)*kv_size to index a flat multi-stream K/V view
     void set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
                          ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
-                         const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr) const;
+                         const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr, bool flat_rows = false) const;
 
 private:
     llama_memory_hybrid_idx * mem = nullptr;

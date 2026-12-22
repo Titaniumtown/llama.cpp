@@ -508,9 +508,9 @@ llama_context::llama_context(
         const char * LLAMA_KV_ROWS_DISABLE = getenv("LLAMA_KV_ROWS_DISABLE");
         if (!LLAMA_KV_ROWS_DISABLE) {
             // a unified cache attends to the cells of each sequence only
-            // the k-pool (QSA) selection attends through row lists whenever the cache has a single stream
+            // the k-pool (QSA) selection attends through row lists with one or more KV streams
             cparams.auto_fkvr = (cparams.kv_unified && model.arch != LLM_ARCH_NEMOCHONK) ||
-                                (hparams.indexer_kpool > 0 && cparams.n_seq_max == 1);
+                                (hparams.indexer_kpool > 0);
         } else {
             LLAMA_LOG_INFO("%s: LLAMA_KV_ROWS_DISABLE set, disabling kv_rows\n", __func__);
             cparams.auto_fkvr = false;
@@ -908,7 +908,21 @@ bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
         fa_auto_disabled = !cparams.flash_attn;
     }
 
-    // the fallback attends to the whole unified cache with a dense mask
+    if (cparams.auto_fhc) {
+        LLAMA_LOG_INFO("%s: resolving fused DeepSeek V4 HC support:\n", func);
+        resolve(llm_fused_op_dsv4_hc_pre_probe,  cparams.fused_dsv4_hc_pre);
+        resolve(llm_fused_op_dsv4_hc_comb_probe, cparams.fused_dsv4_hc_comb);
+        resolve(llm_fused_op_dsv4_hc_post_probe, cparams.fused_dsv4_hc_post);
+        cparams.auto_fhc = false;
+    }
+
+    if (cparams.auto_ftkm) {
+        LLAMA_LOG_INFO("%s: resolving fused top-k mask support:\n", func);
+        resolve(llm_fused_op_top_k_mask_probe, cparams.fused_top_k_mask);
+        cparams.auto_ftkm = false;
+    }
+
+    // the fallback attends to the whole unified cache with a dense mask; resolved after top_k_mask
     if (cparams.auto_fkvr) {
         cparams.fused_kv_rows = cparams.flash_attn;
         resolve(llm_fused_op_flash_attn_kv_rows_probe, cparams.fused_kv_rows);
@@ -924,20 +938,6 @@ bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
             }
         }
         cparams.auto_fkvr = false;
-    }
-
-    if (cparams.auto_fhc) {
-        LLAMA_LOG_INFO("%s: resolving fused DeepSeek V4 HC support:\n", func);
-        resolve(llm_fused_op_dsv4_hc_pre_probe,  cparams.fused_dsv4_hc_pre);
-        resolve(llm_fused_op_dsv4_hc_comb_probe, cparams.fused_dsv4_hc_comb);
-        resolve(llm_fused_op_dsv4_hc_post_probe, cparams.fused_dsv4_hc_post);
-        cparams.auto_fhc = false;
-    }
-
-    if (cparams.auto_ftkm) {
-        LLAMA_LOG_INFO("%s: resolving fused top-k mask support:\n", func);
-        resolve(llm_fused_op_top_k_mask_probe, cparams.fused_top_k_mask);
-        cparams.auto_ftkm = false;
     }
 
     if (cparams.auto_fcdw) {
@@ -1160,6 +1160,7 @@ void llama_context::sched_reserve() {
         // the scheduler of the arena is a child of the main scheduler, which sched_new can replace below
         arena.sched.reset();
     }
+    sched_small.reset();
     gf_res_invalidate();
 
     // with the MoE cache only the first reserve creates the scheduler (no pipeline parallelism), the later ones reuse it
@@ -1251,6 +1252,24 @@ void llama_context::sched_reserve() {
         n_input_tensors_pp = this->n_input_tensors;
 
         graph_has_logits = get_gf_res_reserve()->get_logits() != nullptr;
+    }
+
+    // the worst case of the small prompt graphs gets its own plan in the same buffers
+    std::vector<size_t> sizes_small(backend_ptrs.size(), 0);
+    if (const auto mctx_small = memory && cparams.fused_kv_rows ? memory->init_full_small() : nullptr) {
+        if (gf_res_scheds) {
+            sched_small.reset(sched_new_arena());
+        }
+        if (!graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx_small.get(),
+                    model.no_alloc(), model.no_alloc() ? sizes_small.data() : nullptr,
+                    sched_small ? sched_small.get() : sched.get())) {
+            throw std::runtime_error("failed to allocate compute pp buffers of the small graphs");
+        }
+        if (model.no_alloc()) {
+            for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+                backend_buf_exp_size[i] = std::max(backend_buf_exp_size[i], sizes_small[i]);
+            }
+        }
     }
 
     // the margin covers the small graphs that need more than the measured one, and the alignment and padding of the banks
@@ -1479,6 +1498,14 @@ bool llama_context::memory_update(bool optimize) {
         std::vector<size_t> sizes_prev;
         for (ggml_backend_t backend : backend_ptrs) {
             sizes_prev.push_back(ggml_backend_sched_get_buffer_size(sched.get(), backend));
+        }
+
+        if (sched_small) {
+            if (const auto mctx_small = memory->init_full_small()) {
+                if (!graph_reserve(n_tokens, n_seqs, n_outputs_max, mctx_small.get(), false, nullptr, sched_small.get())) {
+                    LLAMA_LOG_ERROR("%s: failed to reserve the small graph after the memory update\n", __func__);
+                }
+            }
         }
 
         auto * gf = graph_reserve(n_tokens, n_seqs, n_outputs_max, mctx.get());
@@ -2276,30 +2303,29 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     auto & arena = get_gf_res_prev(graph_params(nullptr, ubatch, mctx, gtype, nullptr));
 
-    // full ubatches use the main scheduler, the others the scheduler of their arena, which shares the compute buffers
-    // of the main one
-    bool on_main = !gf_res_scheds || ubatch.n_tokens >= cparams.n_ubatch;
+    // full ubatches use the main scheduler or the one of the small contexts, the others the scheduler of their arena,
+    // which all share the compute buffers of the main one
+    const bool is_full  = !gf_res_scheds || ubatch.n_tokens >= cparams.n_ubatch;
+    const bool is_small = is_full && sched_small && mctx && mctx->is_small();
 
-    if (!on_main && !arena.sched) {
-        // the graphs of the schedulers that share the compute buffers are ordered by the backends, which are the same
-        // objects, as when one scheduler computes consecutive graphs
-        arena.sched.reset(ggml_backend_sched_new_child(sched.get(),
-                backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), graph_max_nodes(), false, cparams.op_offload));
-        ggml_backend_sched_set_copy_callback(arena.sched.get(), sched_copy_experts, this);
-        ggml_backend_sched_set_realloc_callback(arena.sched.get(), sched_graph_realloc, this);
+    if (!is_full && !arena.sched) {
+        arena.sched.reset(sched_new_arena());
     }
 
     auto * res      = arena.res.get();
     auto * gf       = res->get_gf();
-    auto * sched_ub = on_main ? sched.get() : arena.sched.get();
+    auto * sched_ub = !is_full ? arena.sched.get() : is_small ? sched_small.get() : sched.get();
+
+    // the graph allocated in a scheduler that several arenas use
+    llm_graph_result ** active = !is_full ? nullptr : is_small ? &gf_res_small_active : &gf_res_prev_active;
 
     // the new graph parameters
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
     const auto gparams = graph_params(res, ubatch, mctx, gtype, sched_ub);
 
-    // the main scheduler may have allocated the graph of another arena since, and the graph is no longer allocated
+    // the scheduler may have allocated the graph of another arena since, and the graph is no longer allocated
     // if a scheduler or a context that shares the compute buffers reallocated them
-    const bool allocated = arena.allocated && arena.on_main == on_main && (!on_main || gf_res_prev_active == res);
+    const bool allocated = arena.allocated && arena.sched_last == sched_ub && (!active || *active == res);
 
     if (!graph_reuse_disable && allocated && res->can_reuse(gparams) && ggml_backend_sched_can_reuse(sched_ub)) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
@@ -2314,8 +2340,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         if (llama_graph_build_prof::enabled()) {
             // the checks of the condition above, in its order; the scheduler refuses when its allocation is gone
             std::string why = graph_reuse_disable ? "disabled" : !arena.allocated ? "arena not allocated" :
-                    arena.on_main != on_main ? "arena on the other scheduler" :
-                    !allocated ? "main scheduler allocated another graph" : !res->allow_reuse(gparams) ? "graph params" : "";
+                    arena.sched_last != sched_ub ? "arena on another scheduler" :
+                    !allocated ? "the scheduler allocated another graph" : !res->allow_reuse(gparams) ? "graph params" : "";
             for (size_t i = 0; why.empty() && i < res->inputs.size(); i++) {
                 if (!res->inputs[i]->can_reuse(gparams)) {
                     why = std::string("input ") + typeid(*res->inputs[i]).name();
@@ -2324,8 +2350,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             llama_graph_build_prof::count(ctx_parent != nullptr, ubatch.n_tokens, why.empty() ? "scheduler allocation" : why);
         }
         arena.allocated = false;
-        if (on_main) {
-            gf_res_prev_active = nullptr;
+        if (active) {
+            *active = nullptr;
         }
         res->reset();
 
@@ -2377,10 +2403,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
 
-        arena.allocated = true;
-        arena.on_main   = on_main;
-        if (on_main) {
-            gf_res_prev_active = res;
+        arena.allocated  = true;
+        arena.sched_last = sched_ub;
+        if (active) {
+            *active = res;
         }
     }
 
@@ -3506,8 +3532,20 @@ llm_graph_result * llama_context::get_gf_res_reserve() const {
     return static_cast<llm_graph_result *>(gf_res_reserve.get());
 }
 
+ggml_backend_sched_t llama_context::sched_new_arena() {
+    // the graphs of the schedulers that share the compute buffers are ordered by the backends, which are the same
+    // objects, as when one scheduler computes consecutive graphs
+    ggml_backend_sched_t res = ggml_backend_sched_new_child(sched.get(),
+            backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), graph_max_nodes(), false, cparams.op_offload);
+    ggml_backend_sched_set_copy_callback(res, sched_copy_experts, this);
+    ggml_backend_sched_set_realloc_callback(res, sched_graph_realloc, this);
+
+    return res;
+}
+
 void llama_context::gf_res_invalidate() {
-    gf_res_prev_active = nullptr;
+    gf_res_prev_active  = nullptr;
+    gf_res_small_active = nullptr;
     for (auto & arena : gf_res_prev) {
         arena.allocated = false;
     }
@@ -3535,6 +3573,9 @@ llama_context::gf_res_arena & llama_context::get_gf_res_prev(const llm_graph_par
         LLAMA_LOG_DEBUG("%s: the least recently used graph arena takes a new topology, n_tokens = %u\n", __func__, params.ubatch.n_tokens);
         if (gf_res_prev_active == lru->res.get()) {
             gf_res_prev_active = nullptr;
+        }
+        if (gf_res_small_active == lru->res.get()) {
+            gf_res_small_active = nullptr;
         }
         lru->allocated = false;
     }
@@ -3602,16 +3643,21 @@ static void ubatch_prepare_reserve(
 }
 
 ggml_cgraph * llama_context::graph_reserve(
-        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only, size_t * sizes) {
+        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only, size_t * sizes,
+        ggml_backend_sched_t sched_res) {
     LLAMA_LOG_DEBUG("%s: reserving a graph for ubatch with n_tokens = %4u, n_seqs = %2u, n_outputs = %4u\n", __func__, n_tokens, n_seqs, n_outputs);
     GGML_ASSERT(n_outputs >= 1);
+
+    if (sched_res == nullptr) {
+        sched_res = sched.get();
+    }
 
     if (n_tokens % n_seqs != 0) {
         n_tokens = ((n_tokens + (n_seqs - 1)) / n_seqs) * n_seqs; // round to next multiple of n_seqs
         LLAMA_LOG_DEBUG("%s: making n_tokens a multiple of n_seqs - n_tokens = %u, n_seqs = %u, n_outputs = %u\n", __func__, n_tokens, n_seqs, n_outputs);
     }
 
-    ggml_backend_sched_reset(sched.get());
+    ggml_backend_sched_reset(sched_res);
 
     // when the scheduler is reset, we cannot reuse old graphs, so we reset the previous graph results
     for (auto & arena : gf_res_prev) {
@@ -3632,7 +3678,7 @@ ggml_cgraph * llama_context::graph_reserve(
 
     auto * res = gf_res_reserve.get();
 
-    const auto gparams = graph_params(res, ubatch, mctx, ctx_type_to_graph_type(cparams.ctx_type), sched.get());
+    const auto gparams = graph_params(res, ubatch, mctx, ctx_type_to_graph_type(cparams.ctx_type), sched_res);
 
     res->reset();
 
@@ -3660,11 +3706,11 @@ ggml_cgraph * llama_context::graph_reserve(
     // initialize scheduler with the specified graph
     if (split_only) {
         if (sizes) {
-            ggml_backend_sched_reserve_size(sched.get(), gf, sizes);
+            ggml_backend_sched_reserve_size(sched_res, gf, sizes);
         } else {
-            ggml_backend_sched_split_graph(sched.get(), gf);
+            ggml_backend_sched_split_graph(sched_res, gf);
         }
-    } else if (!ggml_backend_sched_reserve(sched.get(), gf)) {
+    } else if (!ggml_backend_sched_reserve(sched_res, gf)) {
         GGML_ASSERT(!sizes);
         LLAMA_LOG_ERROR("%s: failed to allocate compute buffers\n", __func__);
         // a failed reserve can free the compute buffer, and a new one at the same address does not hold the MoE cache banks

@@ -136,11 +136,57 @@ template <int MR, typename HW> struct slice {
         }
     }
 
+    // W dwords of each of the MR rows from byte `inner` (a multiple of 4) of field f of block ib,
+    // gathered in [W][row] order (handles 2-mod-4 AoS blocks by shifting adjacent dwords).
+    template <int W>
+    ESIMD_INLINE simd<uint32_t, MR * W> gather_cols(const field & f, const int ib, const int inner) const {
+        const simd<uint32_t, MR> o = at(f, ib, inner);
+        if (dword_aligned(f, inner)) {
+            return gather_runs<W>(o);
+        }
+        // per row: sh is 16 where the run starts on 2 mod 4, else 0; hm keeps the next dword's low
+        // half only where it is needed
+        const simd<uint32_t, MR> oa = o & ~3u;
+        const simd<uint32_t, MR> sh = (o & 2u) << 3;
+        const simd<uint32_t, MR> hm = 0u - (sh >> 4);
+        simd<uint32_t, MR * W>   lo = gather_runs<W>(oa);
+        // the dword after the run holds its last 2 bytes where a row needs it; a row that does not
+        // reads its first dword again rather than past the field
+        const simd<uint32_t, MR> tail = gather<uint32_t, MR>((const uint32_t *) x, oa + ((4u * W) & hm));
+        simd<uint32_t, MR * W>   g;
+        auto shift = [&](auto vc) SYCL_ESIMD_FUNCTION {
+            constexpr int      v = decltype(vc)::value;
+            simd<uint32_t, MR> a = lo.template select<MR, 1>(v * MR);
+            simd<uint32_t, MR> b;
+            if constexpr (v + 1 < W) {
+                b = lo.template select<MR, 1>((v + 1) * MR);
+            } else {
+                b = tail;
+            }
+            g.template select<MR, 1>(v * MR) = (a >> sh) | ((b << 16) & hm);
+        };
+        static_for<0, W>::run(shift);
+        return g;
+    }
+
+    // W dwords (W <= 8) of each of the MR rows as [W][row]: one hardware transposed 2D block load
+    // in SoA on Xe2, avoiding strided register transposes when each k step consumes one word across MR rows.
+    template <int W> ESIMD_INLINE simd<uint32_t, MR * W> cols(const field & f, const int ib, const int inner) const {
+        static_assert(W <= 8, "transposed 2D block loads support at most 8 dwords");
+        if constexpr (HW::block_2d) {
+            if (!aos) {
+                const unsigned pitch = (unsigned) (bpr * f.size);
+                return xmx::load_2d<HW, uint32_t, W, MR, 1, true>((const uint32_t *) (x + (size_t) nblocks * f.pre),
+                                                                  pitch - 1, M - 1, pitch - 1,
+                                                                  (ib * f.size + f.off + inner) / 4, m0);
+            }
+        }
+        return gather_cols<W>(f, ib, inner);
+    }
+
     // W dwords of each of the MR rows from byte `inner` (a multiple of 4) of field f of block ib, as
     // [row][W]. SoA with 2D block loads (HW::block_2d): one message over the stream. Otherwise the rows' dwords
-    // are gathered, as [W][row], at offsets rounded down to a dword (every field starts on an even
-    // byte; the SoA streams are dword aligned), shifted by 16 bits where an AoS row's block starts on
-    // 2 mod 4, and transposed with strided reads.
+    // are gathered as [W][row] and transposed with strided reads.
     template <int W> ESIMD_INLINE simd<uint32_t, MR * W> rows(const field & f, const int ib, const int inner) const {
         if constexpr (HW::block_2d) {
             if (!aos) {
@@ -149,33 +195,7 @@ template <int MR, typename HW> struct slice {
                                                          M - 1, pitch - 1, (ib * f.size + f.off + inner) / 4, m0);
             }
         }
-        const simd<uint32_t, MR> o = at(f, ib, inner);
-        simd<uint32_t, MR * W>   g;
-        if (dword_aligned(f, inner)) {
-            g = gather_runs<W>(o);
-        } else {
-            // per row: sh is 16 where the run starts on 2 mod 4, else 0; hm keeps the next dword's low
-            // half only where it is needed
-            const simd<uint32_t, MR> oa = o & ~3u;
-            const simd<uint32_t, MR> sh = (o & 2u) << 3;
-            const simd<uint32_t, MR> hm = 0u - (sh >> 4);
-            simd<uint32_t, MR * W>   lo = gather_runs<W>(oa);
-            // the dword after the run holds its last 2 bytes where a row needs it; a row that does not
-            // reads its first dword again rather than past the field
-            const simd<uint32_t, MR> tail = gather<uint32_t, MR>((const uint32_t *) x, oa + ((4u * W) & hm));
-            auto shift = [&](auto vc) SYCL_ESIMD_FUNCTION {
-                constexpr int         v = decltype(vc)::value;
-                simd<uint32_t, MR> a = lo.template select<MR, 1>(v * MR);
-                simd<uint32_t, MR> b;
-                if constexpr (v + 1 < W) {
-                    b = lo.template select<MR, 1>((v + 1) * MR);
-                } else {
-                    b = tail;
-                }
-                g.template select<MR, 1>(v * MR) = (a >> sh) | ((b << 16) & hm);
-            };
-            static_for<0, W>::run(shift);
-        }
+        simd<uint32_t, MR * W> g = gather_cols<W>(f, ib, inner);
         if constexpr (W == 1) {
             return g;
         } else {

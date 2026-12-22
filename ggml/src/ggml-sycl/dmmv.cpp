@@ -2,6 +2,7 @@
 #include "dmmv.hpp"
 #include "dequantize.hpp"
 #include "presets.hpp"
+#include <type_traits>
 
 #if defined(__INTEL_LLVM_COMPILER)
     #if __has_include(<sycl/ext/oneapi/bfloat16.hpp>)
@@ -2011,6 +2012,227 @@ bool ggml_sycl_dequantize_mul_mat_vec_glu_reorder_esimd(enum ggml_type src0_type
 }
 
 #endif // GGML_SYCL_DMMV_HAS_ESIMD
+
+// f32 x f32 mat-vec for narrow src1. An f32 src0 matches none of the dmmv/mmvq/mmq
+// predicates, and the GEMM library it would otherwise reach spends more on setup than
+// these shapes cost. Accumulation stays in f32: GGML_SYCL_F16 makes dfloat half, which the
+// gating projections routed here must not see.
+static constexpr int     MMV_F32_COLS       = 8;          // dst columns per work-group
+static constexpr int     MMV_F32_MAX_COLS   = 32;         // past this a GEMM reuses y better
+static constexpr int     MMV_F32_TINY_MAX_K = 256;        // longest row the element kernel takes
+static constexpr int     MMV_F32_TINY_WG    = 128;
+static constexpr int     MMV_F32_MAX_WG     = 256;
+static constexpr int64_t MMV_F32_LANES      = 65536;      // work-items that keep the device's loads in flight
+static_assert(MMV_F32_MAX_WG / WARP_SIZE <= WARP_SIZE, "SLM partials fit in one subgroup");
+static constexpr size_t  MMV_F32_RESIDENT   = 4u << 20;  // src0 bytes re-read per column chunk from cache
+
+bool ggml_sycl_mul_mat_vec_f32_ok(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
+    // Past MMV_F32_COLS columns both kernels re-read src0 per column chunk, which pays only
+    // while one src0 slice stays cache-resident. Both load float4s, hence the alignment terms.
+    const bool    resident = (size_t) src0->ne[0] * src0->ne[1] * sizeof(float) <= MMV_F32_RESIDENT;
+    const int64_t max_cols = !resident ? MMV_F32_COLS : src0->ne[0] <= MMV_F32_TINY_MAX_K ? 256 : MMV_F32_MAX_COLS;
+    return src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+           src1->ne[1] >= 1 && src1->ne[1] <= max_cols && src0->ne[0] % 4 == 0 && ggml_is_contiguous(src0) &&
+           ggml_is_contiguous(src1) && (uintptr_t) src0->data % 16 == 0 && (uintptr_t) src1->data % 16 == 0;
+}
+
+// Branch-free unless guarded: a per-column bound check inside the loop keeps the y loads
+// from being issued together.
+template <int N, bool GUARD>
+static inline void mul_mat_vec_f32_dot(const float * __restrict__ xrow, const float * __restrict__ yc,
+                                       const int64_t stride_col_y, const int ncols, const int start,
+                                       const int step, const int nc, float (&sums)[N]) {
+    // ncols % 4 == 0 and 16-byte aligned rows are guaranteed by ggml_sycl_mul_mat_vec_f32_ok.
+    for (int i = start; i < ncols; i += step) {
+        const sycl::float4 xv = *(const sycl::float4 *) (xrow + i);
+#pragma unroll
+        for (int c = 0; c < N; ++c) {
+            if (!GUARD || c < nc) {
+                const sycl::float4 yv = *(const sycl::float4 *) (yc + c * stride_col_y + i);
+                sums[c] += xv.x() * yv.x() + xv.y() * yv.y() + xv.z() * yv.z() + xv.w() * yv.w();
+            }
+        }
+    }
+}
+
+// One work-group per (row, chunk of N dst columns). The row is split over every lane of
+// the work-group, so a short matrix still keeps the memory system busy, and each x load
+// is reused for all N columns. Subgroup partials meet in SLM; subgroup 0 adds them up.
+template <int N>
+static void mul_mat_vec_f32_f32(const float * __restrict__ vx, const float * __restrict__ y,
+                                float * __restrict__ dst, const int ncols, const int ncols_dst,
+                                const int64_t stride_col_y, const int64_t stride_col_dst,
+                                const sycl::nd_item<2> & item_ct1, float * __restrict__ slm) {
+    const auto sg    = item_ct1.get_sub_group();
+    const int  wg    = (int) item_ct1.get_local_range(1);
+    const int  nsg   = wg / WARP_SIZE;
+    const int  sg_id = (int) sg.get_group_linear_id();
+    const int  lane  = (int) sg.get_local_linear_id();
+    const int  row   = (int) item_ct1.get_group(1);
+    const int  c0    = (int) item_ct1.get_group(0) * N;
+    const int  nc    = sycl::min(N, ncols_dst - c0);  // below N only in the last chunk
+
+    const float * xrow  = vx + (int64_t) row * ncols;
+    const float * yc    = y + (int64_t) c0 * stride_col_y;
+    const int     start = (int) item_ct1.get_local_id(1) * 4;
+
+    float sums[N];
+#pragma unroll
+    for (int c = 0; c < N; ++c) {
+        sums[c] = 0.0f;
+    }
+
+    if (nc == N) {
+        mul_mat_vec_f32_dot<N, false>(xrow, yc, stride_col_y, ncols, start, wg * 4, nc, sums);
+    } else {
+        mul_mat_vec_f32_dot<N, true>(xrow, yc, stride_col_y, ncols, start, wg * 4, nc, sums);
+    }
+
+    if (nsg == 1) {
+#pragma unroll
+        for (int c = 0; c < N; ++c) {
+            const float s = sycl::reduce_over_group(sg, sums[c], std::plus<>());
+            if (sg.leader() && c < nc) {
+                dst[(int64_t) (c0 + c) * stride_col_dst + row] = s;
+            }
+        }
+        return;
+    }
+
+#pragma unroll
+    for (int c = 0; c < N; ++c) {
+        const float s = sycl::reduce_over_group(sg, sums[c], std::plus<>());
+        if (sg.leader()) {
+            slm[c * nsg + sg_id] = s;
+        }
+    }
+    sycl::group_barrier(item_ct1.get_group());
+
+    if (sg_id == 0) {
+#pragma unroll
+        for (int c = 0; c < N; ++c) {
+            const float s = sycl::reduce_over_group(sg, lane < nsg ? slm[c * nsg + lane] : 0.0f, std::plus<>());
+            if (sg.leader() && c < nc) {
+                dst[(int64_t) (c0 + c) * stride_col_dst + row] = s;
+            }
+        }
+    }
+}
+
+// One work-item per output element, no cross-lane reduction: for short rows and many
+// columns (the attention K/V rotations, [64,64] x 96 and [256,256] x 48) a reduction
+// per element costs more than the dot product. row varies fastest, so consecutive lanes
+// write consecutive dst addresses and share one y column; src0 is small enough to stay
+// cache-resident under the strided row reads.
+template <bool SmallIdx>
+static void mul_mat_f32_tiny(const float * __restrict__ vx, const float * __restrict__ y,
+                             float * __restrict__ dst, const int ncols, const int ncols_dst,
+                             const int64_t stride_col_y, const int64_t stride_col_dst, const int nrows,
+                             const sycl::nd_item<1> & item_ct1) {
+    const size_t idx = item_ct1.get_global_linear_id();
+    if (idx >= (size_t) nrows * ncols_dst) {
+        return;
+    }
+
+    int row, c;
+    if constexpr (SmallIdx) {
+        row = (int) ((uint32_t) idx % (uint32_t) nrows);
+        c   = (int) ((uint32_t) idx / (uint32_t) nrows);
+    } else {
+        row = (int) (idx % (size_t) nrows);
+        c   = (int) (idx / (size_t) nrows);
+    }
+    const float * xrow = vx + (int64_t) row * ncols;
+    const float * ycol = y + (int64_t) c * stride_col_y;
+
+    float s = 0.0f;
+    for (int i = 0; i < ncols; i += 4) {
+        const sycl::float4 xv = *(const sycl::float4 *) (xrow + i);
+        const sycl::float4 yv = *(const sycl::float4 *) (ycol + i);
+        s += xv.x() * yv.x() + xv.y() * yv.y() + xv.z() * yv.z() + xv.w() * yv.w();
+    }
+    dst[(int64_t) c * stride_col_dst + row] = s;
+}
+
+void ggml_sycl_op_mul_mat_vec_f32(
+    ggml_backend_sycl_context & ctx,
+    const ggml_tensor *src0, const ggml_tensor *src1, ggml_tensor *dst,
+    const char *src0_dd_i, const float *src1_ddf_i, const char *src1_ddq_i,
+    float *dst_dd_i, const int64_t row_low, const int64_t row_high,
+    const int64_t src1_ncols, const int64_t src1_padded_row_size,
+    const dpct::queue_ptr &stream) {
+
+    const int64_t ne00     = src0->ne[0];
+    const int64_t row_diff = row_high - row_low;
+
+    GGML_ASSERT(src0->type == GGML_TYPE_F32);
+    GGML_ASSERT(src1->type == GGML_TYPE_F32);
+    GGML_ASSERT(ne00 % 4 == 0);
+    GGML_ASSERT(ne00 <= INT32_MAX - MMV_F32_MAX_WG * 4 && row_diff <= INT32_MAX && src1_ncols <= INT32_MAX && dst->ne[0] <= INT32_MAX);
+
+    const float * vx             = (const float *) src0_dd_i;
+    const float * y              = src1_ddf_i;
+    float *       dd             = dst_dd_i;
+    const int     ncols          = (int) ne00;
+    const int     nrows          = (int) row_diff;
+    const int     ncols_dst      = (int) src1_ncols;
+    const int64_t stride_col_y   = ne00;  // src1 columns are contiguous, ne10 == ne00
+    // dst is the whole tensor on the main device and a row_diff-tall buffer on the others
+    const int64_t stride_col_dst = stream == ctx.stream() ? dst->ne[0] : row_diff;
+
+    if (ncols <= MMV_F32_TINY_MAX_K && ncols_dst > MMV_F32_COLS) {
+        const size_t total   = (size_t) nrows * (size_t) ncols_dst;
+        const size_t ngroups = (total + MMV_F32_TINY_WG - 1) / MMV_F32_TINY_WG;
+        const auto   launch_tiny = [&](auto small_idx) {
+            constexpr bool SmallIdx = decltype(small_idx)::value;
+            stream->parallel_for(sycl::nd_range<1>(ngroups * MMV_F32_TINY_WG, MMV_F32_TINY_WG),
+                                 [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                                     mul_mat_f32_tiny<SmallIdx>(vx, y, dd, ncols, ncols_dst, stride_col_y,
+                                                                stride_col_dst, nrows, it);
+                                 });
+        };
+        if (total <= UINT32_MAX) {
+            launch_tiny(std::true_type{});
+        } else {
+            launch_tiny(std::false_type{});
+        }
+    } else {
+        const int     ncw     = std::min(ncols_dst, MMV_F32_COLS);
+        const int64_t nchunks = (ncols_dst + ncw - 1) / ncw;
+        // Lanes per row: halve while the half still covers every float4 of the row, or while
+        // the launch is past MMV_F32_LANES (not below 64: one-subgroup groups starve occupancy).
+        int wg = MMV_F32_MAX_WG;
+        while (wg > WARP_SIZE &&
+               (wg / 2 >= ncols / 4 || (wg > 64 && (int64_t) wg * nrows * nchunks > MMV_F32_LANES))) {
+            wg /= 2;
+        }
+        const sycl::nd_range<2> nd(sycl::range<2>((size_t) nchunks, (size_t) nrows * wg), sycl::range<2>(1, wg));
+        const auto launch = [&](auto ncw_c) {
+            constexpr int N = decltype(ncw_c)::value;
+            stream->submit([&](sycl::handler & cgh) {
+                sycl::local_accessor<float, 1> slm(sycl::range<1>((size_t) (wg / WARP_SIZE) * N), cgh);
+                cgh.parallel_for(nd, [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                    mul_mat_vec_f32_f32<N>(vx, y, dd, ncols, ncols_dst, stride_col_y, stride_col_dst, it,
+                                           get_pointer(slm));
+                });
+            });
+        };
+        switch (ncw) {
+            case 1: launch(std::integral_constant<int, 1>{}); break;
+            case 2: launch(std::integral_constant<int, 2>{}); break;
+            case 3: launch(std::integral_constant<int, 3>{}); break;
+            case 4: launch(std::integral_constant<int, 4>{}); break;
+            case 5: launch(std::integral_constant<int, 5>{}); break;
+            case 6: launch(std::integral_constant<int, 6>{}); break;
+            case 7: launch(std::integral_constant<int, 7>{}); break;
+            case 8: launch(std::integral_constant<int, 8>{}); break;
+            default: GGML_ABORT("unsupported src1_ncols=%d for f32 MMV", ncols_dst);
+        }
+    }
+
+    GGML_UNUSED(src1_ddq_i);
+    GGML_UNUSED(src1_padded_row_size);
+}
 
 void ggml_sycl_op_dequantize_mul_mat_vec(
     ggml_backend_sycl_context & ctx,

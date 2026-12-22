@@ -1581,7 +1581,7 @@ static void launch_fattn_tile_one(ggml_backend_sycl_context & ctx, ggml_tensor *
 }
 
 template <int DKQ, int DV, int ncols2, bool use_logit_softcap, bool bias_indexed = false>
-static void launch_fattn_tile_switch_ncols1(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+void launch_fattn_tile_switch_ncols1(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * Q = dst->src[0];
 
     const int warp_size = WARP_32_SIZE; //can't support WARP_16_SIZE
@@ -1739,6 +1739,23 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_sycl_context & ctx, ggm
 
     GGML_ABORT("fatal error");
 }
+
+// Each TU is one AOT device image and ocloc compiles an image on one core, so the
+// 256/256 kernels are instantiated in one TU per (ncols2, use_logit_softcap).
+#define DECL_FATTN_TILE_NCOLS1_CASE(DKQ, DV, ncols2, use_logit_softcap)  \
+    template void launch_fattn_tile_switch_ncols1                        \
+    <DKQ, DV, ncols2, use_logit_softcap>(ggml_backend_sycl_context & ctx, ggml_tensor * dst)
+
+extern DECL_FATTN_TILE_NCOLS1_CASE(256, 256, 1, false);
+extern DECL_FATTN_TILE_NCOLS1_CASE(256, 256, 1, true);
+extern DECL_FATTN_TILE_NCOLS1_CASE(256, 256, 2, false);
+extern DECL_FATTN_TILE_NCOLS1_CASE(256, 256, 2, true);
+extern DECL_FATTN_TILE_NCOLS1_CASE(256, 256, 4, false);
+extern DECL_FATTN_TILE_NCOLS1_CASE(256, 256, 4, true);
+extern DECL_FATTN_TILE_NCOLS1_CASE(256, 256, 6, false);
+extern DECL_FATTN_TILE_NCOLS1_CASE(256, 256, 6, true);
+extern DECL_FATTN_TILE_NCOLS1_CASE(256, 256, 8, false);
+extern DECL_FATTN_TILE_NCOLS1_CASE(256, 256, 8, true);
 
 template <int DKQ, int DV, bool use_logit_softcap>
 static void launch_fattn_tile_switch_ncols2(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {

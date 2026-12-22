@@ -51,15 +51,14 @@ ESIMD_INLINE simd<sycl::half, GROUPED_GEMM_RC * 16> scale_half(simd<float, GROUP
 // its low and its high nibble as the two 16-bit halves of one dword, as T (half, or int16 for an f32
 // product). A read-only table every lane indexes, which is what SLM is for: register-indirect iselect()
 // over the same lanes cost 7.3 of 12.7 ms, a 16-entry SLM table per nibble about 0.4.
-template <typename T> ESIMD_INLINE void pair_table_to_slm(const int8_t * kv) {
+template <typename T> ESIMD_INLINE void pair_table_to_slm(const int8_t * kv, const int lid, const int lsz) {
     static_assert(sizeof(T) == 2, "two values a dword");
     simd<uint32_t, 16> lo;
 #pragma unroll
     for (int i = 0; i < 16; ++i) {
         lo[i] = sycl::bit_cast<uint16_t>((T) kv[i]);
     }
-#pragma unroll
-    for (int hi = 0; hi < 16; ++hi) {
+    for (int hi = lid; hi < 16; hi += lsz) {
         slm_block_store<uint32_t, 16>(hi * 64, lo | ((uint32_t) sycl::bit_cast<uint16_t>((T) kv[hi]) << 16));
     }
 }
@@ -230,11 +229,18 @@ template <int E> ESIMD_INLINE simd<uint32_t, GROUPED_GEMM_RC * 2 * E> grid64_off
            simd<uint32_t, 2>(0, 4).template replicate<GROUPED_GEMM_RC * E>();
 }
 
-// a uint64 grid table into SLM, `n` entries
-ESIMD_INLINE void grid64_to_slm(const uint64_t * grid, const int n) {
-    for (int i = 0; i < 2 * n; i += 64) {
-        slm_block_store<uint32_t, 64>(i * 4, block_load<uint32_t, 64>((const uint32_t *) grid + i));
+// a uint32 grid table into SLM, `N` dwords, split across `lsz` threads of the work-group
+template <int N> ESIMD_INLINE void grid32_to_slm(const uint32_t * grid, const int lid, const int lsz) {
+    constexpr int W = N >= 1024 ? 64 : (N >= 512 ? 32 : 16);
+    static_assert(N % W == 0, "grid size multiple of chunk");
+    for (int i = lid * W; i < N; i += lsz * W) {
+        slm_block_store<uint32_t, W>(i * 4, block_load<uint32_t, W>(grid + i));
     }
+}
+
+// a uint64 grid table into SLM, `N` entries
+template <int N> ESIMD_INLINE void grid64_to_slm(const uint64_t * grid, const int lid, const int lsz) {
+    grid32_to_slm<2 * N>((const uint32_t *) grid, lid, lsz);
 }
 
 // a row group's 32 values from grid dwords (byte b of entry e is k = 4e + b) and a sign dword per
@@ -276,7 +282,7 @@ template <typename block_q_t> struct format {
     static constexpr bool plain     = false;
     static constexpr int  bytes     = sizeof(block_q_t);
     static constexpr int  slm_bytes = 0;
-    static ESIMD_INLINE void init_slm() {}
+    static ESIMD_INLINE void init_slm(const int, const int) {}
     struct sb_t {};
     template <typename Sl> static ESIMD_INLINE void load_sb(sb_t &, const Sl &, const int) {}
 };
@@ -318,7 +324,9 @@ template <int MR> struct grouped_gemm_esimd_a<block_iq4_nl, MR> : grouped_gemm_e
     static constexpr int  qk        = QK4_NL;
     static constexpr int  slm_bytes = 256 * sizeof(uint32_t);
 
-    static ESIMD_INLINE void init_slm() { grouped_gemm_esimd::pair_table_to_slm<sycl::half>(kvalues_iq4nl); }
+    static ESIMD_INLINE void init_slm(const int lid, const int lsz) {
+        grouped_gemm_esimd::pair_table_to_slm<sycl::half>(kvalues_iq4nl, lid, lsz);
+    }
     struct raw {
         grouped_gemm_esimd::simd<uint32_t, MR * 4> q;
         grouped_gemm_esimd::simd<sycl::half, MR>   d;
@@ -352,7 +360,9 @@ template <int MR> struct grouped_gemm_esimd_a<block_iq4_xs, MR> : grouped_gemm_e
     // than a half multiply keeps
     static constexpr int  slm_bytes = 256 * sizeof(uint32_t);
 
-    static ESIMD_INLINE void init_slm() { grouped_gemm_esimd::pair_table_to_slm<int16_t>(kvalues_iq4nl); }
+    static ESIMD_INLINE void init_slm(const int lid, const int lsz) {
+        grouped_gemm_esimd::pair_table_to_slm<int16_t>(kvalues_iq4nl, lid, lsz);
+    }
     struct raw {
         grouped_gemm_esimd::simd<uint32_t, MR * 4> q;
         grouped_gemm_esimd::simd<float, MR>        d;
@@ -400,12 +410,8 @@ template <int MR> struct grouped_gemm_esimd_a<block_iq3_s, MR> : grouped_gemm_es
     static constexpr int  qk        = QK_K;
     // the 512-entry grid in SLM, read by every lane: the global gather of it cost 2.4x the kernel
     static constexpr int  slm_bytes = 512 * sizeof(uint32_t);
-    static ESIMD_INLINE void init_slm() {
-        using namespace grouped_gemm_esimd;
-#pragma unroll
-        for (int i = 0; i < 512; i += 64) {
-            slm_block_store<uint32_t, 64>(i * 4, block_load<uint32_t, 64>(iq3s_grid + i));
-        }
+    static ESIMD_INLINE void init_slm(const int lid, const int lsz) {
+        grouped_gemm_esimd::grid32_to_slm<512>(iq3s_grid, lid, lsz);
     }
     struct raw {
         grouped_gemm_esimd::simd<uint32_t, MR * 2> q;      // [row][8 qs bytes]
@@ -739,12 +745,8 @@ template <int MR> struct grouped_gemm_esimd_a<block_iq3_xxs, MR> : grouped_gemm_
     static constexpr int  qk        = QK_K;
     // the 256-entry grid, a read-only table in SLM
     static constexpr int  slm_bytes = 256 * sizeof(uint32_t);
-    static ESIMD_INLINE void init_slm() {
-        using namespace grouped_gemm_esimd;
-#pragma unroll
-        for (int i = 0; i < 256; i += 64) {
-            slm_block_store<uint32_t, 64>(i * 4, block_load<uint32_t, 64>(iq3xxs_grid + i));
-        }
+    static ESIMD_INLINE void init_slm(const int lid, const int lsz) {
+        grouped_gemm_esimd::grid32_to_slm<256>(iq3xxs_grid, lid, lsz);
     }
     struct raw {
         grouped_gemm_esimd::simd<uint32_t, MR * 2> q;  // [row][8 grid indices]
@@ -931,7 +933,9 @@ template <int MR> struct grouped_gemm_esimd_a<block_q2_0, MR> : grouped_gemm_esi
 template <int MR> struct grouped_gemm_esimd_a<block_mxfp4, MR> : grouped_gemm_esimd::format<block_mxfp4> {
     static constexpr int qk        = QK_MXFP4;
     static constexpr int slm_bytes = 256 * sizeof(uint32_t);
-    static ESIMD_INLINE void init_slm() { grouped_gemm_esimd::pair_table_to_slm<int16_t>(kvalues_mxfp4); }
+    static ESIMD_INLINE void init_slm(const int lid, const int lsz) {
+        grouped_gemm_esimd::pair_table_to_slm<int16_t>(kvalues_mxfp4, lid, lsz);
+    }
     struct raw {
         grouped_gemm_esimd::simd<uint32_t, MR * 4> q;
         grouped_gemm_esimd::simd<float, MR>        d;
@@ -957,7 +961,9 @@ template <int MR> struct grouped_gemm_esimd_a<block_mxfp4, MR> : grouped_gemm_es
 template <int MR> struct grouped_gemm_esimd_a<block_nvfp4, MR> : grouped_gemm_esimd::format<block_nvfp4> {
     static constexpr int qk        = QK_NVFP4;
     static constexpr int slm_bytes = 256 * sizeof(uint32_t);
-    static ESIMD_INLINE void init_slm() { grouped_gemm_esimd::pair_table_to_slm<int16_t>(kvalues_mxfp4); }
+    static ESIMD_INLINE void init_slm(const int lid, const int lsz) {
+        grouped_gemm_esimd::pair_table_to_slm<int16_t>(kvalues_mxfp4, lid, lsz);
+    }
     struct raw {
         grouped_gemm_esimd::simd<uint32_t, MR * 4> q;
         grouped_gemm_esimd::simd<float, MR>        d0;
@@ -1020,7 +1026,9 @@ struct grouped_gemm_esimd_a<sycl::ext::oneapi::bfloat16, MR> : grouped_gemm_esim
 template <int MR> struct grouped_gemm_esimd_a<block_iq2_xxs, MR> : grouped_gemm_esimd::format<block_iq2_xxs> {
     static constexpr int qk        = QK_K;
     static constexpr int slm_bytes = 256 * 8;
-    static ESIMD_INLINE void init_slm() { grouped_gemm_esimd::grid64_to_slm(iq2xxs_grid, 256); }
+    static ESIMD_INLINE void init_slm(const int lid, const int lsz) {
+        grouped_gemm_esimd::grid64_to_slm<256>(iq2xxs_grid, lid, lsz);
+    }
     struct raw {
         grouped_gemm_esimd::simd<uint32_t, MR> q;
         grouped_gemm_esimd::simd<uint32_t, MR> aux;
@@ -1063,7 +1071,9 @@ template <int MR> struct grouped_gemm_esimd_a<block_iq2_xxs, MR> : grouped_gemm_
 template <int MR> struct grouped_gemm_esimd_a<block_iq2_xs, MR> : grouped_gemm_esimd::format<block_iq2_xs> {
     static constexpr int qk        = QK_K;
     static constexpr int slm_bytes = 512 * 8;
-    static ESIMD_INLINE void init_slm() { grouped_gemm_esimd::grid64_to_slm(iq2xs_grid, 512); }
+    static ESIMD_INLINE void init_slm(const int lid, const int lsz) {
+        grouped_gemm_esimd::grid64_to_slm<512>(iq2xs_grid, lid, lsz);
+    }
     struct raw {
         grouped_gemm_esimd::simd<uint32_t, MR * 2> q;
         grouped_gemm_esimd::simd<float, MR>        d0;
@@ -1109,7 +1119,9 @@ template <int MR> struct grouped_gemm_esimd_a<block_iq2_xs, MR> : grouped_gemm_e
 template <int MR> struct grouped_gemm_esimd_a<block_iq2_s, MR> : grouped_gemm_esimd::format<block_iq2_s> {
     static constexpr int qk        = QK_K;
     static constexpr int slm_bytes = 1024 * 8;
-    static ESIMD_INLINE void init_slm() { grouped_gemm_esimd::grid64_to_slm(iq2s_grid, 1024); }
+    static ESIMD_INLINE void init_slm(const int lid, const int lsz) {
+        grouped_gemm_esimd::grid64_to_slm<1024>(iq2s_grid, lid, lsz);
+    }
     struct raw {
         grouped_gemm_esimd::simd<uint32_t, MR> q;
         grouped_gemm_esimd::simd<uint32_t, MR> qh;
@@ -1167,11 +1179,8 @@ template <int MR> struct grouped_gemm_esimd_a<block_iq2_s, MR> : grouped_gemm_es
 template <int MR> struct grouped_gemm_esimd_a<block_iq1_s, MR> : grouped_gemm_esimd::format<block_iq1_s> {
     static constexpr int qk        = QK_K;
     static constexpr int slm_bytes = NGRID_IQ1S * sizeof(uint32_t);
-    static ESIMD_INLINE void init_slm() {
-        using namespace grouped_gemm_esimd;
-        for (int i = 0; i < NGRID_IQ1S; i += 64) {
-            slm_block_store<uint32_t, 64>(i * 4, block_load<uint32_t, 64>(iq1s_grid_gpu + i));
-        }
+    static ESIMD_INLINE void init_slm(const int lid, const int lsz) {
+        grouped_gemm_esimd::grid32_to_slm<NGRID_IQ1S>(iq1s_grid_gpu, lid, lsz);
     }
     struct raw {
         grouped_gemm_esimd::simd<uint32_t, MR> q;
@@ -1219,7 +1228,9 @@ template <int MR> struct grouped_gemm_esimd_a<block_iq1_s, MR> : grouped_gemm_es
 template <int MR> struct grouped_gemm_esimd_a<block_iq1_m, MR> : grouped_gemm_esimd::format<block_iq1_m> {
     static constexpr int qk        = QK_K;
     static constexpr int slm_bytes = NGRID_IQ1S * sizeof(uint32_t);
-    static ESIMD_INLINE void init_slm() { grouped_gemm_esimd_a<block_iq1_s, MR>::init_slm(); }
+    static ESIMD_INLINE void init_slm(const int lid, const int lsz) {
+        grouped_gemm_esimd_a<block_iq1_s, MR>::init_slm(lid, lsz);
+    }
     struct raw {
         grouped_gemm_esimd::simd<uint32_t, MR> q;
         grouped_gemm_esimd::simd<uint32_t, MR> qh;
@@ -1287,66 +1298,40 @@ template <typename block_q_t, int KS, typename T, bool AOS, typename A> struct g
     int                       K;
     ggml_sycl_grouped_gemm_rows         dst_rows;
 
-    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
         if constexpr (grouped_gemm_built<A>()) {
             run(it);
         }
     }
 
-    ESIMD_INLINE void run(sycl::nd_item<1> it) const {
+    template <int C_NT>
+    ESIMD_INLINE void run_tile(const ggml_sycl_grouped_gemm_tile &                    tile,
+                               const grouped_gemm_esimd::slice<A::MR, typename A::HW> & sl,
+                               const uint32_t *                                       bp,
+                               const int                                              b0,
+                               const int                                              m0,
+                               const int                                              nstep,
+                               const int                                              ncols) const {
         using namespace sycl::ext::intel::esimd;
-        constexpr int MR = A::MR;
-        constexpr int NW = A::NW;
-        constexpr int BN = GGML_SYCL_GROUPED_GEMM_BN;
-        constexpr int NT = BN / NW;
+        constexpr int MR   = A::MR;
+        constexpr int NW   = A::NW;
+        constexpr int C_BN = C_NT * NW;
 
-        if constexpr (F::slm_bytes > 0) {
-            // the format's lookup table; a work-group is one thread, so nothing else writes it
-            slm_init<F::slm_bytes>();
-            F::init_slm();
-        }
-
-        const int mblocks = M / MR;
-        const int gid     = it.get_global_id(0);
-        const int t       = gid / mblocks;
-        const int m0      = (gid % mblocks) * MR;
-
-        const ggml_sycl_grouped_gemm_tile tile = tiles[t];
-        if (tile.n1 <= tile.n0) {
-            return;
-        }
-        const int b0 = t * BN; // the tile's packed-B columns
-
-        // the slice of this expert
-        const int             bpr = K / F::qk;
-        const grouped_gemm_esimd::slice<MR, typename A::HW> sl  = {
-            (const uint8_t *) src0_dd + (size_t) tile.expert * expert_stride,
-            M,
-            bpr,
-            M * bpr,
-            m0,
-            AOS,
-            F::bytes
-        };
-        const uint32_t *      bp  = (const uint32_t *) packed;
-        const int             nstep = K / GROUPED_GEMM_QK;
-
-        grouped_gemm_core<F, T, A, NT, KS, false> core;
+        grouped_gemm_core<F, T, A, C_NT, KS, false> core;
         core.init(nstep);
 
         // The tile's route map, gathered once up front; the K loop hides its latency, and the epilogue
         // below reads it at compile-time indices.
-        const int          ncols = tile.n1 - tile.n0;
-        simd_mask<BN>      cm    = simd<int32_t, BN>(0, 1) < ncols;
-        simd<int32_t, BN>  i2 = 0, r1 = 0; // r1: the dst row slot, i1 % ne1
+        simd_mask<C_BN>     cm = simd<int32_t, C_BN>(0, 1) < ncols;
+        simd<int32_t, C_BN> i2 = 0, r1 = 0;  // r1: the dst row slot, i1 % ne1
         if (dst_rows.map) {
-            const int32_t *    mp = (const int32_t *) (dst_rows.map + tile.n0);
-            simd<uint32_t, BN> mo(0, sizeof(mmid_row_mapping));
-            simd<int32_t, BN>  i1 = gather<int32_t, BN>(mp, mo, cm);
-            i2                    = gather<int32_t, BN>(mp + 1, mo, cm);
+            const int32_t *      mp = (const int32_t *) (dst_rows.map + tile.n0);
+            simd<uint32_t, C_BN> mo(0, sizeof(mmid_row_mapping));
+            simd<int32_t, C_BN>  i1 = gather<int32_t, C_BN>(mp, mo, cm);
+            i2                      = gather<int32_t, C_BN>(mp + 1, mo, cm);
             // once per thread in 32 bits: a 64-bit modulo per column is emulated, and at 20 columns a
             // tile it cost more than the whole GEMM (7.2 vs 3.1 ms)
-            r1 = i1 % simd<int32_t, BN>((int32_t) dst_rows.ne1);
+            r1 = i1 % simd<int32_t, C_BN>((int32_t) dst_rows.ne1);
         }
 
         // One k step at a time (grouped_gemm_core): the format's stored bits for the MR rows, and the 16 k
@@ -1363,12 +1348,12 @@ template <typename block_q_t, int KS, typename T, bool AOS, typename A> struct g
         // column c of the tile: MR consecutive floats of one dst row. Unrolled, so c indexes the
         // accumulators at compile time; a runtime index sends them all to private memory.
 #pragma unroll
-        for (int c = 0; c < BN; ++c) {
+        for (int c = 0; c < C_BN; ++c) {
             if (c >= ncols) {
                 continue;
             }
             const simd<float, MR> col = core.column(c);
-            const int n = tile.n0 + c;
+            const int             n   = tile.n0 + c;
             if (dst_rows.map) {
                 float * out = (float *) (dst_rows.base + (size_t) r1[c] * dst_rows.nb1 + i2[c] * dst_rows.nb2) + m0;
                 block_store<float, MR>(out, col, element_aligned_tag{});
@@ -1376,6 +1361,58 @@ template <typename block_q_t, int KS, typename T, bool AOS, typename A> struct g
                 block_store<float, MR>(dst + (size_t) n * M + m0, col, element_aligned_tag{});
             }
         }
+    }
+
+    ESIMD_INLINE void run(sycl::nd_item<2> it) const {
+        using namespace sycl::ext::intel::esimd;
+        constexpr int MR = A::MR;
+        constexpr int NW = A::NW;
+        constexpr int BN = GGML_SYCL_GROUPED_GEMM_BN;
+        constexpr int NT = BN / NW;
+
+        if constexpr (F::slm_bytes > 0) {
+            slm_init<F::slm_bytes>();
+        }
+
+        // tile is uniform across the work-group, so empty tiles exit before loading SLM
+        const int                         t    = (int) it.get_group(0);
+        const ggml_sycl_grouped_gemm_tile tile = tiles[t];
+        if (tile.n1 <= tile.n0) {
+            return;
+        }
+
+        if constexpr (F::slm_bytes > 0) {
+            const int lid = (int) it.get_local_id(1);
+            const int lsz = (int) it.get_local_range(1);
+            F::init_slm(lid, lsz);
+            if (lsz > 1) {
+                barrier();
+            }
+        }
+
+        const int m0    = (int) it.get_global_id(1) * MR;
+        const int b0    = t * BN;  // the tile's packed-B columns
+        const int bpr   = K / F::qk;
+        const grouped_gemm_esimd::slice<MR, typename A::HW> sl = {
+            (const uint8_t *) src0_dd + (size_t) tile.expert * expert_stride,
+            M,
+            bpr,
+            M * bpr,
+            m0,
+            AOS,
+            F::bytes
+        };
+        const uint32_t * bp    = (const uint32_t *) packed;
+        const int        nstep = K / GROUPED_GEMM_QK;
+        const int        ncols = tile.n1 - tile.n0;
+
+        if constexpr (NT > 1) {
+            if (ncols <= NW) {
+                run_tile<1>(tile, sl, bp, b0, m0, nstep, ncols);
+                return;
+            }
+        }
+        run_tile<NT>(tile, sl, bp, b0, m0, nstep, ncols);
     }
 
     auto get(syclexp::properties_tag) const { return syclexp::properties{ sycl::ext::intel::experimental::grf_size<256> }; }
@@ -1414,7 +1451,13 @@ static void grouped_gemm_esimd_launch(const char *                        src0_d
                                       const ggml_sycl_grouped_gemm_rows & dst_rows,
                                       int64_t                             n_tiles,
                                       dpct::queue_ptr                     stream) {
-    const sycl::nd_range<1> range((size_t) n_tiles * (M / A::MR), 1);
+    const int mblocks = M / A::MR;
+    int       wg_m    = 16;
+    while (mblocks % wg_m != 0) {
+        wg_m >>= 1;
+    }
+    const sycl::nd_range<2> range(sycl::range<2>((size_t) n_tiles, (size_t) mblocks),
+                                  sycl::range<2>(1, (size_t) wg_m));
     if (ggml_sycl_grouped_gemm_esimd_mode() == 2) {
         stream->parallel_for(range, grouped_gemm_esimd_kernel<block_q_t, GGML_SYCL_GROUPED_GEMM_KSPLIT, T, AOS, A>{
                                         src0_dd, expert_stride, tiles, packed, dst, M, Npad, K, dst_rows });

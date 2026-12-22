@@ -2763,6 +2763,8 @@ struct test_gated_delta_net_cache_fusion : public test_case {
     const int64_t n_slots; // >0: use GET_ROWS(state_cache, s_copy) with non-zero slot index
     // replay whose pending inputs are read from the cache rows the cpy writes, so the cpy must not be fused
     const bool    pend_in_cache;
+    // replay from pending tensors apart from the cache, with a different replay count per seq: the cpy is fused
+    const bool    pend_apart;
 
     static constexpr int64_t n_pend = 4;
 
@@ -2780,10 +2782,18 @@ struct test_gated_delta_net_cache_fusion : public test_case {
         if (pend_in_cache) {
             s += "," + VAR_TO_STR(pend_in_cache);
         }
+        if (pend_apart) {
+            s += "," + VAR_TO_STR(pend_apart);
+        }
         return s;
     }
 
     double max_nmse_err(ggml_backend_t backend) override {
+        // the attention rows alone, without the state: measured 2.3e-7 F16 and 1.4e-5 BF16 on a B70
+        const double sycl_err = sycl_gdn_chunked_max_nmse(backend, type, kda, head_size, head_count * n_seqs, n_seq_tokens, 5e-7, 3e-5);
+        if (sycl_err > 0.0) {
+            return sycl_err;
+        }
         if (is_htp_backend(backend) && !kda && (head_size == 64 || head_size == 128) && n_seq_tokens >= 64) {
             return 2e-2;
         }
@@ -2792,9 +2802,9 @@ struct test_gated_delta_net_cache_fusion : public test_case {
 
     test_gated_delta_net_cache_fusion(ggml_type type = GGML_TYPE_F32,
             int64_t head_count = 4, int64_t head_size = 32, int64_t n_seq_tokens = 2, int64_t n_seqs = 1,
-            bool kda = false, int64_t n_slots = 0, bool pend_in_cache = false)
+            bool kda = false, int64_t n_slots = 0, bool pend_in_cache = false, bool pend_apart = false)
         : type(type), head_count(head_count), head_size(head_size), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs),
-          kda(kda), n_slots(n_slots), pend_in_cache(pend_in_cache) {}
+          kda(kda), n_slots(n_slots), pend_in_cache(pend_in_cache), pend_apart(pend_apart) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         const int64_t S_v = head_size;
@@ -2848,6 +2858,16 @@ struct test_gated_delta_net_cache_fusion : public test_case {
             ggml_tensor * pgb  = ggml_view_4d(ctx, cache, g_ne0, H_v, 2*n_pend, n_seqs,
                     g_ne0*fs, g_ne0*H_v*fs, cache->nb[1], 2*n_kv*fs);
             ggml_tensor * n_rep = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_seqs);
+            ggml_set_name(n_rep, "n_rep");
+            gdn_out = ggml_gated_delta_net_ext(ctx, q, k, v, g, beta, state, pk, pv, pgb, n_rep, false);
+        } else if (pend_apart) {
+            ggml_tensor * pk    = ggml_new_tensor_4d(ctx, type, head_size, H_k, n_pend,   n_seqs);
+            ggml_tensor * pv    = ggml_new_tensor_4d(ctx, type, S_v,       H_v, n_pend,   n_seqs);
+            ggml_tensor * pgb   = ggml_new_tensor_4d(ctx, type, g_ne0,     H_v, 2*n_pend, n_seqs);
+            ggml_tensor * n_rep = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_seqs);
+            ggml_set_name(pk,    "pend_k");
+            ggml_set_name(pv,    "pend_v");
+            ggml_set_name(pgb,   "pend_gb");
             ggml_set_name(n_rep, "n_rep");
             gdn_out = ggml_gated_delta_net_ext(ctx, q, k, v, g, beta, state, pk, pv, pgb, n_rep, false);
         } else {
@@ -2906,6 +2926,7 @@ struct test_gated_delta_net_cache_fusion : public test_case {
     }
 
     void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 rng(0x6d4e);
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
             if (ggml_is_view_op(t->op)) { continue; }
             if (strcmp(t->name, "s_copy") == 0) {
@@ -2916,9 +2937,33 @@ struct test_gated_delta_net_cache_fusion : public test_case {
                 ggml_backend_tensor_set(t, ids.data(), 0, ids.size() * sizeof(int32_t));
             } else if (strcmp(t->name, "n_rep") == 0) {
                 std::vector<int32_t> n_rep(n_seqs, (int32_t) n_pend);
+                for (int64_t i = 1; pend_apart && i < n_seqs; i += 2) {
+                    n_rep[i] = 1;
+                }
                 ggml_backend_tensor_set(t, n_rep.data(), 0, n_rep.size() * sizeof(int32_t));
+            } else if (strcmp(t->name, "pend_k") == 0) {
+                // unit rows, as the l2 norm leaves them
+                std::vector<float> data(ggml_nelements(t));
+                std::uniform_real_distribution<float> u(-1.0f, 1.0f);
+                for (int64_t i = 0; i < ggml_nelements(t)/head_size; ++i) {
+                    float n2 = 0.0f;
+                    for (int64_t j = 0; j < head_size; ++j) { data[i*head_size + j] = u(rng); n2 += data[i*head_size + j]*data[i*head_size + j]; }
+                    for (int64_t j = 0; j < head_size; ++j) { data[i*head_size + j] /= sqrtf(n2); }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(float));
+            } else if (strcmp(t->name, "pend_v") == 0) {
+                init_tensor_uniform(t, -2.0f, 2.0f);
+            } else if (strcmp(t->name, "pend_gb") == 0) {
+                // per seq n_pend rows of gates < 0, then n_pend rows of betas in [0, 1]
+                std::vector<float> data(ggml_nelements(t));
+                std::uniform_real_distribution<float> u(0.0f, 1.0f);
+                for (int64_t i = 0; i < ggml_nelements(t); ++i) {
+                    data[i] = (i/head_count) % (2*n_pend) < n_pend ? -0.125f*u(rng) - 1e-4f : u(rng);
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(float));
             } else if (strcmp(t->name, "g") == 0) {
-                init_tensor_uniform(t, -20.0f, -1e-4f);
+                // a mild decay keeps the replayed state visible past the first chunk
+                init_tensor_uniform(t, pend_apart ? -0.125f : -20.0f, -1e-4f);
             } else if (strcmp(t->name, "beta") == 0) {
                 init_tensor_uniform(t, 0.0f, 1.0f);
             } else if (strcmp(t->name, "v") == 0) {
@@ -5797,6 +5842,10 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   8, 1));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,   1, 1, false, 4));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,  64, 1, false, 4));
+    test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 128, 384, 1, false, 4));
+    test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4,  64, 384, 1, false, 4));
+    // the production prefill: replay, then the chunked kernel writing the fused cache
+    test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 16, 128, 384, 2, false, 4, false, true));
     // the replay reads its pending inputs before it stores the state, so a missing decline corrupts only work that
     // runs after another part's store; the case is sized to need several waves, and a pass does not show the decline
     // is present

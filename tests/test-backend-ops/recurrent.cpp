@@ -1,10 +1,8 @@
 #include "common.h"
 
 #include <algorithm>
-#include <cstdlib>
 #include <cstring>
 #include <random>
-#include <regex>
 
 
 
@@ -230,26 +228,11 @@ struct test_gated_delta_net : public test_case {
     }
 
     double max_nmse_err(ggml_backend_t backend) override {
-        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
-        if (type_qkv == GGML_TYPE_F32 && !kda && (head_size == 64 || head_size == 128) && strcmp(ggml_backend_reg_name(reg), "SYCL") == 0) {
-            // SYCL chunked GDN rounds matrix operands to F16, or to BF16 with GGML_SYCL_GDN_PRECISION=BF16 (default:
-            // GGML_SYCL_DYNAMIC_PRECISION). Same token limits as the SYCL dispatch.
-            const int64_t bh         = head_count * v_repeat * n_seqs;
-            const int64_t min_tokens = bh <= 5 || bh >= 24 ? 320 : bh >= 12 ? 448 : 1024;
-            const char *  chunked    = std::getenv("GGML_SYCL_GDN_CHUNKED");
-            const char *  gdn        = std::getenv("GGML_SYCL_GDN_PRECISION");
-            const char *  precision  = gdn && *gdn ? gdn : std::getenv("GGML_SYCL_DYNAMIC_PRECISION");
-            static const std::regex f16("F16", std::regex::icase);
-            static const std::regex bf16("BF16", std::regex::icase);
-            if (n_seq_tokens >= min_tokens && (!chunked || std::atoi(chunked))) {
-                // Without GGML_SYCL_DYNAMIC_PRECISION the build default applies, which can be F16.
-                if (!precision || !*precision || std::regex_match(precision, f16)) {
-                    return 2e-7;
-                }
-                if (std::regex_match(precision, bf16)) {
-                    return 5e-5;
-                }
-            }
+        // measured on a B70: 1.6e-7 F16 and 1.0e-5 BF16, correlated keys 3.8e-7 and 3.9e-4
+        const double sycl_err = sycl_gdn_chunked_max_nmse(backend, type_qkv, kda, head_size,
+            head_count * v_repeat * n_seqs, n_seq_tokens, correlated ? 8e-7 : 2e-7, correlated ? 8e-4 : 5e-5);
+        if (sycl_err > 0.0) {
+            return sycl_err;
         }
         if (is_htp_backend(backend) && !kda && (head_size == 64 || head_size == 128) && n_seq_tokens >= 8) {
             return 5e-3;
@@ -368,6 +351,14 @@ struct test_gated_delta_net_replay : public test_case {
     }
 
     double max_nmse_err(ggml_backend_t backend) override {
+        if (!keep) {
+            // measured on a B70: 1.5e-7 F16 and 1.0e-5 BF16
+            const double sycl_err = sycl_gdn_chunked_max_nmse(
+                backend, type_qkv, kda, head_size, head_count * v_repeat * n_seqs, n_seq_tokens, 3e-7, 5e-5);
+            if (sycl_err > 0.0) {
+                return sycl_err;
+            }
+        }
         if (is_htp_backend(backend) && !kda && (head_size == 64 || head_size == 128) && n_seq_tokens >= 8) {
             return 5e-3;
         }
@@ -643,6 +634,8 @@ void add_eval_cases_recurrent(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_gated_delta_net_replay(16, 128, 2048, 1, 3, false, 4, false));
     // RDNA3 needs at least 4096 tokens for the chunked kernel.
     test_cases.emplace_back(new test_gated_delta_net_replay( 4, 128, 4097, 2, 1, false, 4, false));
+    // S_v=64 replay ahead of a chunked prefill whose last chunk is partial (bh=32: 320 tokens minimum)
+    test_cases.emplace_back(new test_gated_delta_net_replay(16,  64,  400, 1, 2, false, 4, false));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 16, 1, 1));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 16, 1, 1, 1, true, true));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 16, 1, 1, 1, false, true));
@@ -716,6 +709,12 @@ void add_eval_cases_recurrent(std::vector<std::unique_ptr<test_case>> & test_cas
         test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 2, 128, n_tokens, 2, 2, false, false, false, false, true));
         test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 2, 128, n_tokens, 2, 2, false, false, false, false, false, true));
     }
+    // Chunked SYCL prefill coverage: S_v=64, correlated keys, padded V, padded Q and permuted K past min_tokens=320.
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4,  64, 384, 1, 1));
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, 384, 1, 1, false, false, true));
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 3, 128, 384, 1, 1, false, false, false, true));
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 2, 128, 384, 2, 1, false, false, false, false, true));
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 2, 128, 384, 2, 1, false, false, false, false, false, true));
     // mild decay keeps the state alive across the sequence; qwen35 prefill layout
     for (int64_t n : { 5, 300, 2048 }) {
         test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, n, 1, 3, false, false, false, false, false, false, /*g_min=*/-0.05f));

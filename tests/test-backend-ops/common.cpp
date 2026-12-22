@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cfloat>
 #include <cinttypes>
 #include <cmath>
@@ -2225,6 +2226,42 @@ bool graph_mul_mat_hi_prec_act(ggml_cgraph * gf, ggml_op op) {
     }
 
     return false;
+}
+
+double sycl_gdn_chunked_max_nmse(ggml_backend_t backend, ggml_type type_qkv, bool kda, int64_t head_size, int64_t bh,
+                                 int64_t n_seq_tokens, double f16_err, double bf16_err) {
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+    if (type_qkv != GGML_TYPE_F32 || kda || (head_size != 64 && head_size != 128) || reg == nullptr ||
+        strcmp(ggml_backend_reg_name(reg), "SYCL") != 0) {
+        return 0.0;
+    }
+    // the token threshold of gdn_chunked_shape_ok in ggml-sycl/gated_delta_net.cpp
+    const int64_t min_tokens = bh <= 5 || bh >= 24 ? 320 : bh >= 12 ? 448 : 1024;
+    const char *  chunked    = getenv("GGML_SYCL_GDN_CHUNKED");
+    if (n_seq_tokens < min_tokens || (chunked && !atoi(chunked))) {
+        return 0.0;
+    }
+    // the backend skips an unknown name: GGML_SYCL_GDN_PRECISION, else GGML_SYCL_DYNAMIC_PRECISION, else F16
+    const auto precision = [](const char * name) {
+        const char * env = getenv(name);
+        std::string  s   = env ? env : "";
+        for (char & c : s) {
+            c = (char) toupper((unsigned char) c);
+        }
+        return s == "F16" || s == "BF16" || s == "TF32" || s == "F32" ? s : std::string();
+    };
+    std::string p = precision("GGML_SYCL_GDN_PRECISION");
+    if (p.empty()) {
+        p = precision("GGML_SYCL_DYNAMIC_PRECISION");
+    }
+    if (p.empty() || p == "F16") {
+        return f16_err;
+    }
+    if (p == "BF16") {
+        return bf16_err;
+    }
+    // TF32 and F32 run the recurrent kernel
+    return 0.0;
 }
 
 void init_mul_mat_id_ids(ggml_context * ctx, int n_mats, bool skip) {

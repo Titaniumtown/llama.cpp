@@ -493,6 +493,11 @@ void mask_skipped_ids(std::vector<int32_t> & ids, int64_t row);
 // true if any node of the given op requests 8-bit src1 (GGML_PREC_Q8)
 bool graph_mul_mat_hi_prec_act(ggml_cgraph * gf, ggml_op op);
 
+// GGML_OP_GATED_DELTA_NET: f16_err or bf16_err when the SYCL chunked kernel, which rounds its matrix operands to the
+// precision GGML_SYCL_GDN_PRECISION selects, runs this shape (bh: value heads times sequences); else 0
+double sycl_gdn_chunked_max_nmse(ggml_backend_t backend, ggml_type type_qkv, bool kda, int64_t head_size, int64_t bh,
+                                 int64_t n_seq_tokens, double f16_err, double bf16_err);
+
 void init_mul_mat_id_ids(ggml_context * ctx, int n_mats, bool skip = false);
 
 void init_mul_mat_id_tensors(ggml_context * ctx, int n_mats, bool skip = false);

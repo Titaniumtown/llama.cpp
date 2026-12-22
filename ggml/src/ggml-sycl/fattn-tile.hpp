@@ -1896,7 +1896,9 @@ void ggml_sycl_flash_attn_ext_tile_case(ggml_backend_sycl_context & ctx, ggml_te
     float logit_softcap;
     memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
 
-    const bool use_kv_rows = dst->src[5] != nullptr;
+    // every kv_rows launch converts both K and V, see launch_fattn_tile_one
+    const bool use_kv_rows = dst->src[5] != nullptr &&
+        !ggml_sycl_fattn_stages_kv_rows(dst, /* need_f16_K */ true, /* need_f16_V */ true);
 
     if (logit_softcap == 0.0f) {
         constexpr bool use_logit_softcap = false;

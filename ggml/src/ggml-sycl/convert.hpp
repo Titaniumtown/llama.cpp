@@ -111,6 +111,12 @@ void ggml_sycl_reordered_to_fp16_nc(ggml_type type, const void * vx, sycl::half 
                                     int64_t ne02, int64_t ne03, size_t nb01, size_t nb02, size_t nb03, int seg,
                                     dpct::queue_ptr stream);
 
+bool ggml_sycl_kv_rows_to_fp16_supported(ggml_type type);
+// Convert kv_rows[s0..s0+mb-1] from src [d, n_kv_src, Hkv, 1] directly into contiguous f16 [d, n_kv_rows, Hkv, mb].
+void ggml_sycl_kv_rows_to_fp16(const ggml_tensor * src, const int32_t * rows, sycl::half * dst,
+                                int64_t n_kv_rows, int64_t n_slices, int64_t s0, int64_t mb,
+                                int seg, dpct::queue_ptr stream);
+
 template<typename dst_t, typename src_t>
  inline dst_t ggml_sycl_cast(src_t x) {
     if constexpr (std::is_same_v<dst_t, src_t>) {

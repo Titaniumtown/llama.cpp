@@ -704,7 +704,11 @@ void ggml_sycl_flash_attn_ext_vec_case(ggml_backend_sycl_context & ctx, ggml_ten
     // the kv_rows variant exists for one query per sequence without softcap, see ggml_sycl_get_best_fattn_kernel
     if (dst->src[5] != nullptr) {
         GGML_ASSERT(Q->ne[1] == 1 && logit_softcap == 0.0f);
-        dispatch(std::integral_constant<int, 1>{}, std::false_type{}, std::true_type{});
+        if (ggml_sycl_fattn_stages_kv_rows(dst, type_K == GGML_TYPE_F16, type_V == GGML_TYPE_F16)) {
+            dispatch(std::integral_constant<int, 1>{}, std::false_type{}, std::false_type{});
+        } else {
+            dispatch(std::integral_constant<int, 1>{}, std::false_type{}, std::true_type{});
+        }
         return;
     }
 

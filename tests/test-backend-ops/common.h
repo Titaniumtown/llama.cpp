@@ -409,6 +409,16 @@ struct test_case {
         GGML_UNUSED(backend);
         return {};
     }
+    // Backend fusion counters that must advance by at least the listed delta on backend1.
+    virtual std::vector<std::pair<const char *, uint64_t>> min_fusion_fires(ggml_backend_t backend) {
+        GGML_UNUSED(backend);
+        return {};
+    }
+    // Backend fusion counters that must not advance on backend1.
+    virtual std::vector<const char *> no_fusion_fires(ggml_backend_t backend) {
+        GGML_UNUSED(backend);
+        return {};
+    }
     virtual bool use_weight_context() { return false; }
     virtual bool use_split_weights() { return false; }
 

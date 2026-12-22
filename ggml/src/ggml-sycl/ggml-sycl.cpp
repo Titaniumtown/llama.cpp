@@ -3810,9 +3810,23 @@ static const char * const ggml_sycl_fusion_site_names[GGML_SYCL_FUSE_COUNT] = {
 
 // per thread: a graph is dispatched start to end on one thread
 static thread_local uint32_t g_ggml_sycl_fusion_fires[GGML_SYCL_FUSE_COUNT];
+static thread_local uint64_t g_ggml_sycl_fusion_fires_total[GGML_SYCL_FUSE_COUNT];
 
 static inline void ggml_sycl_fusion_fired(ggml_sycl_fusion_site site) {
     g_ggml_sycl_fusion_fires[site]++;
+    g_ggml_sycl_fusion_fires_total[site]++;
+}
+
+static uint64_t ggml_backend_sycl_get_fusion_fires(const char * site) {
+    if (site == nullptr) {
+        return 0;
+    }
+    for (int i = 0; i < GGML_SYCL_FUSE_COUNT; ++i) {
+        if (strcmp(site, ggml_sycl_fusion_site_names[i]) == 0) {
+            return g_ggml_sycl_fusion_fires_total[i];
+        }
+    }
+    return 0;
 }
 
 static bool ggml_sycl_fusion_census_enabled() {
@@ -13779,6 +13793,9 @@ static void *ggml_backend_sycl_reg_get_proc_address(ggml_backend_reg_t reg, cons
     }
     if (strcmp(name, "ggml_backend_comm_allreduce_tensor") == 0) {
         return (void *)ggml_backend_sycl_comm_allreduce_tensor;
+    }
+    if (strcmp(name, "ggml_backend_sycl_get_fusion_fires") == 0) {
+        return (void *)ggml_backend_sycl_get_fusion_fires;
     }
 
     // SYCL doesn't support registering host memory, left here for reference

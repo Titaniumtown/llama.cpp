@@ -67,6 +67,16 @@ static double compute_nmse(const float * a, const float * b, size_t n) {
     return norm > 0.0 ? mse / norm : mse;
 }
 
+static uint64_t get_sycl_fusion_fires(ggml_backend_t sycl, const char * site) {
+    using fn_t = uint64_t (*)(const char *);
+    if (auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(sycl))) {
+        if (auto * fn = (fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_sycl_get_fusion_fires")) {
+            return fn(site);
+        }
+    }
+    return 0;
+}
+
 static bool check_outputs(const char * label, int iter, ggml_tensor * out_sycl, ggml_tensor * out_cpu, double max_nmse) {
     const size_t n = ggml_nelements(out_sycl);
     std::vector<float> v_sycl(n), v_cpu(n);
@@ -771,6 +781,289 @@ static bool test_bf16_eager_replay_bitwise(ggml_backend_t sycl, ggml_backend_t c
     return ok;
 }
 
+static bool warm_sycl_weight(ggml_backend_t sycl, ggml_tensor * w) {
+    ggml_init_params params = {
+        /* .mem_size = */ ggml_tensor_overhead() * 8 + ggml_graph_overhead(),
+        /* .mem_base = */ nullptr,
+        /* .no_alloc = */ true,
+    };
+    ggml_context_ptr ctx(ggml_init(params));
+    ggml_tensor * x   = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, w->ne[0], 1);
+    ggml_tensor * out = ggml_mul_mat(ctx.get(), w, x);
+    ggml_cgraph * gf  = ggml_new_graph(ctx.get());
+    ggml_build_forward_expand(gf, out);
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), sycl));
+    if (!buf) {
+        return false;
+    }
+    std::vector<float> zeros((size_t) w->ne[0], 0.0f);
+    ggml_backend_tensor_set(x, zeros.data(), 0, zeros.size() * sizeof(float));
+    return ggml_backend_graph_compute(sycl, gf) == GGML_STATUS_SUCCESS;
+}
+
+// Covers self-reading glu-epi q8 emission into src1_q8_ext_buf:
+//   1. ext allocation + replay (case A, n_ff=512),
+//   2. eager ext growth + exec_graph invalidation + re-recording of A (case B, n_ff=1024),
+//   3. un-prewarmed ext growth across lazy reorder (GRAPH=0) and Pass-1 pre-reorder + re-record (GRAPH=1) (case C, n_ff=2048),
+//   4. chained glu-epi reading ext so mmvq_glu_epi_q8_target must decline (case D, n_ff2=4096).
+static bool test_glu_epi_ext_growth_replay(ggml_backend_t sycl, ggml_backend_t cpu) {
+    const char * graph_env    = std::getenv("GGML_SYCL_ENABLE_GRAPH");
+    const bool   graph_enable = graph_env == nullptr || std::atoi(graph_env) != 0;
+
+    struct glu_epi_case {
+        ggml_context_ptr        ctx;
+        ggml_backend_buffer_ptr buf;
+        ggml_cgraph *           gf      = nullptr;
+        ggml_tensor *           x       = nullptr;
+        ggml_tensor *           w_up    = nullptr;
+        ggml_tensor *           out     = nullptr;
+        struct ggml_backend_graph_copy copy = {};
+        ggml_tensor *           cpu_x   = nullptr;
+        ggml_tensor *           cpu_out = nullptr;
+        int64_t                 n_embd  = 0;
+        uint32_t                seed    = 0;
+
+        ~glu_epi_case() {
+            if (copy.buffer != nullptr) {
+                ggml_backend_graph_copy_free(copy);
+            }
+        }
+
+        bool init(ggml_backend_t sycl_be, ggml_backend_t cpu_be, int64_t embd, int64_t n_ff,
+                  bool pre_warm_up, uint32_t seed_base) {
+            n_embd = embd;
+            seed   = seed_base;
+            ggml_init_params params = {
+                /* .mem_size = */ ggml_tensor_overhead() * 24 + ggml_graph_overhead(),
+                /* .mem_base = */ nullptr,
+                /* .no_alloc = */ true,
+            };
+            ctx.reset(ggml_init(params));
+            ggml_tensor * w_gate = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_Q4_0, n_embd, n_ff);
+            w_up                 = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_Q4_K, n_embd, n_ff);
+            ggml_tensor * w_down = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_Q4_0, n_ff, n_embd);
+            x                    = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, n_embd, 1);
+
+            ggml_tensor * gate = ggml_mul_mat(ctx.get(), w_gate, x);
+            ggml_tensor * up   = ggml_mul_mat(ctx.get(), w_up, x);
+            ggml_tensor * glu  = ggml_swiglu_split(ctx.get(), gate, up);
+            out                = ggml_mul_mat(ctx.get(), w_down, glu);
+
+            gf = ggml_new_graph(ctx.get());
+            ggml_build_forward_expand(gf, out);
+            buf.reset(ggml_backend_alloc_ctx_tensors(ctx.get(), sycl_be));
+            if (!buf) {
+                return false;
+            }
+            init_quantized(w_gate, seed_base);
+            init_quantized(w_up, seed_base + 1);
+            init_quantized(w_down, seed_base + 2);
+            auto xv = make_floats((size_t) n_embd, seed_base + 10);
+            ggml_backend_tensor_set(x, xv.data(), 0, xv.size() * sizeof(float));
+
+            copy = ggml_backend_graph_copy(cpu_be, gf);
+            if (!copy.buffer) {
+                return false;
+            }
+            const int n_nodes = ggml_graph_n_nodes(copy.graph);
+            cpu_out           = ggml_graph_node(copy.graph, n_nodes - 1);
+            cpu_x             = ggml_graph_node(copy.graph, 0)->src[1];
+            return !pre_warm_up || warm_sycl_weight(sycl_be, w_up);
+        }
+
+        bool step(ggml_backend_t sycl_be, ggml_backend_t cpu_be, const char * label, int iter,
+                  uint64_t * d_glu_epi = nullptr, uint64_t * d_q8_emit = nullptr,
+                  uint64_t * d_q8_hit = nullptr) {
+            if (iter > 0) {
+                auto xv = make_floats((size_t) n_embd, seed + 10u + (uint32_t) iter);
+                ggml_backend_tensor_set(x, xv.data(), 0, xv.size() * sizeof(float));
+                ggml_backend_tensor_set(cpu_x, xv.data(), 0, xv.size() * sizeof(float));
+            }
+            const uint64_t e0 = get_sycl_fusion_fires(sycl_be, "glu_epi");
+            const uint64_t q0 = get_sycl_fusion_fires(sycl_be, "q8_emit");
+            const uint64_t h0 = get_sycl_fusion_fires(sycl_be, "src1_q8_hit");
+            if (ggml_backend_graph_compute(sycl_be, gf) != GGML_STATUS_SUCCESS ||
+                ggml_backend_graph_compute(cpu_be, copy.graph) != GGML_STATUS_SUCCESS) {
+                return false;
+            }
+            if (d_glu_epi) { *d_glu_epi = get_sycl_fusion_fires(sycl_be, "glu_epi") - e0; }
+            if (d_q8_emit) { *d_q8_emit = get_sycl_fusion_fires(sycl_be, "q8_emit") - q0; }
+            if (d_q8_hit)  { *d_q8_hit  = get_sycl_fusion_fires(sycl_be, "src1_q8_hit") - h0; }
+            return check_outputs(label, iter, out, cpu_out, 2e-3);
+        }
+    };
+
+    glu_epi_case case_a, case_b, case_c;
+    if (!case_a.init(sycl, cpu, 512, 512, /*pre_warm_up=*/true, 1100) ||
+        !case_b.init(sycl, cpu, 512, 1024, /*pre_warm_up=*/true, 1200) ||
+        !case_c.init(sycl, cpu, 512, 2048, /*pre_warm_up=*/false, 1300)) {
+        return false;
+    }
+
+    // Phase 1: initial ext allocation, record, and replay on case A.
+    for (int iter = 0; iter < 3; ++iter) {
+        uint64_t de = 0, dq = 0, dh = 0;
+        if (!case_a.step(sycl, cpu, "glu_epi_ext_a", iter, &de, &dq, &dh)) {
+            return false;
+        }
+        if (iter == 0 && (de < 1 || dq < 1 || dh < 2)) {
+            fprintf(stderr, "FAIL glu_epi_ext_a iter=0: glu_epi=%llu q8_emit=%llu src1_q8_hit=%llu\n",
+                    (unsigned long long) de, (unsigned long long) dq, (unsigned long long) dh);
+            return false;
+        }
+    }
+
+    // Phase 2: eager ext growth on case B must invalidate A's exec_graph; A then re-records cleanly.
+    for (int iter = 0; iter < 3; ++iter) {
+        uint64_t de = 0, dq = 0, dh = 0;
+        if (!case_b.step(sycl, cpu, "glu_epi_ext_b", iter, &de, &dq, &dh)) {
+            return false;
+        }
+        if (iter == 0 && (de < 1 || dq < 1 || dh < 2)) {
+            fprintf(stderr, "FAIL glu_epi_ext_b iter=0: glu_epi=%llu q8_emit=%llu src1_q8_hit=%llu\n",
+                    (unsigned long long) de, (unsigned long long) dq, (unsigned long long) dh);
+            return false;
+        }
+    }
+    for (int iter = 3; iter < 6; ++iter) {
+        if (!case_a.step(sycl, cpu, "glu_epi_ext_a_rerecord", iter)) {
+            return false;
+        }
+    }
+
+    // Phase 3: case C (un-prewarmed w_up, n_ff=2048 > ext_cap). With graphs off, iter 0 lazily
+    // reorders w_up unfused and iter 1 grows ext eagerly. With graphs on, check_graph_compatibility
+    // pre-reorders w_up before iter 0 so iter 0 grows ext eagerly, iter 1 records, and case B
+    // must re-record cleanly after ext grew.
+    for (int iter = 0; iter < 4; ++iter) {
+        uint64_t de = 0, dq = 0, dh = 0;
+        if (!case_c.step(sycl, cpu, "glu_epi_ext_c_grow", iter, &de, &dq, &dh)) {
+            return false;
+        }
+        if (iter == 0) {
+            if (!graph_enable && de != 0) {
+                fprintf(stderr, "FAIL glu_epi_ext_c iter=0: expected lazy pre-reorder glu_epi=0, got %llu\n",
+                        (unsigned long long) de);
+                return false;
+            }
+            if (graph_enable && (de != 1 || dq < 1 || dh < 2)) {
+                fprintf(stderr, "FAIL glu_epi_ext_c iter=0: glu_epi=%llu q8_emit=%llu src1_q8_hit=%llu\n",
+                        (unsigned long long) de, (unsigned long long) dq, (unsigned long long) dh);
+                return false;
+            }
+        }
+        if (iter == 1 && (de != 1 || dq < 1 || dh < 2)) {
+            fprintf(stderr, "FAIL glu_epi_ext_c iter=1: glu_epi=%llu q8_emit=%llu src1_q8_hit=%llu\n",
+                    (unsigned long long) de, (unsigned long long) dq, (unsigned long long) dh);
+            return false;
+        }
+    }
+    for (int iter = 3; iter < 6; ++iter) {
+        if (!case_b.step(sycl, cpu, "glu_epi_ext_b_rerecord", iter)) {
+            return false;
+        }
+    }
+
+    // Phase 4: chained glu_epi #1 -> mid -> glu_epi #2 where #2 reads ext and wants a larger ext.
+    // mmvq_glu_epi_q8_target must decline #2's emit rather than racing or freeing ext before launch.
+    {
+        constexpr int64_t n_embd = 512;
+        constexpr int64_t n_ff1  = 512;
+        constexpr int64_t n_ff2  = 4096;
+
+        ggml_init_params params = {
+            /* .mem_size = */ ggml_tensor_overhead() * 48 + ggml_graph_overhead(),
+            /* .mem_base = */ nullptr,
+            /* .no_alloc = */ true,
+        };
+        ggml_context_ptr ctx(ggml_init(params));
+
+        ggml_tensor * x       = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, n_embd, 1);
+        ggml_tensor * w_g1    = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_Q4_0, n_embd, n_ff1);
+        ggml_tensor * w_u1    = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_Q4_K, n_embd, n_ff1);
+        ggml_tensor * w_mid   = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_Q4_0, n_ff1, n_embd);
+        ggml_tensor * w_g2    = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_Q4_0, n_ff1, n_ff2);
+        ggml_tensor * w_u2    = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_Q4_K, n_ff1, n_ff2);
+        ggml_tensor * w_down2 = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_Q4_0, n_ff2, n_embd);
+
+        ggml_tensor * g1    = ggml_mul_mat(ctx.get(), w_g1, x);
+        ggml_tensor * u1    = ggml_mul_mat(ctx.get(), w_u1, x);
+        ggml_tensor * glu1  = ggml_swiglu_split(ctx.get(), g1, u1);
+        ggml_tensor * mid   = ggml_mul_mat(ctx.get(), w_mid, glu1);
+        ggml_tensor * g2    = ggml_mul_mat(ctx.get(), w_g2, glu1);
+        ggml_tensor * u2    = ggml_mul_mat(ctx.get(), w_u2, glu1);
+        ggml_tensor * glu2  = ggml_swiglu_split(ctx.get(), g2, u2);
+        ggml_tensor * down2 = ggml_mul_mat(ctx.get(), w_down2, glu2);
+        ggml_tensor * out   = ggml_add(ctx.get(), mid, down2);
+
+        ggml_cgraph * gf = ggml_new_graph(ctx.get());
+        ggml_build_forward_expand(gf, out);
+        ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), sycl));
+        if (!buf) {
+            return false;
+        }
+        init_quantized(w_g1, 1400);
+        init_quantized(w_u1, 1401);
+        init_quantized(w_mid, 1402);
+        init_quantized(w_g2, 1403);
+        init_quantized(w_u2, 1404);
+        init_quantized(w_down2, 1405);
+        // Scale inputs so two cascaded SwiGLUs stay well inside block_q8_1's fp16 scale/sum range.
+        auto make_chain_x = [](size_t n, uint32_t seed) {
+            auto v = make_floats(n, seed);
+            for (float & f : v) {
+                f *= 0.02f;
+            }
+            return v;
+        };
+        auto x0 = make_chain_x((size_t) n_embd, 1410);
+        ggml_backend_tensor_set(x, x0.data(), 0, x0.size() * sizeof(float));
+
+        struct ggml_backend_graph_copy copy = ggml_backend_graph_copy(cpu, gf);
+        if (!copy.buffer) {
+            return false;
+        }
+        const int     n_nodes = ggml_graph_n_nodes(copy.graph);
+        ggml_tensor * cpu_out = ggml_graph_node(copy.graph, n_nodes - 1);
+        ggml_tensor * cpu_x   = ggml_graph_node(copy.graph, 0)->src[1];
+
+        bool ok = warm_sycl_weight(sycl, w_u1) && warm_sycl_weight(sycl, w_u2);
+        for (int iter = 0; iter < 4 && ok; ++iter) {
+            if (iter > 0) {
+                auto xv = make_chain_x((size_t) n_embd, 1410u + (uint32_t) iter);
+                ggml_backend_tensor_set(x, xv.data(), 0, xv.size() * sizeof(float));
+                ggml_backend_tensor_set(cpu_x, xv.data(), 0, xv.size() * sizeof(float));
+            }
+            const uint64_t e0 = get_sycl_fusion_fires(sycl, "glu_epi");
+            const uint64_t q0 = get_sycl_fusion_fires(sycl, "q8_emit");
+            const uint64_t h0 = get_sycl_fusion_fires(sycl, "src1_q8_hit");
+            if (ggml_backend_graph_compute(sycl, gf) != GGML_STATUS_SUCCESS ||
+                ggml_backend_graph_compute(cpu, copy.graph) != GGML_STATUS_SUCCESS) {
+                ok = false;
+                break;
+            }
+            if (iter == 0) {
+                const uint64_t de = get_sycl_fusion_fires(sycl, "glu_epi") - e0;
+                const uint64_t dq = get_sycl_fusion_fires(sycl, "q8_emit") - q0;
+                const uint64_t dh = get_sycl_fusion_fires(sycl, "src1_q8_hit") - h0;
+                if (de != 2 || dq != 1 || dh < 3) {
+                    fprintf(stderr, "FAIL glu_epi_ext_chain iter=0: glu_epi=%llu q8_emit=%llu src1_q8_hit=%llu\n",
+                            (unsigned long long) de, (unsigned long long) dq, (unsigned long long) dh);
+                    ok = false;
+                    break;
+                }
+            }
+            ok = check_outputs("glu_epi_ext_chain", iter, out, cpu_out, 5e-3);
+        }
+        ggml_backend_graph_copy_free(copy);
+        if (!ok) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
 int main() {
     set_env_if_unset("GGML_SYCL_ENABLE_GRAPH", "1");
     set_env_if_unset("GGML_SYCL_GRAPH_RECORD_THRESHOLD", "1");
@@ -833,6 +1126,7 @@ int main() {
     ok = test_bf16_eager_replay_bitwise(sycl.get(), cpu.get(), 8, 3, 64, 2, 6, GGML_TYPE_BF16, 0, "bf16_bitwise_batched_bcast") && ok;
     ok = test_bf16_eager_replay_bitwise(sycl.get(), cpu.get(), 256, 6, 2048, 1, 1, GGML_TYPE_F32, 120, "bf16_bitwise_row_limit_wg") && ok;
     ok = test_bf16_eager_replay_bitwise(sycl.get(), cpu.get(), 64, 3, 32, 4, 4, GGML_TYPE_F32, 20, "bf16_bitwise_row_limit_batched") && ok;
+    ok = test_glu_epi_ext_growth_replay(sycl.get(), cpu.get()) && ok;
 
     if (ok) {
         printf("test-sycl-graph: all replay checks passed\n");

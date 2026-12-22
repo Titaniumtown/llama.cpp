@@ -1525,11 +1525,62 @@ test_status_t test_case::eval(ggml_backend_t backend1,
         fused_nodes_to_verify.push_back(out);
     }
 
+    using ggml_sycl_get_fusion_fires_t = uint64_t (*)(const char *);
+    const auto required_fires  = min_fusion_fires(backend1);
+    const auto forbidden_fires = no_fusion_fires(backend1);
+    ggml_sycl_get_fusion_fires_t get_fusion_fires = nullptr;
+    std::vector<uint64_t> fires_before;
+    std::vector<uint64_t> forbidden_before;
+    if (!required_fires.empty() || !forbidden_fires.empty()) {
+        if (auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend1))) {
+            get_fusion_fires = (ggml_sycl_get_fusion_fires_t) ggml_backend_reg_get_proc_address(
+                reg, "ggml_backend_sycl_get_fusion_fires");
+        }
+        if (get_fusion_fires != nullptr) {
+            fires_before.reserve(required_fires.size());
+            for (const auto & rf : required_fires) {
+                fires_before.push_back(get_fusion_fires(rf.first));
+            }
+            forbidden_before.reserve(forbidden_fires.size());
+            for (const char * name : forbidden_fires) {
+                forbidden_before.push_back(get_fusion_fires(name));
+            }
+        }
+    }
+    auto check_fusion_fires = [&]() {
+        if (required_fires.empty() && forbidden_fires.empty()) {
+            return;
+        }
+        if (get_fusion_fires == nullptr) {
+            printf("[%s] ggml_backend_sycl_get_fusion_fires is not exported ", current_op_name.c_str());
+            ud.ok = false;
+            return;
+        }
+        for (size_t fi = 0; fi < required_fires.size(); ++fi) {
+            const uint64_t delta = get_fusion_fires(required_fires[fi].first) - fires_before[fi];
+            if (delta < required_fires[fi].second) {
+                printf("[%s] fusion counter %s delta=%llu < %llu ", current_op_name.c_str(),
+                       required_fires[fi].first, (unsigned long long) delta,
+                       (unsigned long long) required_fires[fi].second);
+                ud.ok = false;
+            }
+        }
+        for (size_t fi = 0; fi < forbidden_fires.size(); ++fi) {
+            const uint64_t delta = get_fusion_fires(forbidden_fires[fi]) - forbidden_before[fi];
+            if (delta != 0) {
+                printf("[%s] fusion counter %s delta=%llu, expected 0 ", current_op_name.c_str(), forbidden_fires[fi],
+                       (unsigned long long) delta);
+                ud.ok = false;
+            }
+        }
+    };
+
     bool cmp_ok = true;
     if (g_test_replay_runs <= 0) {
         cmp_ok = ggml_backend_compare_graph_backend(backend1, backend2, gf, callback, &ud,
                                                     run_whole_graph() ? fused_nodes_to_verify.data() : nullptr,
                                                     fused_nodes_to_verify.size());
+        check_fusion_fires();
 
         for (ggml_tensor * t : unlaunched_nodes(backend1)) {
             const std::vector<float> f = tensor_to_float(t);
@@ -1646,6 +1697,9 @@ test_status_t test_case::eval(ggml_backend_t backend1,
                            ggml_status_to_string(st1), ggml_status_to_string(st2));
                     ud.ok = false;
                     break;
+                }
+                if (rep == 0) {
+                    check_fusion_fires();
                 }
                 // bytes only: a test's err() is written for its output tensor
                 for (const auto & sp : sentinel_pairs) {

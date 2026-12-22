@@ -524,12 +524,13 @@ namespace mx = ggml_sycl_xmx::matrix;
 // log gate <= 0). 0: plain conversion.
 #define GDN_CLAMP_F16 1
 
-// NaN stays NaN
+// Finite overflow saturates to +/-65504 while preserving +/-Inf and NaN under -fp-model=fast.
 static inline sycl::half gdn_f16(float x) {
 #if GDN_CLAMP_F16
-    x = x > 65504.0f ? 65504.0f : x < -65504.0f ? -65504.0f : x;
-#endif
+    return ggml_sycl_f32_to_f16_sat(x);
+#else
     return (sycl::half) x;
+#endif
 }
 
 using gdn_bf16 = sycl::ext::oneapi::bfloat16;
@@ -892,8 +893,11 @@ static ESIMD_INLINE void gdn_pack(uint32_t offset, grouped_gemm_esimd::simd<floa
     using namespace sycl::ext::intel::esimd;
 #if GDN_CLAMP_F16
     if constexpr (std::is_same_v<T, sycl::half>) {
-        values.merge(simd<float, 8 * 16>(65504.0f), values > 65504.0f);
-        values.merge(simd<float, 8 * 16>(-65504.0f), values < -65504.0f);
+        simd<uint32_t, 8 * 16> u     = values.template bit_cast_view<uint32_t>();
+        simd<uint32_t, 8 * 16> abs_u = u & 0x7FFFFFFFu;
+        simd_mask<8 * 16>      ovf   = (abs_u > 0x477FE000u) & (abs_u < 0x7F800000u);
+        u.merge((u & 0x80000000u) | 0x477FE000u, ovf);
+        values = u.template bit_cast_view<float>();
     }
 #endif
     simd<T, 128> packed;
@@ -972,7 +976,7 @@ static void gdn_advance_core(dpct::queue_ptr stream, gdn_chunk_args<T> a, int64_
                         const int64_t t = c * C + row + r;
                         if (t < a.n_tokens) {
                             simd<float, N> y = o.acc[r / 8][0].template select<N, 1>((r % 8) * N);
-                            block_store<float, N>(dst + ((seq * a.n_tokens + t) * a.H + h) * D + col, y * scale);
+                            block_store<float, N>(dst + ((seq * a.n_tokens + t) * a.H + h) * D + col, y * scale, element_aligned_tag{});
                         }
                     }
                 }
@@ -1188,9 +1192,13 @@ static bool gdn_chunked_run(ggml_backend_sycl_context & ctx, const gdn_chunk_in 
                 if (use_core) {
                     // More independent heads allow a thread to process more rows per load of B.
                     const int mr = S_v == 128 ? (sbh >= 32 ? 32 : sbh >= 16 ? 16 : 8) : (sbh >= 48 ? 16 : 8);
-                    if (S_v == 128 && mr == 32) {
-                        gdn_advance_core<S_v, 32, T>(stream, a, n_seqs, s_d, dst_d, state_d, scale);
-                    } else if (mr == 16) {
+                    if constexpr (S_v == 128) {
+                        if (mr == 32) {
+                            gdn_advance_core<S_v, 32, T>(stream, a, n_seqs, s_d, dst_d, state_d, scale);
+                            return;
+                        }
+                    }
+                    if (mr == 16) {
                         gdn_advance_core<S_v, 16, T>(stream, a, n_seqs, s_d, dst_d, state_d, scale);
                     } else {
                         gdn_advance_core<S_v, 8, T>(stream, a, n_seqs, s_d, dst_d, state_d, scale);

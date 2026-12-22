@@ -848,6 +848,13 @@ struct test_unary_mul : public test_case {
 
     bool run_whole_graph() override { return true; }
 
+    std::vector<const char *> no_fusion_fires(ggml_backend_t backend) override {
+        if (tail == "partial_view_matvec" && strncmp(ggml_backend_name(backend), "SYCL", 4) == 0) {
+            return { "q8_emit" };
+        }
+        return {};
+    }
+
     double max_nmse_err() override {
         if (tail == "partial_view_matvec") {
             return 5e-4;

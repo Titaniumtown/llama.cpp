@@ -1303,6 +1303,9 @@ static bool fg_grouped_device_run(ggml_type src0_type, bool reordered, const voi
             const int kq = id[0];
             const int n = id[1];
             const ggml_sycl_grouped_gemm_tile tile = tile_ptr[n / S::BN];
+            if (tile.n0 == tile.n1) {
+                return;
+            }
             const int row = tile.n0 + n % S::BN;
             typename S::tsb vals[V] = {};
             if (row < tile.n1) {

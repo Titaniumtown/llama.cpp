@@ -217,9 +217,15 @@ public:
     // padded length of the longest cell list of the slices; 0 if kv_rows are not used (multiple streams)
     uint32_t get_n_kv_rows(const llama_ubatch & ubatch) const;
 
+    uint32_t get_n_kv_flat(uint32_t n_kv, const slot_info & sinfo) const;
+
     // get views of the current state of the cache
     ggml_tensor * get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
     ggml_tensor * get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
+
+    // flattened [n_embd_head, n_head_kv, n_kv_flat, 1] view spanning streams s0..s1 for global kv_rows indexing
+    ggml_tensor * get_k_flat(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
+    ggml_tensor * get_v_flat(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
 
     ggml_tensor * get_k_scale(int32_t il) const;
     ggml_tensor * get_v_scale(int32_t il) const;
@@ -420,9 +426,10 @@ public:
     // used for errors
     llama_kv_cache_context(llama_memory_status status);
 
-    // used to create a full-cache context
+    // used to create a full-cache context, of at most n_kv_max cells per stream
     llama_kv_cache_context(
-            llama_kv_cache * kv);
+            llama_kv_cache * kv,
+            uint32_t n_kv_max = UINT32_MAX);
 
     // used to create an update context
     llama_kv_cache_context(
@@ -455,6 +462,9 @@ public:
 
     uint32_t get_n_kv() const;
     uint32_t get_n_kv_rows() const;
+    uint32_t get_n_kv_flat() const;
+    uint32_t get_s0() const;
+    uint32_t get_n_stream() const;
 
     ggml_type type_k() const;
     ggml_type type_v() const;
@@ -462,6 +472,8 @@ public:
     // get views of the current state of the cache
     ggml_tensor * get_k(ggml_context * ctx, int32_t il) const;
     ggml_tensor * get_v(ggml_context * ctx, int32_t il) const;
+    ggml_tensor * get_k_flat(ggml_context * ctx, int32_t il) const;
+    ggml_tensor * get_v_flat(ggml_context * ctx, int32_t il) const;
 
     ggml_tensor * get_k_scale(int32_t il) const;
     ggml_tensor * get_v_scale(int32_t il) const;

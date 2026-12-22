@@ -1614,6 +1614,53 @@ ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_k
             ggml_row_size(v->type, kv_size*n_embd_v_gqa)*sinfo.s0);
 }
 
+uint32_t llama_kv_cache::get_n_kv_flat(uint32_t n_kv, const slot_info & sinfo) const {
+    return (sinfo.s1 - sinfo.s0)*get_size() + n_kv;
+}
+
+ggml_tensor * llama_kv_cache::get_k_flat(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const {
+    const int32_t ikv = map_layer_ids.at(il);
+
+    auto * k = layers[ikv].k;
+
+    const uint64_t kv_size      = get_size();
+    const uint64_t n_embd_k_gqa = k->ne[0];
+
+    assert(n_embd_k_gqa == hparams.n_embd_k_gqa(il));
+
+    const uint64_t n_kv_flat = get_n_kv_flat(n_kv, sinfo);
+
+    return ggml_view_4d(ctx, k,
+            hparams.n_embd_head_k(il), hparams.n_head_kv(il), n_kv_flat, 1,
+            ggml_row_size(k->type, hparams.n_embd_head_k(il)),
+            ggml_row_size(k->type, n_embd_k_gqa),
+            ggml_row_size(k->type, n_embd_k_gqa*kv_size),
+            ggml_row_size(k->type, n_embd_k_gqa*kv_size)*sinfo.s0);
+}
+
+ggml_tensor * llama_kv_cache::get_v_flat(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const {
+    const int32_t ikv = map_layer_ids.at(il);
+
+    auto * v = layers[ikv].v;
+
+    const uint64_t kv_size      = get_size();
+    const uint64_t n_embd_v_gqa = v->ne[0];
+
+    // [TAG_V_CACHE_VARIABLE]
+    assert(n_embd_v_gqa >= hparams.n_embd_v_gqa(il));
+    // kv_rows is only used with flash attention, where V is stored untransposed
+    GGML_ASSERT(!v_trans);
+
+    const uint64_t n_kv_flat = get_n_kv_flat(n_kv, sinfo);
+
+    return ggml_view_4d(ctx, v,
+            hparams.n_embd_head_v(il), hparams.n_head_kv(il), n_kv_flat, 1,
+            ggml_row_size(v->type, hparams.n_embd_head_v(il)),
+            ggml_row_size(v->type, n_embd_v_gqa),
+            ggml_row_size(v->type, n_embd_v_gqa*kv_size),
+            ggml_row_size(v->type, n_embd_v_gqa*kv_size)*sinfo.s0);
+}
+
 ggml_tensor * llama_kv_cache::get_k_scale(int32_t il) const {
     if (!ggml_needs_scale(type_k())) {
         return nullptr;
@@ -3301,8 +3348,9 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
 llama_kv_cache_context::llama_kv_cache_context(llama_memory_status status) : status(status) {}
 
 llama_kv_cache_context::llama_kv_cache_context(
-        llama_kv_cache * kv) : status(LLAMA_MEMORY_STATUS_SUCCESS), kv(kv) {
-    n_kv = kv->get_size();
+        llama_kv_cache * kv,
+        uint32_t n_kv_max) : status(LLAMA_MEMORY_STATUS_SUCCESS), kv(kv) {
+    n_kv = std::min(kv->get_size(), n_kv_max);
 
     // worst case for graph reservation, only a unified cache splits into per-sequence lists
     n_kv_rows = kv->get_n_stream() == 1 ? n_kv : 0;
@@ -3383,6 +3431,20 @@ uint32_t llama_kv_cache_context::get_n_kv_rows() const {
     return n_kv_rows;
 }
 
+uint32_t llama_kv_cache_context::get_n_kv_flat() const {
+    return kv->get_n_kv_flat(n_kv, sinfos[i_cur]);
+}
+
+uint32_t llama_kv_cache_context::get_s0() const {
+    return sinfos[i_cur].s0;
+}
+
+uint32_t llama_kv_cache_context::get_n_stream() const {
+    const auto & sinfo = sinfos[i_cur];
+    GGML_ASSERT(sinfo.s1 - sinfo.s0 + 1 == sinfo.n_stream());
+    return sinfo.s1 - sinfo.s0 + 1;
+}
+
 ggml_type llama_kv_cache_context::type_k() const {
     return kv->type_k();
 }
@@ -3397,6 +3459,14 @@ ggml_tensor * llama_kv_cache_context::get_k(ggml_context * ctx, int32_t il) cons
 
 ggml_tensor * llama_kv_cache_context::get_v(ggml_context * ctx, int32_t il) const {
     return kv->get_v(ctx, il, n_kv, sinfos[i_cur]);
+}
+
+ggml_tensor * llama_kv_cache_context::get_k_flat(ggml_context * ctx, int32_t il) const {
+    return kv->get_k_flat(ctx, il, n_kv, sinfos[i_cur]);
+}
+
+ggml_tensor * llama_kv_cache_context::get_v_flat(ggml_context * ctx, int32_t il) const {
+    return kv->get_v_flat(ctx, il, n_kv, sinfos[i_cur]);
 }
 
 ggml_tensor * llama_kv_cache_context::get_k_scale(int32_t il) const {

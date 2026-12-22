@@ -95,6 +95,9 @@ struct llama_memory_context_i {
 
     // get the status of the memory context - used for error handling and checking if any updates would be applied
     virtual llama_memory_status get_status() const = 0;
+
+    // true if the prompt graph of the current ubatch has the topology of llama_memory_i::init_full_small()
+    virtual bool is_small() const { return false; }
 };
 
 using llama_memory_context_ptr = std::unique_ptr<llama_memory_context_i>;
@@ -124,6 +127,10 @@ struct llama_memory_i {
 
     // simulate full cache, used for allocating worst-case compute buffers
     virtual llama_memory_context_ptr init_full() = 0;
+
+    // as init_full(), for the prompt graphs over few cells when they have another topology than those over many
+    // nullptr if init_full() covers all the prompt graphs
+    virtual llama_memory_context_ptr init_full_small() { return nullptr; }
 
     // prepare for any pending memory updates, such as shifts, copies, etc.
     // status == LLAMA_MEMORY_STATUS_NO_UPDATE if there is nothing to update

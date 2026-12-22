@@ -5624,6 +5624,16 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
         }
     } else if (use_mul_mat_q) {
         ggml_sycl_op_mul_mat<quantize_q8_1>(ctx, src0, src1, dst, ggml_sycl_op_mul_mat_q);
+    } else if (ggml_sycl_mul_mat_vec_f32_ok(src0, src1, dst)) {
+        // f32 mat-vec. The generic path below runs these through a GEMM library, which
+        // for a tall-thin f32 src0 costs far more in setup than the weight read itself.
+        // Capped at 8 columns: past that a real blocked GEMM wins again.
+        //
+        // ...except when src0 is short, where the whole product is smaller than the GEMM
+        // library's setup cost. Those get a dedicated kernel and a 256-column cap. The cap
+        // still matters: these same nodes reach ne[1] == 24*n_tokens and 96*n_tokens, so at
+        // prefill ubatch sizes they are real GEMMs and must keep falling through.
+        ggml_sycl_op_mul_mat<no_quantize_q8_1>(ctx, src0, src1, dst, ggml_sycl_op_mul_mat_vec_f32);
     } else {
         ggml_sycl_op_mul_mat<no_quantize_q8_1>(ctx, src0, src1, dst, ggml_sycl_op_mul_mat_sycl);
     }

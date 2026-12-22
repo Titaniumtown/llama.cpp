@@ -1209,6 +1209,34 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     for (int64_t n : {1, 7, 8, 9, 16, 127, 128, 511, 512}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 1, n, 2048, {1, 1}, {1, 1}));
     }
+    // f32 x f32 with narrow src1: row-split mat-vec (8-column chunks), the element kernel for
+    // short rows, and the shapes routed back to the GEMM (K % 4 != 0, misaligned src0, a
+    // large src0 past 8 columns, more than 256 columns)
+    for (int64_t n : {1, 3, 8, 9, 12, 16, 32, 256}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 256, n, 2048, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32,  48, n, 5120, {1, 1}, {1, 1}));
+    }
+    for (int64_t n : {3, 9, 24, 96, 256, 257}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 64, n, 64, {1, 1}, {1, 1}));
+    }
+    for (int64_t n : {6, 48, 128}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 256, n, 256, {1, 1}, {1, 1}));
+    }
+    for (int64_t n : {3, 12}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 4096, n, 2048, {1, 1}, {1, 1}));
+    }
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 1500, 5, 516, {1, 1}, {1, 1}));
+    for (int64_t k : {4, 12, 20, 36, 260, 1028, 2050, 2051}) {
+        for (int64_t n : {1, 5, 13}) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 33, n, k, {1, 1}, {1, 1}));
+        }
+    }
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 48, 3, 512, {3, 2}, {2, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 64, 24, 64, {4, 1}, {2, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 33, 9, 260, {2, 3}, {3, 1}));
+    for (size_t offset_a : {4, 16}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 64, 3, 256, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 65, 0, offset_a));
+    }
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 1, 512, 2048, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F16, 1, 512, 2048, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 1, 509, 2051, {1, 1}, {1, 1}));

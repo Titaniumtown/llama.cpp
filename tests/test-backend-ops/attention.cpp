@@ -2626,17 +2626,34 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     for (ggml_type type_K : { GGML_TYPE_F16, GGML_TYPE_BF16 }) {
         test_cases.emplace_back(new test_lightning_indexer(128, 4, 1000, 33, 2, 1, type_K));
         test_cases.emplace_back(new test_lightning_indexer(128, 4, 4097, 33, 1, 1, type_K));
+        test_cases.emplace_back(new test_lightning_indexer(128, 4, 33, 129, 2, 1, type_K));
     }
 
     // Aligned strided views use the fast kernels; unaligned views use the fallback.
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 65, 1, 2, 1, GGML_TYPE_F32, 16));
     for (ggml_type type_K : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16 }) {
         test_cases.emplace_back(new test_lightning_indexer(128, 4, 65, 33, 2, 1, type_K, 16));
+        test_cases.emplace_back(new test_lightning_indexer(128, 4, 33, 65, 2, 1, type_K, 16));
     }
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 65, 33, 2, 1, GGML_TYPE_F32, 1));
 
+    // qwen4exp shapes: decode (1,3,6), tile-boundary & odd batches (64,65,130,512), 1-2 streams
+    for (int kv : { 33, 4096 }) {
+        for (int bs : { 3, 6, 64, 65, 130 }) {
+            for (int ns : { 1, 2 }) {
+                test_cases.emplace_back(new test_lightning_indexer(128, 4, kv, bs, ns, ns, GGML_TYPE_F32));
+            }
+        }
+    }
+    for (int bs : { 1, 3, 6 }) {
+        for (int ns : { 1, 2 }) {
+            test_cases.emplace_back(new test_lightning_indexer(128, 4, 32768, bs, ns, ns, GGML_TYPE_F32));
+        }
+    }
+    test_cases.emplace_back(new test_lightning_indexer(128, 4, 4096, 512, 2, 2, GGML_TYPE_F32));
     // qwen4exp QSA at 131k cells: 4 heads, F32 keys from GET_ROWS, a 512-token ubatch, a 3-pool tail
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 32771, 512, 1, 1, GGML_TYPE_F32));
+    test_cases.emplace_back(new test_lightning_indexer(128, 4, 32768, 512, 2, 2, GGML_TYPE_F32));
 }
 #ifdef _MSC_VER
 #pragma optimize("", on)
@@ -2648,6 +2665,16 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 1088, 1024, 1, 1, GGML_TYPE_F32));
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 1088, 1024, 1, 1, GGML_TYPE_Q4_0));
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 1088, 1024, 1, 1, GGML_TYPE_F8_E4M3));
+
+    // qwen4exp pooled indexer multi-stream prefill & decode shapes (single-stream prefill/MTP-3 covered below).
+    test_cases.emplace_back(new test_lightning_indexer(128, 4, 32768, 512, 2, 2, GGML_TYPE_F32));
+    for (int bs : { 1, 6 }) {
+        test_cases.emplace_back(new test_lightning_indexer(128, 4, 32768, bs, 1, 1, GGML_TYPE_F32));
+    }
+    for (ggml_type type_K : { GGML_TYPE_F16, GGML_TYPE_BF16 }) {
+        test_cases.emplace_back(new test_lightning_indexer(128, 4, 32768, 512, 1, 1, type_K));
+        test_cases.emplace_back(new test_lightning_indexer(128, 4, 32768, 1, 1, 1, type_K));
+    }
 
     test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {4096, 4096, 5, 1}, false, false, GGML_TYPE_F32, {1, 1}, 1.0f, 0.0f));
     test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {12888, 256, 5, 1}, false, false, GGML_TYPE_F32, {1, 1}, 1.0f, 0.0f));

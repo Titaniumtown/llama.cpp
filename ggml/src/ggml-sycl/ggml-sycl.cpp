@@ -3805,7 +3805,7 @@ static const char * const ggml_sycl_fusion_site_names[GGML_SYCL_FUSE_COUNT] = {
     "conv_replay_fold", "gdn_cache",     "cpy_batch",        "glu",              "glu_epi",
     "mmid_glu",
     "mul_mat_pair",  "mul_mat_dsa",      "ne2_fold",         "f16_mirror",       "elide_f32",
-    "q8_emit",       "src1_f16_hit",     "src1_q8_hit",
+    "q8_emit",       "src1_f16_hit",     "src1_q8_hit",      "dsv4_hc_post_vec4",
 };
 
 // per thread: a graph is dispatched start to end on one thread

@@ -2179,6 +2179,10 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
     const bool    gate_prescaled;
     const ggml_type type;
     const bool    merged;
+    const bool    unaligned; // x and residual start one element into their buffers
+    const int64_t pad;       // elements between rows and tokens
+    ggml_tensor * gate_sig    = nullptr;
+    ggml_tensor * gate_scaled = nullptr;
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -2186,7 +2190,14 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
     }
 
     std::string vars() override {
-        return VARS_TO_STR7(type, n_embd, n_tokens, identity, gated, gate_prescaled, merged);
+        std::string s = VARS_TO_STR7(type, n_embd, n_tokens, identity, gated, gate_prescaled, merged);
+        if (unaligned) {
+            s += "," + VAR_TO_STR(unaligned);
+        }
+        if (pad) {
+            s += "," + VAR_TO_STR(pad);
+        }
+        return s;
     }
 
     // gated: post = 2*sigmoid(post/hc) if gate_prescaled, else post = 2*sigmoid(post) as qwen4exp builds it now, so backends can fuse the chain
@@ -2198,14 +2209,89 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
         return type == GGML_TYPE_BF16 && gated ? 1e-4 : test_case::max_nmse_err();
     }
 
-    test_dsv4_hc_post(int64_t n_embd = 31, int64_t n_tokens = 17, bool identity = false, bool gated = false, bool gate_prescaled = true, ggml_type type = GGML_TYPE_F32, bool merged = false)
-        : n_embd(n_embd), n_tokens(n_tokens), identity(identity), gated(gated), gate_prescaled(gate_prescaled), type(type), merged(merged) {}
+    bool sycl_vec4_expected(ggml_backend_t backend) const {
+        auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        if (!reg || std::strcmp(ggml_backend_reg_name(reg), "SYCL") != 0) {
+            return false;
+        }
+        return type == GGML_TYPE_F32 &&
+               n_embd > 0 && (n_embd & 3) == 0 &&
+               !unaligned && (pad & 3) == 0 &&
+               n_tokens >= 32;
+    }
+
+    std::vector<std::pair<const char *, uint64_t>> min_fusion_fires(ggml_backend_t backend) override {
+        if (sycl_vec4_expected(backend)) {
+            return { { "dsv4_hc_post_vec4", 1 } };
+        }
+        return {};
+    }
+
+    std::vector<const char *> no_fusion_fires(ggml_backend_t backend) override {
+        auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        if (reg && std::strcmp(ggml_backend_reg_name(reg), "SYCL") == 0 && type == GGML_TYPE_F32 &&
+            !sycl_vec4_expected(backend)) {
+            return { "dsv4_hc_post_vec4" };
+        }
+        return {};
+    }
+
+    std::vector<ggml_tensor *> unlaunched_nodes(ggml_backend_t backend) override {
+        auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        if (!reg || std::strcmp(ggml_backend_reg_name(reg), "SYCL") != 0) {
+            return {};
+        }
+        const char * f = std::getenv("GGML_SYCL_ENABLE_FUSION");
+        if (f && std::strcmp(f, "0") == 0) {
+            return {};
+        }
+        if (gated && type == GGML_TYPE_F32 && gate_sig && gate_scaled) {
+            return { gate_sig, gate_scaled };
+        }
+        return {};
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_dsv4_hc::initialize_tensors(ctx);
+        if (gated && type == GGML_TYPE_F32) {
+            for (ggml_tensor * t : { gate_sig, gate_scaled }) {
+                if (t) {
+                    const std::vector<float> data(ggml_nelements(t), unlaunched_value);
+                    ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(float));
+                }
+            }
+        }
+    }
+
+    test_dsv4_hc_post(int64_t n_embd = 31, int64_t n_tokens = 17, bool identity = false, bool gated = false,
+                      bool gate_prescaled = true, ggml_type type = GGML_TYPE_F32, bool merged = false,
+                      bool unaligned = false, int64_t pad = 0)
+        : n_embd(n_embd), n_tokens(n_tokens), identity(identity), gated(gated), gate_prescaled(gate_prescaled),
+          type(type), merged(merged), unaligned(unaligned), pad(pad) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * x = ggml_new_tensor_2d(ctx, type, n_embd, n_tokens);
-        ggml_set_name(x, "x");
+        gate_sig    = nullptr;
+        gate_scaled = nullptr;
 
-        ggml_tensor * residual = ggml_new_tensor_3d(ctx, type, n_embd, hc, n_tokens);
+        const size_t ts = ggml_type_size(type);
+        ggml_tensor * x;
+        ggml_tensor * residual;
+        if (unaligned || pad) {
+            const int64_t offset = unaligned;
+            const int64_t x_row  = n_embd + pad;
+            const int64_t r_row  = n_embd + 2 * pad;
+            const int64_t r_tok  = hc * r_row + pad;
+            ggml_tensor * x_st = ggml_new_tensor_1d(ctx, type, x_row * n_tokens + offset);
+            ggml_set_name(x_st, "x");
+            x = ggml_view_2d(ctx, x_st, n_embd, n_tokens, x_row * ts, offset * ts);
+            ggml_tensor * r_st = ggml_new_tensor_1d(ctx, type, r_tok * n_tokens + offset);
+            ggml_set_name(r_st, "residual");
+            residual = ggml_view_3d(ctx, r_st, n_embd, hc, n_tokens, r_row * ts, r_tok * ts, offset * ts);
+        } else {
+            x = ggml_new_tensor_2d(ctx, type, n_embd, n_tokens);
+            residual = ggml_new_tensor_3d(ctx, type, n_embd, hc, n_tokens);
+        }
+        ggml_set_name(x, "x");
         ggml_set_name(residual, "residual");
 
         ggml_tensor * post;
@@ -2221,7 +2307,11 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
 
         if (gated) {
             ggml_tensor * gate_in = gate_prescaled ? ggml_scale(ctx, post, 1.0f / (float) hc) : post;
-            post = ggml_scale(ctx, ggml_sigmoid(ctx, gate_in), 2.0f);
+            gate_sig    = ggml_sigmoid(ctx, gate_in);
+            ggml_set_name(gate_sig, "gate_sig");
+            gate_scaled = ggml_scale(ctx, gate_sig, 2.0f);
+            ggml_set_name(gate_scaled, "gate_scaled");
+            post = gate_scaled;
         }
 
         ggml_tensor * comb = nullptr;
@@ -4495,7 +4585,23 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, true, true, false, GGML_TYPE_F32,  true));
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, true, true, false, GGML_TYPE_BF16, true));
     for (int64_t n_tokens : {1, 3, 6, 512}) { // Qwen4-35B-A3B decode widths and ubatch
-        test_cases.emplace_back(new test_dsv4_hc_post(2048, n_tokens, true, true, false, GGML_TYPE_F32, true));
+        test_cases.emplace_back(new test_dsv4_hc_post(2048, n_tokens, true,  true,  false, GGML_TYPE_F32, true));
+        test_cases.emplace_back(new test_dsv4_hc_post(2048, n_tokens, false, false, true,  GGML_TYPE_F32, false));
+        test_cases.emplace_back(new test_dsv4_hc_post(2048, n_tokens, false, true,  false, GGML_TYPE_F32, true));
+    }
+    // rows that end inside a sub-group or inside four floats, padded rows, and rows that do not start on 16 bytes
+    for (bool gated : {false, true}) {
+        test_cases.emplace_back(new test_dsv4_hc_post(31,  32, true,  gated, false, GGML_TYPE_F32, true));
+        test_cases.emplace_back(new test_dsv4_hc_post(31,  32, false, gated, false, GGML_TYPE_F32, false));
+        test_cases.emplace_back(new test_dsv4_hc_post(12,  32, true,  gated, false, GGML_TYPE_F32, true));
+        test_cases.emplace_back(new test_dsv4_hc_post(12,  32, false, gated, false, GGML_TYPE_F32, false));
+        test_cases.emplace_back(new test_dsv4_hc_post(100, 32, true,  gated, false, GGML_TYPE_F32, true));
+        test_cases.emplace_back(new test_dsv4_hc_post(100, 32, false, gated, false, GGML_TYPE_F32, false));
+        test_cases.emplace_back(new test_dsv4_hc_post(100, 32, true,  gated, false, GGML_TYPE_F32, true,  false, 4));
+        test_cases.emplace_back(new test_dsv4_hc_post(100, 32, false, gated, false, GGML_TYPE_F32, false, false, 4));
+        test_cases.emplace_back(new test_dsv4_hc_post(100, 32, false, gated, false, GGML_TYPE_F32, false, false, 1));
+        test_cases.emplace_back(new test_dsv4_hc_post(128, 32, true,  gated, false, GGML_TYPE_F32, true,  true));
+        test_cases.emplace_back(new test_dsv4_hc_post(128, 32, false, gated, false, GGML_TYPE_F32, false, true));
     }
 
     // glu ops

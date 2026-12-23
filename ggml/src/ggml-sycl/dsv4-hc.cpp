@@ -1,7 +1,9 @@
+#include "fusion.hpp"
 #include "ggml-impl.h"
 #include "ops.hpp"
 
 #include <cmath>
+#include <cstdint>
 #include <type_traits>
 
 static constexpr int DSV4_HC = 4;
@@ -153,6 +155,9 @@ static void dsv4_hc_comb_f32_sycl(
 // tunable: one work-item per (embedding element, stream, token)
 static constexpr int dsv4_hc_post_block_size = 256;
 
+// the float4 kernel is for prefill; decode stays on the scalar one
+static constexpr int64_t dsv4_hc_post_vec4_min_tokens = 32;
+
 // the SIGMOID kernel's formula, so a fused gate gives the same bits as the unfused chain
 static __dpct_inline__ float dsv4_hc_sigmoid(float x) {
     if (x >= 0.0f) {
@@ -176,6 +181,134 @@ static void dsv4_hc_post_f32_sycl(
         int64_t sd0, int64_t sd1, int64_t sd2,
         float gate_scale, float gate_bias,
         queue_ptr stream) {
+    // one work-item writes all streams of 4 elements, so x and each residual stream are read once
+    const bool vec4_ok =
+        hc == DSV4_HC &&
+        n_embd > 0 &&
+        n_tokens >= dsv4_hc_post_vec4_min_tokens &&
+        sx0 == 1 && sr0 == 1 && sd0 == 1 &&
+        (n_embd & 3) == 0 &&
+        (sx1 & 3) == 0 &&
+        (sr1 & 3) == 0 && (sr2 & 3) == 0 &&
+        (sd1 & 3) == 0 && (sd2 & 3) == 0 &&
+        (reinterpret_cast<uintptr_t>(x) & 15) == 0 &&
+        (reinterpret_cast<uintptr_t>(residual) & 15) == 0 &&
+        (reinterpret_cast<uintptr_t>(dst) & 15) == 0;
+
+    if (vec4_ok) {
+        const int64_t n4         = n_embd >> 2;
+        const int64_t block_size = n4 >= 256 ? 256 : 64;
+        const int64_t num_blocks = (n4 + block_size - 1) / block_size;
+        const int64_t sx1_4      = sx1 >> 2;
+        const int64_t sr1_4      = sr1 >> 2;
+        const int64_t sr2_4      = sr2 >> 2;
+        const int64_t sd1_4      = sd1 >> 2;
+        const int64_t sd2_4      = sd2 >> 2;
+        const sycl::float4 * __restrict__ x4 = reinterpret_cast<const sycl::float4 *>(x);
+        const sycl::float4 * __restrict__ r4 = reinterpret_cast<const sycl::float4 *>(residual);
+        sycl::float4 * __restrict__ d4       = reinterpret_cast<sycl::float4 *>(dst);
+
+        GGML_SYCL_DEBUG("[SYCL][HC_POST] stream-fused vec4 comb=%d gated=%d n_embd=%lld n_tokens=%lld bs=%lld\n",
+                        (int) has_comb, (int) gated, (long long) n_embd, (long long) n_tokens,
+                        (long long) block_size);
+        ggml_sycl_record_fusion_fire(GGML_SYCL_FUSE_DSV4_HC_POST_VEC4);
+
+        stream->parallel_for(
+            sycl::nd_range<2>(sycl::range<2>(n_tokens, num_blocks * block_size),
+                              sycl::range<2>(1, block_size)),
+            [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                const int64_t i4 = item.get_global_id(1);
+                const int64_t it = item.get_global_id(0);
+                const auto sg    = item.get_sub_group();
+                const int  lane  = (int) sg.get_local_linear_id();
+
+                float my_p = 0.0f;
+                if (lane < DSV4_HC) {
+                    my_p = post[lane * sp0 + it * sp1];
+                    if constexpr (gated) {
+                        my_p = gate_scale * dsv4_hc_sigmoid(my_p) + gate_bias;
+                    }
+                }
+                const float p0 = sycl::group_broadcast(sg, my_p, 0);
+                const float p1 = sycl::group_broadcast(sg, my_p, 1);
+                const float p2 = sycl::group_broadcast(sg, my_p, 2);
+                const float p3 = sycl::group_broadcast(sg, my_p, 3);
+
+                if constexpr (has_comb) {
+                    float c0[DSV4_HC], c1[DSV4_HC], c2[DSV4_HC], c3[DSV4_HC];
+                    static_assert(WARP_SIZE >= DSV4_HC * DSV4_HC, "one sub-group lane loads each comb weight");
+                    float my_c = 0.0f;
+                    if (lane < DSV4_HC * DSV4_HC) {
+                        const int idst = lane & 3;
+                        const int isrc = lane >> 2;
+                        my_c = comb[idst * sc0 + isrc * sc1 + it * sc2];
+                    }
+#pragma unroll
+                    for (int isrc = 0; isrc < DSV4_HC; ++isrc) {
+                        c0[isrc] = sycl::group_broadcast(sg, my_c, isrc * 4 + 0);
+                        c1[isrc] = sycl::group_broadcast(sg, my_c, isrc * 4 + 1);
+                        c2[isrc] = sycl::group_broadcast(sg, my_c, isrc * 4 + 2);
+                        c3[isrc] = sycl::group_broadcast(sg, my_c, isrc * 4 + 3);
+                    }
+
+                    if (i4 >= n4) {
+                        return;
+                    }
+
+                    const sycl::float4 xv = x4[it * sx1_4 + i4];
+                    const sycl::float4 * __restrict__ r_tok = r4 + it * sr2_4 + i4;
+                    const sycl::float4 r0 = r_tok[0 * sr1_4];
+                    const sycl::float4 r1 = r_tok[1 * sr1_4];
+                    const sycl::float4 r2 = r_tok[2 * sr1_4];
+                    const sycl::float4 r3 = r_tok[3 * sr1_4];
+
+                    sycl::float4 * __restrict__ d_tok = d4 + it * sd2_4 + i4;
+                    sycl::float4 s0 = xv * p0;
+                    s0 = sycl::fma(r0, sycl::float4(c0[0]), s0);
+                    s0 = sycl::fma(r1, sycl::float4(c0[1]), s0);
+                    s0 = sycl::fma(r2, sycl::float4(c0[2]), s0);
+                    s0 = sycl::fma(r3, sycl::float4(c0[3]), s0);
+                    sycl::float4 s1 = xv * p1;
+                    s1 = sycl::fma(r0, sycl::float4(c1[0]), s1);
+                    s1 = sycl::fma(r1, sycl::float4(c1[1]), s1);
+                    s1 = sycl::fma(r2, sycl::float4(c1[2]), s1);
+                    s1 = sycl::fma(r3, sycl::float4(c1[3]), s1);
+                    sycl::float4 s2 = xv * p2;
+                    s2 = sycl::fma(r0, sycl::float4(c2[0]), s2);
+                    s2 = sycl::fma(r1, sycl::float4(c2[1]), s2);
+                    s2 = sycl::fma(r2, sycl::float4(c2[2]), s2);
+                    s2 = sycl::fma(r3, sycl::float4(c2[3]), s2);
+                    sycl::float4 s3 = xv * p3;
+                    s3 = sycl::fma(r0, sycl::float4(c3[0]), s3);
+                    s3 = sycl::fma(r1, sycl::float4(c3[1]), s3);
+                    s3 = sycl::fma(r2, sycl::float4(c3[2]), s3);
+                    s3 = sycl::fma(r3, sycl::float4(c3[3]), s3);
+                    d_tok[0 * sd1_4] = s0;
+                    d_tok[1 * sd1_4] = s1;
+                    d_tok[2 * sd1_4] = s2;
+                    d_tok[3 * sd1_4] = s3;
+                } else {
+                    if (i4 >= n4) {
+                        return;
+                    }
+
+                    const sycl::float4 xv = x4[it * sx1_4 + i4];
+                    const sycl::float4 * __restrict__ r_tok = r4 + it * sr2_4 + i4;
+                    const sycl::float4 r0 = r_tok[0 * sr1_4];
+                    const sycl::float4 r1 = r_tok[1 * sr1_4];
+                    const sycl::float4 r2 = r_tok[2 * sr1_4];
+                    const sycl::float4 r3 = r_tok[3 * sr1_4];
+
+                    sycl::float4 * __restrict__ d_tok = d4 + it * sd2_4 + i4;
+                    d_tok[0 * sd1_4] = sycl::fma(xv, sycl::float4(p0), r0);
+                    d_tok[1 * sd1_4] = sycl::fma(xv, sycl::float4(p1), r1);
+                    d_tok[2 * sd1_4] = sycl::fma(xv, sycl::float4(p2), r2);
+                    d_tok[3 * sd1_4] = sycl::fma(xv, sycl::float4(p3), r3);
+                }
+            });
+        return;
+    }
+
     // token and stream are grid dimensions, as in the pre kernel
     const int64_t block_size = dsv4_hc_post_block_size;
     const int64_t num_blocks = (n_embd + block_size - 1) / block_size;

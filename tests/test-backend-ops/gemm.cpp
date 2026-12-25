@@ -950,6 +950,11 @@ static const ggml_type other_types[] = {
 #endif
 
 void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
+    // SYCL: 32*m is not a multiple of 256 and the dequantized src0 ends at the end of a new 2 MiB scratch pool, a write past it can fault
+    // keep these first: a larger pool hides the fault
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 12773, 9, 32, {2, 1}, {1, 1}, {0, 2, 1, 3}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP4,  GGML_TYPE_F32, 12931, 9, 32, {2, 1}, {1, 1}, {0, 2, 1, 3}));
+
     // tiny inner dimension, e.g. NemoChonk hyper-connection read [3,1], mix [3,3], write [1,3]
     for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16}) {
         for (int64_t k : {1, 2, 3, 5, 8}) {

@@ -4227,6 +4227,9 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
         test_cases.emplace_back(new test_repeat_back(GGML_TYPE_F32, {8, 6, 4, 2}, {1, 1, 2, 1}, view));
         test_cases.emplace_back(new test_repeat_back(GGML_TYPE_F32, {8, 6, 4, 2}, {1, 1, 1, 2}, view));
     }
+    // sizes where 41 * (1.0f / 41) < 1.0f
+    test_cases.emplace_back(new test_repeat_back(GGML_TYPE_F32, {41, 4, 3, 2}, {2, 1, 1, 1}));
+    test_cases.emplace_back(new test_repeat_back(GGML_TYPE_F32, {1, 41, 2, 1}, {1, 2, 1, 1}));
 
     test_cases.emplace_back(new test_dup(GGML_TYPE_F32));
     test_cases.emplace_back(new test_dup(GGML_TYPE_F16));
@@ -5048,6 +5051,9 @@ void add_perf_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
 
     test_cases.emplace_back(new test_roll(4, 0, 0, 0, false, {42, 512, 1, 1}));
     test_cases.emplace_back(new test_roll(4, 0, 0, 0, false, {380, 512, 1, 1}));
+
+    test_cases.emplace_back(new test_repeat_back(GGML_TYPE_F32, {4096, 4096, 1, 1}, {1, 1, 1, 1}));
+    test_cases.emplace_back(new test_repeat_back(GGML_TYPE_F32, {1024, 1024, 4, 1}, {4, 4, 1, 1}));
 
     // embedding lookups: one token (decode) and one batch of 2048 tokens (prefill)
     for (int r : {16, 32768}) {

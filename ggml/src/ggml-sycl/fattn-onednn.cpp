@@ -315,8 +315,8 @@ void ggml_sycl_flash_attn_ext_onednn(ggml_backend_sycl_context & ctx, ggml_tenso
         V_ptr = stage_v((size_t) Hkv * seq * d);
         cont_to_f16_sycl<sycl::half>((const char *) K->data, K_ptr, d, seq, Hkv, mb, K->nb[1], K->nb[2], K->nb[3], stream);
         cont_to_f16_sycl<sycl::half>((const char *) V->data, V_ptr, d, seq, Hkv, mb, V->nb[1], V->nb[2], V->nb[3], stream);
-    } else if (ggml_is_quantized(K->type)) {
-        // Quantized K/V: dequant to dense F16 using pool, same lifetime as F16 path.
+    } else if (ggml_is_quantized(K->type) || ggml_is_quantized(V->type)) {
+        // Quantized K and/or V: convert each by its own type to dense F16 using pool, same lifetime as F16 path.
         K_ptr = stage_k((size_t) ggml_nelements(K));
         {
             const char * K_data = (const char *)K->data;

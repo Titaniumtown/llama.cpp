@@ -35,6 +35,16 @@ public:
         else static_assert(0);
     }
 
+    // oneDNN's f16 and bf16 GEMM is wrong when a or b does not start on a 4-byte boundary, read such an operand from a copy
+    static const void * align_operand(const void * p, dt t, dnnl_dim_t n_elements, ggml_sycl_pool_alloc<uint16_t> & copy, const queue_ptr & q) {
+        if ((t != dt::f16 && t != dt::bf16) || (uintptr_t) p % 4 == 0) {
+            return p;
+        }
+        copy.alloc((size_t) n_elements);
+        q->memcpy(copy.get(), p, (size_t) n_elements * sizeof(uint16_t));
+        return copy.get();
+    }
+
     static void gemm(ggml_backend_sycl_context & ctx, dnnl_dim_t m, dnnl_dim_t n, dnnl_dim_t k,
         const void * a, dt at, dnnl_dim_t stra0, dnnl_dim_t stra1, dnnl_dim_t stra2,
         const void * b, dt bt, dnnl_dim_t strb0, dnnl_dim_t strb1, dnnl_dim_t strb2,
@@ -44,6 +54,11 @@ public:
         auto & dnnl_ctx = ctx.dnnl();
         auto stream = dnnl_ctx.stream_dnnl(q);
         auto eng = dnnl_ctx.engine_dnnl(q);
+
+        ggml_sycl_pool_alloc<uint16_t> a_copy(ctx.pool());
+        ggml_sycl_pool_alloc<uint16_t> b_copy(ctx.pool());
+        a = align_operand(a, at, (batches_a - 1) * stra2 + (m - 1) * stra1 + (k - 1) * stra0 + 1, a_copy, q);
+        b = align_operand(b, bt, (batches_b - 1) * strb2 + (n - 1) * strb1 + (k - 1) * strb0 + 1, b_copy, q);
 
         const dnnl_dim_t eff_ldc = ldc > 0 ? ldc : m;
         static const int cache_enabled = ggml_sycl_get_env("GGML_SYCL_DNNL_MATMUL_CACHE", 1);

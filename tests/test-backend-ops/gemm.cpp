@@ -2223,6 +2223,13 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     for (size_t offset_a : {1, 2, 4, 16}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F8_E4M3, GGML_TYPE_F32, 16, 16, 64, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 17, 0, offset_a));
     }
+    // a that starts 2 bytes after a 4-byte boundary
+    for (ggml_type type_a : {GGML_TYPE_F16, GGML_TYPE_BF16}) {
+        for (size_t offset_a : {2, 4, 6}) {
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 1, 37, 16, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 2, 0, offset_a));
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 16, 37, 64, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 17, 0, offset_a));
+        }
+    }
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F8_E4M3, GGML_TYPE_F32, 16, 16, 64, {2, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 17, 4));
     // scaled weights sliced out of a larger tensor
     for (ggml_type type : {GGML_TYPE_F8_E4M3, GGML_TYPE_NVFP4}) {

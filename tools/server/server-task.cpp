@@ -1951,6 +1951,23 @@ json server_task_result_slot_erase::to_json() {
 }
 
 //
+// server_task_result_slot_resize
+//
+json server_task_result_slot_resize::to_json() {
+    return json {
+        { "success",      true },
+        { "status",       status },
+        { "slots",        slots },
+        { "max_slots",    max_slots },
+        { "target_slots", target_slots },
+        { "n_ctx",        n_ctx },
+        { "n_ctx_slot",   n_ctx_slot },
+        { "resized",      resized },
+        { "t_ms",         t_ms },
+    };
+}
+
+//
 // server_task_result_get_lora
 //
 

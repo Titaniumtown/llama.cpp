@@ -1091,6 +1091,13 @@ struct common_init_result {
     llama_model * model();
     llama_context * context();
 
+    // Free only the llama_context and its per-sequence samplers, keeping model weights, LoRAs, and threadpools resident.
+    void reset_context();
+
+    // Create a fresh llama_context from the already-loaded model using updated params (e.g. n_parallel / n_ctx).
+    // Caller should call reset_context() first so peak memory does not double.
+    bool init_context(common_params & params);
+
     common_sampler * sampler(llama_seq_id seq_id);
     void reset_samplers();
 
@@ -1140,6 +1147,7 @@ struct common_threadpools {
     common_threadpools & operator=(const common_threadpools &) = delete;
 
     void init(llama_context * ctx, const common_params & params);
+    void attach(llama_context * ctx, const common_params & params);
 
 private:
     ggml_threadpool * threadpool       = nullptr;

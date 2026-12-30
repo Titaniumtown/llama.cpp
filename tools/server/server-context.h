@@ -95,6 +95,11 @@ struct server_context {
     // not thread-safe, should only be used from the main thread
     server_context_meta get_meta() const;
 
+    // live slot counts and per-slot context size (thread-safe atomics)
+    int32_t get_n_slots() const;
+    int32_t get_n_slots_max() const;
+    int32_t get_n_ctx_slot() const;
+
     // note: must be set before load_model() is called
     void set_state_callback(server_state_callback_t callback);
 
@@ -123,6 +128,7 @@ struct server_routes {
     server_http_context::handler_t get_metrics;
     server_http_context::handler_t get_slots;
     server_http_context::handler_t post_slots;
+    server_http_context::handler_t post_slots_resize;
     server_http_context::handler_t post_agent_plan;
     server_http_context::handler_t get_agent_cache;
     server_http_context::handler_t get_props;

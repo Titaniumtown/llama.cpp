@@ -505,6 +505,7 @@ struct server_slot_info {
     bool audio_wait = false;
     uint64_t preempt_epoch = 0; // number of released requests when it was paused
     int32_t n_preempt_tokens = 0; // tokens that a paused request has to recompute
+    bool is_draining = false; // slot is being ducked by a pending resize and takes no new tasks
 };
 
 struct server_slot_plan {

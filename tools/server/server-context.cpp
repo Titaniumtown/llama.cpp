@@ -10,6 +10,7 @@
 #include "server-queue.h"
 #include "server-realtime.h"
 #include "server-schema.h"
+#include "server-slot-resize.h"
 #include "server-slot-sched.h"
 #include "server-step-sched-budget.h"
 #include "server-step-sched-inject.h"
@@ -2190,6 +2191,22 @@ public:
         metrics.reset_bucket();
     }
 
+    int32_t get_n_slots() const {
+        return n_slots_active.load(std::memory_order_acquire);
+    }
+
+    int32_t get_n_slots_max() const {
+        return n_slots_max.load(std::memory_order_acquire);
+    }
+
+    int32_t get_n_ctx_slot() const {
+        return n_ctx_slot_active.load(std::memory_order_acquire);
+    }
+
+    bool is_slots_resizing() const {
+        return slots_resizing_flag.load(std::memory_order_acquire);
+    }
+
 private:
     // note: accessing these fields outside of this class is not thread-safe
     // use server_context methods instead
@@ -2275,6 +2292,22 @@ private:
 
     int64_t t_last_load_progress_ms = 0;
 
+    // dynamic slot resizing ("ducking" and restoring slots without unloading model weights)
+    server_slot_resize_config resize_cfg;
+    server_slot_resize_state  resize_state;
+    std::atomic<int32_t> n_slots_active      { 0 };
+    std::atomic<int32_t> n_slots_max         { 0 };
+    std::atomic<int32_t> n_ctx_slot_active   { 0 };
+    std::atomic<bool>    slots_resizing_flag { false };
+
+    void sync_resize_atomics() {
+        slots_resizing_flag.store(resize_state.active, std::memory_order_release);
+    }
+
+    bool is_slot_draining(int id_slot) const {
+        return server_slot_resize_is_draining(resize_state.active, resize_state.target_slots, id_slot);
+    }
+
     // keeps the prompts for the next start, the idle slots included
     void flush_prompt_cache() {
         if (!prompt_cache || !prompt_cache->disk) {
@@ -2291,6 +2324,12 @@ private:
     }
 
     void destroy() {
+        for (const auto & w : resize_state.waiters) {
+            send_error(w.task_id, "server is shutting down or entering sleep", ERROR_TYPE_UNAVAILABLE);
+        }
+        resize_state.clear();
+        sync_resize_atomics();
+
         flush_prompt_cache();
 
         spec.reset();
@@ -2741,6 +2780,20 @@ private:
             }
         }
 
+        if (!is_resume) {
+            resize_cfg.n_slots_max         = params_base.n_parallel;
+            resize_cfg.n_ctx_base          = n_ctx;
+            resize_cfg.n_ctx_slot_base     = llama_n_ctx_seq(ctx_tgt);
+            resize_cfg.kv_unified_per_slot = params_base.kv_unified_per_slot;
+            resize_cfg.n_ctx_train         = llama_model_n_ctx_train(model_tgt);
+            resize_cfg.kv_unified          = params_base.kv_unified;
+            resize_cfg.is_enc_dec          = is_enc_dec;
+            resize_cfg.backend_sampling    = params_base.sampling.backend_sampling;
+        }
+        n_slots_active.store(params_base.n_parallel, std::memory_order_release);
+        n_slots_max.store(resize_cfg.n_slots_max, std::memory_order_release);
+        n_ctx_slot_active.store(n_ctx_slot(), std::memory_order_release);
+
         for (int i = 0; i < params_base.n_parallel; i++) {
             server_slot & slot = slots[i];
 
@@ -3096,6 +3149,7 @@ private:
             info.audio_wait = slot.audio_wait;
             info.preempt_epoch = slot.preempt_epoch;
             info.n_preempt_tokens = (int32_t) slot.preempt_tokens.size();
+            info.is_draining = is_slot_draining(slot.id);
 
             res.push_back(info);
         }
@@ -3128,6 +3182,7 @@ private:
         for (size_t i = 0; i < infos.size(); i++) {
             const server_slot & other = slots[i];
             infos[i].can_donate = other.is_processing()
+                && !is_slot_draining(other.id)
                 && other.task->type == task.type
                 && can_share_task(*other.task)
                 && are_lora_equal(other.lora, task_loras);
@@ -3230,7 +3285,7 @@ private:
         float f_sim_best = 0.0f;
 
         for (const server_slot & slot : slots) {
-            if (slot.is_processing() || slot.prompt.tokens.empty()) {
+            if (slot.is_processing() || is_slot_draining(slot.id) || slot.prompt.tokens.empty()) {
                 continue;
             }
 
@@ -4546,6 +4601,17 @@ private:
                         break;
                     }
 
+                    const bool task_migratable =
+                        (task.type == SERVER_TASK_TYPE_COMPLETION || task.type == SERVER_TASK_TYPE_INFILL) &&
+                        !task.is_parent() && !task.is_child() &&
+                        !task.params.sampling.backend_sampling;
+                    if (server_slot_resize_blocks_admission(
+                            resize_cfg, resize_state.active, resize_state.target_slots, (int32_t) slots.size(), task_migratable)) {
+                        SRV_DBG("deferring task while slot resize is pending, id_task = %d\n", id_task);
+                        queue_tasks.defer(std::move(task));
+                        break;
+                    }
+
                     bool read_ready = false;
                     // the disk tier holds only states made without a lora config
                     if (prompt_cache && prompt_cache->disk_enabled() && !task.is_stateless() && task.tokens.size() > 0 && get_task_lora(task).empty()) {
@@ -4668,6 +4734,12 @@ private:
                         prompt_cache->disk_cancel(task.id_target);
                     }
 
+                    if (resize_state.cancel_waiter(task.id_target)) {
+                        sync_resize_atomics();
+                        SRV_INF("cancelled pending slot resize (waiter task %d disconnected)\n", task.id_target);
+                        queue_tasks.pop_deferred_tasks(-1);
+                    }
+
                     // release slot linked with the task id
                     for (auto & slot : slots) {
                         if (slot.task && slot.task->id == task.id_target) {
@@ -4675,6 +4747,8 @@ private:
                             break;
                         }
                     }
+
+                    maybe_execute_slot_resize();
                 } break;
             case SERVER_TASK_TYPE_CONTROL:
                 {
@@ -4788,11 +4862,15 @@ private:
                     int n_idle_slots = 0;
 
                     for (server_slot & slot : slots) {
-                        if (!slot.is_processing()) {
+                        if (!slot.is_processing() && !is_slot_draining(slot.id)) {
                             n_idle_slots++;
                         }
 
-                        slots_data.push_back(slot.to_json(slots_debug == 0));
+                        json sj = slot.to_json(slots_debug == 0);
+                        if (is_slot_draining(slot.id)) {
+                            sj["is_draining"] = true;
+                        }
+                        slots_data.push_back(std::move(sj));
                     }
                     SRV_DBG("n_idle_slots = %d\n", n_idle_slots);
 
@@ -4954,7 +5032,7 @@ private:
                         send_error(task, "Invalid slot ID", ERROR_TYPE_INVALID_REQUEST);
                         break;
                     }
-                    if (slot->is_processing()) {
+                    if (slot->is_processing() || is_slot_draining(id_slot)) {
                         // if requested slot is unavailable, we defer this task for processing later
                         SRV_DBG("requested slot is unavailable, defer task, id_task = %d\n", task.id);
                         queue_tasks.defer(std::move(task));
@@ -5023,7 +5101,7 @@ private:
                         send_error(task, "Invalid slot ID", ERROR_TYPE_INVALID_REQUEST);
                         break;
                     }
-                    if (slot->is_processing()) {
+                    if (slot->is_processing() || is_slot_draining(id_slot)) {
                         // if requested slot is unavailable, we defer this task for processing later
                         SRV_DBG("requested slot is unavailable, defer task, id_task = %d\n", task.id);
                         queue_tasks.defer(std::move(task));
@@ -5040,6 +5118,61 @@ private:
                     res->id_slot  = id_slot;
                     res->n_erased = n_erased;
                     queue_results.send(std::move(res));
+                } break;
+            case SERVER_TASK_TYPE_SLOT_RESIZE:
+                {
+                    const int32_t requested = task.slot_resize.n_slots;
+                    if (!server_slot_resize_valid_target(resize_cfg, requested)) {
+                        send_error(task,
+                            string_format("n_slots must be between 1 and %d%s",
+                                resize_cfg.n_slots_max,
+                                resize_cfg.is_enc_dec ? " (encoder-decoder models support only 1 slot)" : ""),
+                            ERROR_TYPE_INVALID_REQUEST);
+                        break;
+                    }
+
+                    const int64_t deadline_ms = task.slot_resize.drain_timeout_ms > 0
+                        ? (ggml_time_ms() + task.slot_resize.drain_timeout_ms)
+                        : 0;
+                    const auto sub = resize_state.submit(
+                        (int32_t) slots.size(), requested, task.id, task.slot_resize.wait, deadline_ms);
+                    sync_resize_atomics();
+
+                    for (const int id_old : sub.superseded_waiters) {
+                        send_error(id_old, "slot resize superseded by a newer request", ERROR_TYPE_UNAVAILABLE);
+                    }
+
+                    if (sub.kind == SERVER_SLOT_RESIZE_NOOP || sub.kind == SERVER_SLOT_RESIZE_CANCELLED_DRAIN) {
+                        if (sub.kind == SERVER_SLOT_RESIZE_CANCELLED_DRAIN) {
+                            SRV_INF("cancelled pending slot resize; staying at %zu slot(s)\n", slots.size());
+                            queue_tasks.pop_deferred_tasks(-1);
+                        }
+                        send_slot_resize_result(task.id, "ready", (int32_t) slots.size(), false, 0.0);
+                        break;
+                    }
+
+                    if (sub.kind == SERVER_SLOT_RESIZE_ASYNC_STARTED) {
+                        const int32_t prev_slots = (int32_t) slots.size();
+                        const int64_t t_async_start = ggml_time_us();
+                        maybe_execute_slot_resize();
+                        if (!resize_state.active && (int32_t) slots.size() != requested) {
+                            send_error(task.id,
+                                string_format("failed to resize slots from %d to %d", prev_slots, requested),
+                                ERROR_TYPE_UNAVAILABLE);
+                            break;
+                        }
+                        const bool done_now = !resize_state.active && (int32_t) slots.size() == requested;
+                        send_slot_resize_result(
+                            task.id,
+                            done_now ? "ready" : "draining",
+                            resize_state.active ? resize_state.target_slots : (int32_t) slots.size(),
+                            done_now && prev_slots != (int32_t) slots.size(),
+                            done_now ? (ggml_time_us() - t_async_start) / 1000.0 : 0.0);
+                        break;
+                    }
+
+                    // SERVER_SLOT_RESIZE_WAIT: try immediately; otherwise update_slots() completes it once drained
+                    maybe_execute_slot_resize();
                 } break;
             case SERVER_TASK_TYPE_GET_LORA:
                 {
@@ -5219,7 +5352,420 @@ private:
         return false;
     }
 
+    void send_slot_resize_result(int task_id, const std::string & status, int32_t target_slots, bool resized, double t_ms) {
+        auto res = std::make_unique<server_task_result_slot_resize>();
+        res->id           = task_id;
+        res->status       = status;
+        res->slots        = (int32_t) slots.size();
+        res->max_slots    = resize_cfg.n_slots_max;
+        res->target_slots = target_slots;
+        res->n_ctx        = n_ctx;
+        res->n_ctx_slot   = n_ctx_slot();
+        res->resized      = resized;
+        res->t_ms         = t_ms;
+        queue_results.send(std::move(res));
+    }
+
+    bool slot_can_migrate(const server_slot & slot) const {
+        if (!slot.is_processing()) {
+            return true;
+        }
+        if (!slot.task) {
+            return false;
+        }
+        if (slot.task->type != SERVER_TASK_TYPE_COMPLETION && slot.task->type != SERVER_TASK_TYPE_INFILL) {
+            return false;
+        }
+        if (slot.task->is_parent() || slot.task->is_child()) {
+            return false;
+        }
+        if (slot.task->params.sampling.backend_sampling) {
+            return false;
+        }
+        if (slot.state != SLOT_STATE_STARTED &&
+            slot.state != SLOT_STATE_PROCESSING_PROMPT &&
+            slot.state != SLOT_STATE_GENERATING &&
+            slot.state != SLOT_STATE_PREEMPTED) {
+            return false;
+        }
+        if (slot.spec_is_replay || !slot.spec_draft.empty() || !slot.spec_i_batch.empty() ||
+            slot.shares_cells || slot.rt || slot.audio_stream) {
+            return false;
+        }
+        if (slot.prompt.tokens.n_media() > 0 && slot.state == SLOT_STATE_PROCESSING_PROMPT && slot.mbatch.batch) {
+            return false;
+        }
+        return true;
+    }
+
+    void recompute_prompt_sharing() {
+        const auto is_exact = [](common_context_seq_rm_type type) {
+            return type != COMMON_CONTEXT_SEQ_RM_TYPE_PART;
+        };
+        share_prompt_exact = is_exact(ctx_tgt_seq_rm_type) || (ctx_dft && is_exact(ctx_dft_seq_rm_type));
+
+        const auto is_supported = [](common_context_seq_rm_type type) {
+            return type == COMMON_CONTEXT_SEQ_RM_TYPE_PART || type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+        };
+
+        const char * reason = nullptr;
+        if (params_base.n_parallel < 2) {
+            reason = "single slot";
+        } else if (!params_base.kv_unified) {
+            reason = "it needs --kv-unified";
+        } else if (params_base.ctx_shift) {
+            reason = "not compatible with --context-shift";
+        } else if (params_base.n_cache_reuse > 0) {
+            reason = "not compatible with --cache-reuse";
+        } else if (n_swa > 0) {
+            reason = "not supported with a sliding window, it needs --swa-full";
+        } else if (!is_supported(ctx_tgt_seq_rm_type)) {
+            reason = "not supported by the memory of this model";
+        } else if (ctx_dft && !is_supported(ctx_dft_seq_rm_type)) {
+            reason = "not supported by the memory of the draft model";
+        } else if (!llama_uses_kv_rows(ctx_tgt)) {
+            reason = "the model does not use KV rows";
+        } else if (ctx_dft && !llama_uses_kv_rows(ctx_dft)) {
+            reason = "the draft model does not use KV rows";
+        }
+
+        can_share_prompt = reason == nullptr;
+        slot_sched.donor_exact = share_prompt_exact;
+    }
+
+    bool recreate_contexts(int32_t new_slots, int32_t new_n_ctx, bool had_spec) {
+        // destroy draft/speculative contexts before target context (ctx_dft references ctx_tgt)
+        spec.reset();
+        if (spec_init) {
+            spec_init->reset_context();
+            ctx_dft = nullptr;
+        }
+        llama_init->reset_context();
+        ctx_tgt = nullptr;
+
+        common_params p = params_base;
+        p.n_parallel = new_slots;
+        p.n_ctx      = new_n_ctx;
+        const auto output_limits = server_output_limits(p);
+        p.n_outputs_max         = output_limits.total;
+        p.n_outputs_max_per_seq = output_limits.per_seq;
+
+        if (!llama_init->init_context(p)) {
+            return false;
+        }
+        ctx_tgt = llama_init->context();
+
+        if (spec_init) {
+            common_params p_dft = common_base_params_to_speculative(p);
+            if (!spec_init->init_context(p_dft, model_tgt, ctx_tgt)) {
+                llama_init->reset_context();
+                ctx_tgt = nullptr;
+                return false;
+            }
+            ctx_dft = spec_init->context();
+            p.speculative.draft.ctx_tgt = ctx_tgt;
+            p.speculative.draft.ctx_dft = ctx_dft;
+        }
+
+        ctx_tgt_seq_rm_type = common_context_can_seq_rm(ctx_tgt);
+        ctx_dft_seq_rm_type = ctx_dft ? common_context_can_seq_rm(ctx_dft) : COMMON_CONTEXT_SEQ_RM_TYPE_NO;
+
+        if (had_spec && ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
+            try {
+                spec.reset(common_speculative_init(p.speculative, new_slots));
+            } catch (const std::exception & e) {
+                SRV_ERR("failed to re-initialize speculative decoding context: %s\n", e.what());
+                if (spec_init) {
+                    spec_init->reset_context();
+                    ctx_dft = nullptr;
+                }
+                llama_init->reset_context();
+                ctx_tgt = nullptr;
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    struct slot_resize_snapshot {
+        bool                 has_state = false;
+        std::vector<uint8_t> tgt_data;
+        std::vector<uint8_t> dft_data;
+        std::vector<uint8_t> spec_data;
+    };
+
+    void rebind_slots_and_restore(const std::vector<slot_resize_snapshot> & saved, int32_t target_slots) {
+        const int32_t old_slots = (int32_t) slots.size();
+
+        params_base.n_parallel = target_slots;
+        params_base.n_ctx      = llama_n_ctx(ctx_tgt);
+        n_ctx                  = llama_n_ctx(ctx_tgt);
+        const auto output_limits = server_output_limits(params_base);
+        params_base.n_outputs_max         = output_limits.total;
+        params_base.n_outputs_max_per_seq = output_limits.per_seq;
+        params_base.speculative.draft.ctx_tgt = ctx_tgt;
+        params_base.speculative.draft.ctx_dft = ctx_dft;
+
+        decision.n_spans_max = llama_n_spans_max(ctx_tgt);
+        recompute_prompt_sharing();
+
+        {
+            const int32_t n_batch = llama_n_batch(ctx_tgt);
+            const int32_t n_embd  = llama_model_n_embd_inp(model_tgt);
+            batch.init(ctx_tgt, std::max(n_batch, target_slots), n_embd);
+        }
+
+        if (target_slots != old_slots) {
+            slots.resize(target_slots);
+        }
+
+        const int32_t slot_ctx = n_ctx_slot();
+        for (int i = 0; i < target_slots; i++) {
+            server_slot & slot = slots[i];
+            slot.id           = i;
+            slot.ctx_tgt      = ctx_tgt;
+            slot.ctx_dft      = ctx_dft;
+            slot.mem.init(ctx_tgt, ctx_dft);
+            slot.spec         = spec.get();
+            slot.n_ctx        = slot_ctx;
+            slot.shares_cells = false;
+            if (has_cap_tts()) {
+                slot.tts.ctx.init(ctx_tgt, mctx);
+            }
+            // Newly grown slots must have ctx_tgt bound before reset() calls llama_set_sampler
+            if (i >= old_slots) {
+                slot.mctx                   = mctx;
+                slot.prompt.tokens.has_mtmd = mctx != nullptr;
+                slot.callback_on_release = [this](int id_slot) {
+                    n_slot_release++;
+                    queue_tasks.pop_deferred_tasks(id_slot);
+                };
+                slot.callback_on_reset = [this](const server_slot & s) {
+                    if (s.stats.n_gen > 0) {
+                        metrics_on_prediction(s);
+                    }
+                };
+                slot.reset();
+            }
+        }
+
+        for (int i = 0; i < target_slots; i++) {
+            server_slot & slot = slots[i];
+            const bool has_snap = i < (int) saved.size() && saved[i].has_state;
+            if (!has_snap) {
+                // Fresh context has empty KV for every slot not explicitly restored
+                slot.prompt_clear();
+                continue;
+            }
+            const auto & snap = saved[i];
+
+            const bool fits_ctx = slot.prompt.n_tokens() < slot.n_ctx;
+            const size_t n_set = fits_ctx
+                ? llama_state_seq_set_data_ext(
+                    ctx_tgt, snap.tgt_data.data(), snap.tgt_data.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_NONE)
+                : 0;
+            if (fits_ctx && n_set == snap.tgt_data.size()) {
+                if (ctx_dft != nullptr && !snap.dft_data.empty()) {
+                    const size_t n_dft_set = llama_state_seq_set_data_ext(
+                        ctx_dft, snap.dft_data.data(), snap.dft_data.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
+                    if (n_dft_set != snap.dft_data.size()) {
+                        llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
+                        SLT_WRN(slot, "%s", "failed to restore draft state after slot resize - cleared\n");
+                    }
+                }
+                if (spec) {
+                    if (!snap.spec_data.empty()) {
+                        common_speculative_set_state(spec.get(), slot.id, snap.spec_data);
+                    } else if (slot.state == SLOT_STATE_GENERATING && slot.can_speculate()) {
+                        common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
+                    }
+                }
+            } else {
+                SLT_WRN(slot, "failed to restore KV state after slot resize (restored %zu / %zu bytes)\n",
+                        n_set, snap.tgt_data.size());
+                if (!slot.is_processing() || slot.state == SLOT_STATE_STARTED) {
+                    slot.prompt_clear();
+                } else if (slot.state == SLOT_STATE_PREEMPTED) {
+                    slot.prompt_clear();
+                    slot.preempt_epoch = n_slot_release;
+                } else if (slot.prompt.tokens.n_media() == 0 && fits_ctx) {
+                    slot.mem.seq_rm(slot.id, -1, -1);
+                    slot.preempt_tokens      = slot.prompt.tokens.get_text_tokens();
+                    slot.preempt_checkpoints = std::move(slot.prompt.checkpoints);
+                    slot.preempt_state       = slot.state;
+                    slot.prompt.clear();
+                    slot.state               = SLOT_STATE_PREEMPTED;
+                    slot.preempt_epoch       = n_slot_release;
+                } else {
+                    slot.prompt_clear();
+                    send_error(slot, "slot resize could not restore slot state", ERROR_TYPE_SERVER);
+                    slot.release();
+                }
+            }
+        }
+
+        n_slots_active.store(target_slots, std::memory_order_release);
+        n_ctx_slot_active.store(slot_ctx, std::memory_order_release);
+    }
+
+    void maybe_execute_slot_resize() {
+        if (!resize_state.active) {
+            return;
+        }
+
+        bool aborted = false;
+        const auto expired = resize_state.expire_waiters(ggml_time_ms(), aborted);
+        for (const int id_exp : expired) {
+            send_error(id_exp, "timed out waiting for slots to drain", ERROR_TYPE_UNAVAILABLE);
+        }
+        if (aborted) {
+            sync_resize_atomics();
+            SRV_WRN("%s", "pending slot resize timed out; restored normal slot admission\n");
+            queue_tasks.pop_deferred_tasks(-1);
+            return;
+        }
+
+        const int32_t target_slots = resize_state.target_slots;
+        const auto target_ctx = server_slot_resize_target_ctx(resize_cfg, target_slots);
+
+        std::vector<server_slot_resize_slot_state> states;
+        states.reserve(slots.size());
+        for (const auto & slot : slots) {
+            server_slot_resize_slot_state st;
+            st.id              = slot.id;
+            st.is_processing   = slot.is_processing();
+            st.can_migrate     = slot_can_migrate(slot);
+            st.n_prompt_tokens = std::max<int32_t>(slot.prompt.n_tokens(), (int32_t) slot.preempt_tokens.size());
+            st.n_task_tokens   = slot.task ? slot.task->n_tokens() : 0;
+            states.push_back(st);
+        }
+
+        if (!server_slot_resize_can_execute(resize_cfg, target_slots, target_ctx, states)) {
+            return;
+        }
+
+        const int64_t t_start   = ggml_time_us();
+        const int32_t old_slots = (int32_t) slots.size();
+        const int32_t old_n_ctx = n_ctx;
+        const bool    had_spec  = spec != nullptr;
+
+        energy_flush_pending_if_any();
+
+        // Preserve ducked slots' cached prompts into host RAM/disk prompt cache before freeing their KV
+        if (prompt_cache) {
+            for (int i = target_slots; i < old_slots; i++) {
+                GGML_ASSERT(!slots[i].is_processing());
+                if (slots[i].prompt.n_tokens() > 0) {
+                    if (slots[i].prompt_save(*prompt_cache)) {
+                        prompt_cache->update();
+                    }
+                }
+            }
+        }
+
+        // Snapshot surviving slots so active generations resume mid-stream and idle slots keep warm KV
+        const int32_t n_survive = std::min(old_slots, target_slots);
+        std::vector<slot_resize_snapshot> saved(n_survive);
+        for (int i = 0; i < n_survive; i++) {
+            server_slot & slot = slots[i];
+            if (slot.prompt.n_tokens() <= 0) {
+                continue;
+            }
+            // If an idle slot will not fit in a shrunk unified context, save to prompt cache instead
+            if (!slot.is_processing() && slot.prompt.n_tokens() >= target_ctx.n_ctx_slot) {
+                if (prompt_cache && slot.prompt_save(*prompt_cache)) {
+                    prompt_cache->update();
+                }
+                continue;
+            }
+
+            const size_t sz_tgt = llama_state_seq_get_size_ext(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
+            if (sz_tgt == 0) {
+                if (slot.is_processing()) {
+                    SRV_ERR("slot %d state cannot be serialized for live slot resize; aborting resize\n", slot.id);
+                    for (const auto & w : resize_state.waiters) {
+                        send_error(w.task_id, "active slot state cannot be serialized for resize", ERROR_TYPE_UNAVAILABLE);
+                    }
+                    resize_state.clear();
+                    sync_resize_atomics();
+                    queue_tasks.pop_deferred_tasks(-1);
+                    return;
+                }
+                continue;
+            }
+
+            saved[i].tgt_data.resize(sz_tgt);
+            const size_t n_tgt = llama_state_seq_get_data_ext(
+                ctx_tgt, saved[i].tgt_data.data(), sz_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
+            if (n_tgt != sz_tgt) {
+                saved[i].tgt_data.clear();
+                if (slot.is_processing()) {
+                    SRV_ERR("incomplete slot %d state capture (%zu / %zu bytes); aborting resize\n", slot.id, n_tgt, sz_tgt);
+                    for (const auto & w : resize_state.waiters) {
+                        send_error(w.task_id, "failed to snapshot active slot state for resize", ERROR_TYPE_UNAVAILABLE);
+                    }
+                    resize_state.clear();
+                    sync_resize_atomics();
+                    queue_tasks.pop_deferred_tasks(-1);
+                    return;
+                }
+                continue;
+            }
+
+            if (ctx_dft != nullptr) {
+                const size_t sz_dft = llama_state_seq_get_size_ext(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
+                if (sz_dft > 0) {
+                    saved[i].dft_data.resize(sz_dft);
+                    const size_t n_dft = llama_state_seq_get_data_ext(
+                        ctx_dft, saved[i].dft_data.data(), sz_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
+                    if (n_dft != sz_dft) {
+                        saved[i].dft_data.clear();
+                    }
+                }
+            }
+            if (spec) {
+                common_speculative_get_state(spec.get(), slot.id, saved[i].spec_data);
+            }
+            saved[i].has_state = true;
+        }
+
+        if (!recreate_contexts(target_slots, target_ctx.n_ctx, had_spec)) {
+            SRV_ERR("slot resize %d -> %d failed (target n_ctx = %d); rolling back to %d slot(s)\n",
+                    old_slots, target_slots, target_ctx.n_ctx, old_slots);
+            if (!recreate_contexts(old_slots, old_n_ctx, had_spec)) {
+                GGML_ABORT("failed to restore llama_context after slot resize rollback");
+            }
+            rebind_slots_and_restore(saved, old_slots);
+            for (const auto & w : resize_state.waiters) {
+                send_error(w.task_id,
+                    string_format("failed to allocate context for %d slots; rolled back to %d", target_slots, old_slots),
+                    ERROR_TYPE_UNAVAILABLE);
+            }
+            resize_state.clear();
+            sync_resize_atomics();
+            queue_tasks.pop_deferred_tasks(-1);
+            return;
+        }
+
+        rebind_slots_and_restore(saved, target_slots);
+
+        const double t_ms = (ggml_time_us() - t_start) / 1000.0;
+        SRV_INF("resized slots %d -> %d (n_ctx = %d, n_ctx_slot = %d) in %.2f ms\n",
+                old_slots, target_slots, n_ctx, n_ctx_slot(), t_ms);
+
+        const auto waiters = std::move(resize_state.waiters);
+        resize_state.clear();
+        sync_resize_atomics();
+        for (const auto & w : waiters) {
+            send_slot_resize_result(w.task_id, "ready", target_slots, true, t_ms);
+        }
+        queue_tasks.pop_deferred_tasks(-1);
+    }
+
     void update_slots() {
+        maybe_execute_slot_resize();
+
         // the scheduler's unit of account is the wall time of one server iteration: this
         // is what the client's inter-token gap is made of (batch build, decode and the
         // response of the previous step all land inside it)
@@ -5363,6 +5909,8 @@ private:
         });
 
         step_sched.observe((double) t_step_us / 1000.0);
+
+        maybe_execute_slot_resize();
     }
 
     // realtime conversations (SERVER_TASK_TYPE_REALTIME) drive their own decode loop, see server_realtime_slot
@@ -7666,6 +8214,18 @@ server_response_reader server_context::get_response_reader() {
     return impl->get_response_reader();
 }
 
+int32_t server_context::get_n_slots() const {
+    return impl->get_n_slots();
+}
+
+int32_t server_context::get_n_slots_max() const {
+    return impl->get_n_slots_max();
+}
+
+int32_t server_context::get_n_ctx_slot() const {
+    return impl->get_n_ctx_slot();
+}
+
 server_context_meta server_context::get_meta() const {
     auto bos_id = llama_vocab_bos(impl->vocab);
     auto eos_id = llama_vocab_eos(impl->vocab);
@@ -8100,8 +8660,10 @@ server_routes::server_routes(const common_params & params, server_context & ctx_
     });
 }
 
-static json get_res_model_info(const server_context_meta & meta) {
+static json get_res_model_info(const server_context_meta & meta, int32_t live_n_ctx_slot = 0) {
     // note: do NOT use ctx_server here, otherwise it's not possible to use this during sleep
+
+    const int32_t slot_n_ctx = live_n_ctx_slot > 0 ? live_n_ctx_slot : meta.slot_n_ctx;
 
     return {
         {"id",       meta.model_name},
@@ -8118,7 +8680,7 @@ static json get_res_model_info(const server_context_meta & meta) {
         {"meta",     {
             {"vocab_type",  meta.model_vocab_type},
             {"n_vocab",     meta.model_vocab_n_tokens},
-            {"n_ctx",       meta.slot_n_ctx},
+            {"n_ctx",       slot_n_ctx},
             {"n_ctx_train", meta.model_n_ctx_train},
             {"n_embd",      meta.model_n_embd_inp},
             {"n_params",    meta.model_n_params},
@@ -8128,7 +8690,7 @@ static json get_res_model_info(const server_context_meta & meta) {
     };
 }
 
-static json get_res_models(const server_context_meta & meta) {
+static json get_res_models(const server_context_meta & meta, int32_t live_n_ctx_slot = 0) {
     // note: do NOT use ctx_server here, otherwise it's not possible to use this during sleep
 
     return json{
@@ -8156,19 +8718,25 @@ static json get_res_models(const server_context_meta & meta) {
         })},
         {"object", "list"},
         {"data", json::array({
-            get_res_model_info(meta),
+            get_res_model_info(meta, live_n_ctx_slot),
         })}
     };
 }
 
-static json get_res_props(const server_context_meta & meta, const common_params & params, bool is_sleeping) {
+static json get_res_props(const server_context_meta & meta, const common_params & params, bool is_sleeping,
+        int32_t live_slots = 0, int32_t live_max_slots = 0, int32_t live_n_ctx_slot = 0,
+        bool live_slots_resizing = false) {
     // note: do NOT use ctx_server here, otherwise it's not possible to use this during sleep
+
+    const int32_t total_slots = live_slots > 0 ? live_slots : params.n_parallel;
+    const int32_t max_slots   = live_max_slots > 0 ? live_max_slots : total_slots;
+    const int32_t slot_n_ctx  = live_n_ctx_slot > 0 ? live_n_ctx_slot : meta.slot_n_ctx;
 
     task_params tparams;
     tparams.sampling = params.sampling;
     json default_generation_settings_for_props = json {
         { "params", tparams.to_json(true) },
-        { "n_ctx",  meta.slot_n_ctx },
+        { "n_ctx",  slot_n_ctx },
     };
 
     std::string tmpl_default = common_chat_templates_source(meta.chat_params.tmpls.get(), "");
@@ -8176,7 +8744,9 @@ static json get_res_props(const server_context_meta & meta, const common_params 
 
     json props = {
         { "default_generation_settings", default_generation_settings_for_props },
-        { "total_slots",                 params.n_parallel },
+        { "total_slots",                 total_slots },
+        { "max_slots",                   max_slots },
+        { "slots_resizing",              live_slots_resizing },
         { "model_alias",                 meta.model_name },
         { "model_ftype",                 meta.model_ftype },
         { "model_path",                  meta.model_path },
@@ -8392,6 +8962,99 @@ void server_routes::init_routes() {
         return res;
     };
 
+    this->post_slots_resize = [this](const server_http_req & req) {
+        auto res = create_response();
+        if (!params.endpoint_slots) {
+            res->error(format_error_response("This server does not support slots endpoint. Start it with `--slots`", ERROR_TYPE_NOT_SUPPORTED));
+            return res;
+        }
+
+        json body;
+        try {
+            body = json::parse(req.body);
+        } catch (const std::exception &) {
+            res->error(format_error_response("invalid JSON", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        if (!body.is_object()) {
+            res->error(format_error_response("request body must be an object", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        if (!body.contains("n_slots") || !body.at("n_slots").is_number_integer()) {
+            res->error(format_error_response("n_slots must be an integer", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        const int64_t raw_slots = body.at("n_slots").get<int64_t>();
+        if (raw_slots < 1 || raw_slots > INT32_MAX) {
+            res->error(format_error_response("n_slots must be a positive integer", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+
+        bool wait = true;
+        if (body.contains("wait")) {
+            if (!body.at("wait").is_boolean()) {
+                res->error(format_error_response("wait must be a boolean", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            wait = body.at("wait").get<bool>();
+        }
+
+        int64_t drain_timeout_ms = 0;
+        if (body.contains("drain_timeout") && !body.at("drain_timeout").is_null()) {
+            if (!body.at("drain_timeout").is_number()) {
+                res->error(format_error_response("drain_timeout must be a number of seconds", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            const double secs = body.at("drain_timeout").get<double>();
+            if (!std::isfinite(secs) || secs < 0.0) {
+                res->error(format_error_response("drain_timeout must be a non-negative number", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            drain_timeout_ms = (int64_t) std::llround(std::min(secs, 86400.0) * 1000.0);
+        }
+
+        auto & rd = res->rd;
+        {
+            server_task task(SERVER_TASK_TYPE_SLOT_RESIZE);
+            task.id = rd.get_new_id();
+            task.slot_resize.n_slots          = (int32_t) raw_slots;
+            task.slot_resize.wait             = wait;
+            task.slot_resize.drain_timeout_ms = drain_timeout_ms;
+            rd.post_task(std::move(task), true);
+        }
+
+        const int64_t deadline_ms = (wait && drain_timeout_ms > 0) ? (ggml_time_ms() + drain_timeout_ms) : 0;
+        bool timed_out = false;
+        auto should_stop = [&]() -> bool {
+            if (req.should_stop && req.should_stop()) {
+                return true;
+            }
+            if (deadline_ms > 0 && ggml_time_ms() >= deadline_ms) {
+                timed_out = true;
+                return true;
+            }
+            return false;
+        };
+
+        auto result = rd.next(should_stop);
+        if (!result) {
+            rd.stop();
+            if (timed_out) {
+                res->error(format_error_response("timed out waiting for slots to drain", ERROR_TYPE_UNAVAILABLE));
+            }
+            return res;
+        }
+        if (result->is_error()) {
+            res->error(result->to_json());
+            return res;
+        }
+
+        auto * res_task = dynamic_cast<server_task_result_slot_resize *>(result.get());
+        GGML_ASSERT(res_task != nullptr);
+        res->ok(res_task->to_json());
+        return res;
+    };
+
     this->post_agent_plan = [this](const server_http_req & req) {
         auto res = create_response();
         json body;
@@ -8471,7 +9134,9 @@ void server_routes::init_routes() {
             std::unique_lock<std::mutex> lock(mutex_cache);
             res->ok(cached_props);
         } else {
-            res->ok(get_res_props(*meta, params, false));
+            res->ok(get_res_props(*meta, params, false,
+                ctx_server.get_n_slots(), ctx_server.get_n_slots_max(), ctx_server.get_n_ctx_slot(),
+                ctx_server.is_slots_resizing()));
         }
         return res;
     };
@@ -8545,6 +9210,7 @@ void server_routes::init_routes() {
         std::string prompt = json_value(data, "prompt", std::string());
         std::vector<server_tokens> tokenized_prompts = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, prompt, false, true, ctx_server.init_opt);
         SRV_DBG("creating infill tasks, n_prompts = %d\n", (int) tokenized_prompts.size());
+        const int32_t live_slot_ctx = ctx_server.get_n_ctx_slot();
         data["prompt"] = format_prompt_infill(
             ctx_server.vocab,
             data.at("input_prefix"),
@@ -8552,7 +9218,7 @@ void server_routes::init_routes() {
             data.at("input_extra"),
             params.n_batch,
             params.n_predict,
-            meta->slot_n_ctx,
+            live_slot_ctx > 0 ? live_slot_ctx : meta->slot_n_ctx,
             params.spm_infill,
             tokenized_prompts[0].get_tokens() // TODO: this could maybe be multimodal.
         );
@@ -9001,7 +9667,7 @@ void server_routes::init_routes() {
             std::unique_lock<std::mutex> lock(mutex_cache);
             res->ok(cached_models);
         } else {
-            res->ok(get_res_models(*meta));
+            res->ok(get_res_models(*meta, ctx_server.get_n_ctx_slot()));
         }
         return res;
     };
@@ -9143,7 +9809,8 @@ void server_routes::init_routes() {
                 }
             }
             if (decision.can_share_prompt()) {
-                tasks = server_decision_group_tasks(std::move(tasks), params.n_parallel);
+                const int32_t live_slots = ctx_server.get_n_slots();
+                tasks = server_decision_group_tasks(std::move(tasks), live_slots > 0 ? live_slots : params.n_parallel);
             }
             rd.post_tasks(std::move(tasks));
         }
@@ -9918,8 +10585,10 @@ void server_routes::update_cached_responses(bool is_sleeping) {
     std::unique_lock<std::mutex> lock(mutex_cache);
 
     if (is_sleeping) {
-        cached_models  = get_res_models(*meta);
-        cached_props   = get_res_props(*meta, params, true);
+        cached_models  = get_res_models(*meta, ctx_server.get_n_ctx_slot());
+        cached_props   = get_res_props(*meta, params, true,
+            ctx_server.get_n_slots(), ctx_server.get_n_slots_max(), ctx_server.get_n_ctx_slot(),
+            false);
         cached_metrics = ctx_server.get_metrics();
 
         should_reset_buckets = false;

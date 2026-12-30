@@ -29,6 +29,7 @@ enum server_task_type {
     SERVER_TASK_TYPE_SLOT_SAVE,
     SERVER_TASK_TYPE_SLOT_RESTORE,
     SERVER_TASK_TYPE_SLOT_ERASE,
+    SERVER_TASK_TYPE_SLOT_RESIZE,
     SERVER_TASK_TYPE_GET_LORA,
     SERVER_TASK_TYPE_SET_LORA,
     SERVER_TASK_TYPE_TTS,
@@ -216,6 +217,14 @@ struct server_task {
         std::string filepath;
     };
     slot_action slot_action;
+
+    // used by SERVER_TASK_TYPE_SLOT_RESIZE
+    struct slot_resize_action {
+        int32_t n_slots          = 0;
+        bool    wait             = true;
+        int64_t drain_timeout_ms = 0;
+    };
+    slot_resize_action slot_resize;
 
     // used by SERVER_TASK_TYPE_METRICS
     bool metrics_reset_bucket = false;
@@ -691,6 +700,19 @@ struct server_task_result_slot_save_load : server_task_result {
 
 struct server_task_result_slot_erase : server_task_result {
     size_t n_erased;
+
+    virtual json to_json() override;
+};
+
+struct server_task_result_slot_resize : server_task_result {
+    std::string status;
+    int32_t     slots        = 0;
+    int32_t     max_slots    = 0;
+    int32_t     target_slots = 0;
+    int32_t     n_ctx        = 0;
+    int32_t     n_ctx_slot   = 0;
+    bool        resized      = false;
+    double      t_ms         = 0.0;
 
     virtual json to_json() override;
 };

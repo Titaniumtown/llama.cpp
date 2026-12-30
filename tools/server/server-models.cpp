@@ -2,6 +2,7 @@
 #include "http.h"
 #include "server-models.h"
 #include "server-context.h"
+#include "server-slot-resize.h"
 #include "server-stream.h"
 
 #include "build-info.h"
@@ -1583,9 +1584,11 @@ void server_models::load(const std::string & name, const load_options & opts) {
     inst.meta.loaded_info = json{};
     inst.meta.last_used   = ggml_time_ms();
     inst.meta.evicted     = false;
-    inst.meta.draining    = false;
-    inst.meta.slots       = 0;
-    inst.meta.slots_known = false;
+    inst.meta.draining       = false;
+    inst.meta.slots          = 0;
+    inst.meta.max_slots      = 0;
+    inst.meta.slots_known    = false;
+    inst.meta.slots_resizing = false;
     inst.meta.pool_in_flight = 0;
     inst.meta.pool_prefill_until = {};
     inst.gen              = next_gen++;
@@ -2136,9 +2139,11 @@ void server_models::update_status(std::unique_lock<std::mutex> & lk, const std::
         meta.status      = args.status;
         meta.exit_code   = args.exit_code;
         if (args.status == SERVER_MODEL_STATUS_UNLOADED) {
-            meta.draining    = false;
-            meta.slots_known = false;
-            meta.slots       = 0;
+            meta.draining       = false;
+            meta.slots_known    = false;
+            meta.slots_resizing = false;
+            meta.slots          = 0;
+            meta.max_slots      = 0;
             it->second.slots_fetching = false;
             // the instance may exit in the middle of a download, drop its stale progress
             if (meta.loaded_info.is_object()) {
@@ -2951,6 +2956,7 @@ void server_models::pool_release(const pool_lease & lease) {
 void server_models::fetch_replica_slots(const std::string & name, uint64_t gen, int port, int fallback) {
     spawn_bg([this, name, gen, port, fallback]() {
         int slots = 0;
+        int max_slots = 0;
         for (int attempt = 0; attempt < 3 && slots <= 0; attempt++) {
             httplib::Client cli(CHILD_ADDR, port);
             cli.set_connection_timeout(2, 0);
@@ -2959,9 +2965,12 @@ void server_models::fetch_replica_slots(const std::string & name, uint64_t gen, 
             auto resp = cli.Get("/props");
             if (resp && resp->status == 200) {
                 try {
-                    slots = json_value(json::parse(resp->body), "total_slots", 0);
+                    const json props = json::parse(resp->body);
+                    slots     = json_value(props, "total_slots", 0);
+                    max_slots = json_value(props, "max_slots", slots);
                 } catch (const std::exception &) {
                     slots = 0;
+                    max_slots = 0;
                 }
             }
             if (slots <= 0 && attempt < 2) {
@@ -2973,17 +2982,216 @@ void server_models::fetch_replica_slots(const std::string & name, uint64_t gen, 
         }
         if (slots <= 0) {
             slots = fallback > 0 ? fallback : 1;
+            max_slots = slots;
             SRV_WRN("could not read total_slots from replica name=%s, using %d\n", name.c_str(), slots);
         }
         std::lock_guard<std::mutex> lk(mutex);
         auto it = mapping.find(name);
         if (it != mapping.end() && it->second.gen == gen && it->second.meta.is_running()) {
             it->second.meta.slots       = slots;
+            it->second.meta.max_slots   = max_slots > 0 ? max_slots : slots;
             it->second.meta.slots_known = true;
             SRV_INF("replica name=%s takes %d concurrent requests\n", name.c_str(), slots);
         }
         cv.notify_all();
     });
+}
+
+server_models::resize_slots_result server_models::resize_slots(
+        const std::string & name, int n_slots, bool wait, double drain_timeout_s) {
+    auto err_res = [](int status, const std::string & msg, enum error_type type) {
+        resize_slots_result out;
+        out.status = status;
+        out.body   = format_error_response(msg, type);
+        return out;
+    };
+
+    if (n_slots < 1) {
+        return err_res(400, "n_slots must be a positive integer", ERROR_TYPE_INVALID_REQUEST);
+    }
+
+    int      port       = 0;
+    uint64_t gen        = 0;
+    uint64_t rgen       = 0;
+    int      prev_slots = 0;
+    bool     shrank     = false;
+
+    struct resize_guard {
+        server_models * self;
+        const std::string & name;
+        uint64_t & gen;
+        uint64_t & rgen;
+        int      & prev_slots;
+        bool     & shrank;
+        bool       armed = false;
+        ~resize_guard() {
+            if (!armed) {
+                return;
+            }
+            std::lock_guard<std::mutex> lk(self->mutex);
+            auto it = self->mapping.find(name);
+            if (it != self->mapping.end() && it->second.gen == gen && it->second.slots_resize_gen == rgen) {
+                it->second.meta.slots_resizing = false;
+                if (shrank && prev_slots > 0) {
+                    it->second.meta.slots = prev_slots;
+                }
+                self->cv.notify_all();
+            }
+        }
+    } guard { this, name, gen, rgen, prev_slots, shrank, false };
+
+    {
+        std::unique_lock<std::mutex> lk(mutex);
+        auto it = mapping.find(name);
+        if (it == mapping.end()) {
+            return err_res(404, "model is not found", ERROR_TYPE_NOT_FOUND);
+        }
+        auto & inst = it->second;
+        auto & meta = inst.meta;
+        if (meta.status != SERVER_MODEL_STATUS_LOADED || meta.draining || stopping_models.count(name) > 0) {
+            return err_res(400, "model is not loaded and ready", ERROR_TYPE_INVALID_REQUEST);
+        }
+        if (meta.slots_resizing) {
+            return err_res(503, "slot resize already in progress for model '" + name + "'", ERROR_TYPE_UNAVAILABLE);
+        }
+        if (meta.slots_known && meta.max_slots > 0 && n_slots > meta.max_slots) {
+            return err_res(400, string_format("n_slots must be between 1 and %d", meta.max_slots), ERROR_TYPE_INVALID_REQUEST);
+        }
+
+        port       = meta.port;
+        gen        = inst.gen;
+        rgen       = ++inst.slots_resize_gen;
+        prev_slots = meta.slots_known ? meta.slots : 0;
+
+        meta.slots_resizing = true;
+        guard.armed         = true;
+        if (meta.is_replica() && meta.slots_known) {
+            const auto plan = server_router_plan_slots_resize(prev_slots, n_slots);
+            if (plan.shrink_before_rpc) {
+                meta.slots = n_slots;
+                shrank     = true;
+                cv.notify_all();
+            }
+        }
+    }
+
+    json req_body = {
+        { "n_slots", n_slots },
+        { "wait",    wait    },
+    };
+    if (drain_timeout_s > 0.0) {
+        req_body["drain_timeout"] = drain_timeout_s;
+    }
+
+    httplib::Client cli(CHILD_ADDR, port);
+    cli.set_connection_timeout(5, 0);
+    cli.set_write_timeout(10, 0);
+    const int read_timeout = !wait
+        ? 10
+        : (drain_timeout_s > 0.0
+            ? std::max(15, (int) std::ceil(drain_timeout_s) + 15)
+            : std::max(base_params.timeout_read, 60));
+    cli.set_read_timeout(read_timeout, 0);
+
+    auto resp = cli.Post("/slots/resize", req_body.dump(), "application/json");
+
+    resize_slots_result out;
+    bool watch_async = false;
+    {
+        std::unique_lock<std::mutex> lk(mutex);
+        guard.armed = false;
+        auto it = mapping.find(name);
+        if (it == mapping.end() || it->second.gen != gen) {
+            return err_res(503, "model instance stopped during slot resize", ERROR_TYPE_UNAVAILABLE);
+        }
+        auto & meta = it->second.meta;
+        meta.slots_resizing = false;
+
+        if (resp && resp->status == 200) {
+            try {
+                out.body = json::parse(resp->body);
+            } catch (const std::exception &) {
+                if (shrank && prev_slots > 0) {
+                    meta.slots = prev_slots;
+                }
+                cv.notify_all();
+                return err_res(502, "invalid JSON response from model instance", ERROR_TYPE_SERVER);
+            }
+            out.status = 200;
+            const int reported_slots  = json_value(out.body, "slots", n_slots);
+            const int reported_max    = json_value(out.body, "max_slots", meta.max_slots);
+            const int reported_target = json_value(out.body, "target_slots", reported_slots);
+            const std::string status  = json_value(out.body, "status", std::string("ready"));
+            if (reported_max > 0) {
+                meta.max_slots = reported_max;
+            }
+            // During an async drain, advertise min(current, target) so shrinks stop excess dispatch
+            // immediately while grows wait until the child actually finishes allocating.
+            meta.slots       = status == "draining" ? std::min(reported_slots, reported_target) : reported_slots;
+            meta.slots_known = true;
+            watch_async      = (status == "draining" && meta.is_replica());
+            cv.notify_all();
+        } else {
+            if (shrank && prev_slots > 0) {
+                meta.slots = prev_slots;
+            }
+            cv.notify_all();
+            if (!resp) {
+                return err_res(502, "failed to reach model instance for slot resize", ERROR_TYPE_UNAVAILABLE);
+            }
+            out.status = resp->status;
+            try {
+                out.body = json::parse(resp->body);
+            } catch (const std::exception &) {
+                out.body = format_error_response("model instance returned error during slot resize", ERROR_TYPE_SERVER);
+            }
+        }
+    }
+
+    if (watch_async) {
+        const int max_polls = drain_timeout_s > 0.0
+            ? std::max(600, (int) std::ceil(drain_timeout_s * 2.0) + 20)
+            : 600;
+        spawn_bg([this, name, gen, rgen, port, n_slots, max_polls]() {
+            for (int i = 0; i < max_polls; i++) {
+                {
+                    std::unique_lock<std::mutex> lk(mutex);
+                    if (cv.wait_for(lk, std::chrono::milliseconds(500), [this, &name, gen, rgen]() {
+                        auto it = mapping.find(name);
+                        return stopping_all || it == mapping.end() || it->second.gen != gen ||
+                               it->second.slots_resize_gen != rgen || !it->second.meta.is_running();
+                    })) {
+                        return;
+                    }
+                }
+                httplib::Client poll(CHILD_ADDR, port);
+                poll.set_connection_timeout(2, 0);
+                poll.set_read_timeout(2, 0);
+                auto p = poll.Get("/props");
+                if (p && p->status == 200) {
+                    try {
+                        const json props = json::parse(p->body);
+                        const int  live_slots     = json_value(props, "total_slots", 0);
+                        const bool child_resizing = json_value(props, "slots_resizing", false);
+                        if (!child_resizing || live_slots == n_slots) {
+                            std::lock_guard<std::mutex> lk(mutex);
+                            auto it = mapping.find(name);
+                            if (it != mapping.end() && it->second.gen == gen &&
+                                    it->second.slots_resize_gen == rgen &&
+                                    it->second.meta.is_running() && !it->second.meta.slots_resizing &&
+                                    live_slots > 0) {
+                                it->second.meta.slots = live_slots;
+                                cv.notify_all();
+                            }
+                            return;
+                        }
+                    } catch (const std::exception &) {}
+                }
+            }
+        });
+    }
+
+    return out;
 }
 
 std::map<std::string, json> server_models::pool_summary() {
@@ -3812,6 +4020,12 @@ void server_models_routes::init_routes() {
                 }
                 model_info["pool"]      = meta.pool;
                 model_info["slots"]     = meta.slots_known ? meta.slots : 0;
+                if (meta.slots_known && meta.max_slots > 0) {
+                    model_info["max_slots"] = meta.max_slots;
+                }
+                if (meta.slots_resizing) {
+                    model_info["slots_resizing"] = true;
+                }
                 model_info["in_flight"] = meta.pool_in_flight;
                 model_info["draining"]  = meta.draining;
                 model_info["held"]      = meta.held;
@@ -3918,6 +4132,64 @@ void server_models_routes::init_routes() {
             }
         }
         res_ok(res, {{"success", true}});
+        return res;
+    };
+
+    this->post_router_models_slots = [this](const server_http_req & req) {
+        auto res = std::make_unique<server_http_res>();
+        json body;
+        try {
+            body = json::parse(req.body);
+        } catch (const std::exception &) {
+            res_err(res, format_error_response("invalid JSON", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        if (!body.is_object()) {
+            res_err(res, format_error_response("request body must be an object", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        const std::string name = json_value(body, "model", std::string());
+        if (name.empty()) {
+            res_err(res, format_error_response("model must be a non-empty string", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        if (!models.resolve_pool(name).empty()) {
+            res_err(res, format_error_response("model must name a specific replica, not a pool", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        if (!body.contains("n_slots") || !body.at("n_slots").is_number_integer()) {
+            res_err(res, format_error_response("n_slots must be an integer", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        const int64_t raw_slots = body.at("n_slots").get<int64_t>();
+        if (raw_slots < 1 || raw_slots > INT32_MAX) {
+            res_err(res, format_error_response("n_slots must be a positive integer", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        bool wait = true;
+        if (body.contains("wait")) {
+            if (!body.at("wait").is_boolean()) {
+                res_err(res, format_error_response("wait must be a boolean", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            wait = body.at("wait").get<bool>();
+        }
+        double drain_timeout_s = 0.0;
+        if (body.contains("drain_timeout") && !body.at("drain_timeout").is_null()) {
+            if (!body.at("drain_timeout").is_number()) {
+                res_err(res, format_error_response("drain_timeout must be a number of seconds", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            drain_timeout_s = body.at("drain_timeout").get<double>();
+            if (!std::isfinite(drain_timeout_s) || drain_timeout_s < 0.0) {
+                res_err(res, format_error_response("drain_timeout must be a non-negative number", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+        }
+
+        const auto out = models.resize_slots(name, (int) raw_slots, wait, drain_timeout_s);
+        res->status = out.status;
+        res->data   = safe_json_to_str(out.body);
         return res;
     };
 

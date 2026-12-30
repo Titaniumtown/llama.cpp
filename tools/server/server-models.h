@@ -115,12 +115,14 @@ struct server_model_meta {
     double                   pool_prefill_tps = 0.0; // per-replica prefill tok/s (<= 0 falls back to --pool-prefill-tps)
 
     // replica state
-    int  slots         = 0;     // concurrent requests the child takes, valid once slots_known
-    bool slots_known   = false;
-    int  pool_in_flight = 0;    // requests the router dispatched to this replica and that are not done
+    int  slots          = 0;     // concurrent requests the child takes, valid once slots_known
+    int  max_slots      = 0;     // initial configured slot ceiling, valid once slots_known
+    bool slots_known    = false;
+    bool slots_resizing = false; // POST /models/slots in flight for this instance
+    int  pool_in_flight = 0;     // requests the router dispatched to this replica and that are not done
     std::chrono::steady_clock::time_point pool_prefill_until = {}; // estimated completion of committed prefill backlog
-    bool draining      = false; // unload requested, takes no new request
-    bool held          = false; // unloaded on purpose, a crash restart leaves it down
+    bool draining       = false; // unload requested, takes no new request
+    bool held           = false; // unloaded on purpose, a crash restart leaves it down
 
     bool is_replica() const {
         return !pool.empty();
@@ -272,6 +274,7 @@ private:
         // replicas: told apart from an earlier instance of the name, a restart backoff that
         // outlives the instance, and the start of the current one
         uint64_t gen = 0;
+        uint64_t slots_resize_gen = 0;
         int      restart_backoff_ms = 1000;
         int64_t  started_ms = 0;
         bool     slots_fetching = false;
@@ -551,6 +554,13 @@ public:
     // a replica that is not running is only held
     void unload(const std::string & name, const unload_options & opts);
 
+    // dynamically resize a running model/replica's active slots ("duck" or restore)
+    struct resize_slots_result {
+        int  status = 200;
+        json body;
+    };
+    resize_slots_result resize_slots(const std::string & name, int n_slots, bool wait, double drain_timeout_s);
+
     //
     // replica pools
     //
@@ -728,6 +738,7 @@ struct server_models_routes {
     server_http_context::handler_t get_router_models;
     server_http_context::handler_t post_router_models_load;
     server_http_context::handler_t post_router_models_unload;
+    server_http_context::handler_t post_router_models_slots;
     // GET /metrics: the pool series and the replicas' own, or one child with ?model=
     server_http_context::handler_t get_router_metrics;
     // management API

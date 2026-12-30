@@ -1401,7 +1401,7 @@ void server_prompt_cache::update() {
 static std::vector<const server_slot_info *> get_free_slot_infos(const std::vector<server_slot_info> & slots, size_t n_slots_needed, int exclude_id_slot) {
     std::vector<const server_slot_info *> free_slots;
     for (const auto & slot : slots) {
-        if (!slot.is_processing && slot.id != exclude_id_slot) {
+        if (!slot.is_processing && !slot.is_draining && slot.id != exclude_id_slot) {
             free_slots.push_back(&slot);
         }
     }
@@ -1452,6 +1452,10 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
         }
 
         if (ret) {
+            // a draining slot is being removed: defer the task instead of launching on it
+            if (ret->is_draining) {
+                return {};
+            }
             // a busy slot is returned untouched, the caller defers the task
             if (ret->is_processing) {
                 return { ret->id, false };
@@ -1471,8 +1475,8 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
             }
 
             // skip the slot if it is not available
-            if (slot.is_processing) {
-                SLT_TRC(slot, " - skipping, is_processing = %d\n", slot.is_processing);
+            if (slot.is_processing || slot.is_draining) {
+                SLT_TRC(slot, " - skipping, is_processing = %d, is_draining = %d\n", slot.is_processing, slot.is_draining);
                 continue;
             }
 

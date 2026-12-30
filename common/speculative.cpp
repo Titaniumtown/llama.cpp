@@ -3516,6 +3516,45 @@ llama_context * common_speculative_init_result::context() {
     return pimpl->context.get();
 }
 
+void common_speculative_init_result::reset_context() {
+    pimpl->context.reset();
+}
+
+bool common_speculative_init_result::init_context(common_params & params, llama_model * model_tgt, llama_context * ctx_tgt) {
+    reset_context();
+
+    const bool has_draft = params.speculative.has_dft();
+    const bool spec_mtp  = params.speculative.has_mtp();
+
+    auto cparams = common_context_params_to_llama(params);
+    if (spec_mtp) {
+        cparams.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+    }
+
+    cparams.n_ctx     = llama_n_ctx(ctx_tgt);
+    cparams.n_rs_seq  = 0;
+    cparams.ctx_other = ctx_tgt;
+
+    llama_model * model = nullptr;
+    if (has_draft) {
+        model = pimpl->model.get();
+    } else if (spec_mtp) {
+        model = model_tgt;
+    }
+    if (model == nullptr) {
+        return false;
+    }
+
+    llama_context * ctx_dft = llama_init_from_model(model, cparams);
+    if (ctx_dft == nullptr) {
+        LOG_ERR("%s: failed to re-create draft/MTP context\n", __func__);
+        return false;
+    }
+
+    pimpl->context.reset(ctx_dft);
+    return true;
+}
+
 common_speculative_init_result_ptr common_speculative_init_from_params(common_params & params, llama_model * model_tgt, llama_context * ctx_tgt) {
     return std::make_unique<common_speculative_init_result>(params, model_tgt, ctx_tgt);
 }

@@ -1923,6 +1923,90 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     pimpl->threadpools.init(lctx, params);
 }
 
+void common_init_result::reset_context() {
+    pimpl->context.reset();
+    pimpl->samplers_seq_config.clear();
+    pimpl->samplers.clear();
+}
+
+bool common_init_result::init_context(common_params & params) {
+    llama_model * model = pimpl->model.get();
+    if (model == nullptr) {
+        return false;
+    }
+
+    reset_context();
+
+    auto cparams = common_context_params_to_llama(params);
+
+    const auto decision_type = common_get_decision_type(model);
+    if (decision_type == COMMON_DECISION_TYPE_LAYA || decision_type == COMMON_DECISION_TYPE_KEV || decision_type == COMMON_DECISION_TYPE_CLEF ||
+        decision_type == COMMON_DECISION_TYPE_CLEF_OMNI ||
+        decision_type == COMMON_DECISION_TYPE_LFM2_D1_OMNI || decision_type == COMMON_DECISION_TYPE_VLLM_DECISION2 ||
+        decision_type == COMMON_DECISION_TYPE_MINICPM_OCR_JEV) {
+        const auto pooling_type = decision_type == COMMON_DECISION_TYPE_MINICPM_OCR_JEV ? LLAMA_POOLING_TYPE_UNSPECIFIED : LLAMA_POOLING_TYPE_NONE;
+        cparams.embeddings            = true;
+        cparams.pooling_type          = pooling_type;
+        cparams.n_outputs_max         = cparams.n_batch;
+        cparams.n_outputs_max_per_seq = 1;
+    }
+
+    if ((decision_type == COMMON_DECISION_TYPE_LFM3_D1 || decision_type == COMMON_DECISION_TYPE_LFM3_D1_OMNI) && cparams.n_outputs_max != 0) {
+        cparams.n_outputs_max = std::max(cparams.n_outputs_max, (uint32_t) COMMON_DECISION_LFM3_D1_MAX_OUTPUTS);
+    }
+
+    if (llama_model_classifier_free_guidance(model)) {
+        cparams.kv_unified  = true;
+        cparams.n_seq_max  *= 2;
+    }
+
+    if (cparams.embeddings && cparams.n_batch > cparams.n_ubatch) {
+        cparams.n_batch = cparams.n_ubatch;
+    }
+
+    pimpl->samplers.resize(cparams.n_seq_max);
+    pimpl->samplers_seq_config.resize(cparams.n_seq_max);
+
+    for (int i = 0; i < (int) cparams.n_seq_max; ++i) {
+        pimpl->samplers[i].reset(common_sampler_init(model, params.sampling));
+        pimpl->samplers_seq_config[i] = { i, common_sampler_get(pimpl->samplers[i].get()) };
+    }
+
+    if (params.sampling.backend_sampling) {
+        cparams.samplers   = pimpl->samplers_seq_config.data();
+        cparams.n_samplers = pimpl->samplers_seq_config.size();
+    }
+
+    llama_context * lctx = llama_init_from_model(model, cparams);
+    if (lctx == nullptr) {
+        COM_ERR("failed to re-create context with model '%s'\n", params.model.path.c_str());
+        pimpl->samplers_seq_config.clear();
+        pimpl->samplers.clear();
+        return false;
+    }
+
+    pimpl->context.reset(lctx);
+    pimpl->threadpools.attach(lctx, params);
+
+    if (!params.control_vectors.empty()) {
+        int32_t layer_start = params.control_vector_layer_start > 0 ? params.control_vector_layer_start : 1;
+        int32_t layer_end   = params.control_vector_layer_end   > 0 ? params.control_vector_layer_end   : llama_model_n_layer(model);
+        const auto cvec = common_control_vector_load(params.control_vectors, llama_model_n_layer(model));
+        if (cvec.n_embd == -1 ||
+            llama_set_adapter_cvec(lctx, cvec.data.data(), cvec.data.size(), cvec.n_embd, layer_start, layer_end) != 0) {
+            COM_ERR("%s", "failed to re-apply control vectors after context resize\n");
+            reset_context();
+            return false;
+        }
+    }
+
+    if (!params.lora_init_without_apply && !params.lora_adapters.empty()) {
+        common_set_adapter_lora(lctx, params.lora_adapters);
+    }
+
+    return true;
+}
+
 llama_model * common_init_result::model() {
     return pimpl->model.get();
 }
@@ -2376,6 +2460,14 @@ void common_threadpools::init(llama_context * ctx, const common_params & params)
         return;
     }
 
+    llama_attach_threadpool(ctx, threadpool, threadpool_batch);
+}
+
+void common_threadpools::attach(llama_context * ctx, const common_params & params) {
+    if (!threadpool && !threadpool_batch) {
+        init(ctx, params);
+        return;
+    }
     llama_attach_threadpool(ctx, threadpool, threadpool_batch);
 }
 

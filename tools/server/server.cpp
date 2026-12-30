@@ -244,6 +244,7 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
     ctx_http.post("/lora-adapters",            ex_wrapper(routes.post_lora_adapters));
     // Save & load slots
     ctx_http.get ("/slots",                    ex_wrapper(routes.get_slots));
+    ctx_http.post("/slots/resize",             ex_wrapper(routes.post_slots_resize));
     ctx_http.post("/slots/:id_slot",           ex_wrapper(routes.post_slots));
     ctx_http.post("/agent-plan",               ex_wrapper(routes.post_agent_plan));
     ctx_http.get ("/agent-cache",              ex_wrapper(routes.get_agent_cache));
@@ -640,6 +641,7 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
     routes.post_lora_adapters          = models_routes->proxy_post_plain;
     routes.get_slots                   = models_routes->proxy_get;
     routes.post_slots                  = models_routes->proxy_post_plain;
+    routes.post_slots_resize           = models_routes->post_router_models_slots;
     routes.get_agent_cache             = models_routes->proxy_get;
     routes.post_agent_plan             = models_routes->proxy_post_agent_plan;
 
@@ -651,6 +653,7 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
         ctx.post("/models",               ex_wrapper(models_routes->post_router_models));
         ctx.post("/models/load",          ex_wrapper(models_routes->post_router_models_load));
         ctx.post("/models/unload",        ex_wrapper(models_routes->post_router_models_unload));
+        ctx.post("/models/slots",         ex_wrapper(models_routes->post_router_models_slots));
         ctx.get ("/models/sse",           ex_wrapper(models_routes->get_router_models_sse));
         ctx.del ("/models",               ex_wrapper(models_routes->del_router_models));
 
